@@ -955,10 +955,9 @@ mod tests {
         ACTIVE_ENCODERS_PER_FRAME.store(1, Ordering::Relaxed);
         {
             let mut state = DYNAMIC_PARAMS.lock();
-            state.resolved = (150_000_000, 90.0);
+            state.resolved = Some((150_000_000, 90.0));
             state.resolved_at = Some(Instant::now());
-            state.sent = None;
-            state.pending = 0;
+            state.delivery = DeliveryState::Unsent;
         }
         let first = GetDynamicEncoderParams();
         assert_eq!(first.updated, 1);
@@ -970,7 +969,7 @@ mod tests {
         ACTIVE_ENCODERS_PER_FRAME.store(2, Ordering::Relaxed);
         {
             let mut state = DYNAMIC_PARAMS.lock();
-            state.resolved = (200_000_000, 90.0);
+            state.resolved = Some((200_000_000, 90.0));
             state.resolved_at = Some(Instant::now());
         }
         assert_eq!(GetDynamicEncoderParams().updated, 1);

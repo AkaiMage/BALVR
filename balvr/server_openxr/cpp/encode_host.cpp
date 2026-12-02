@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdio.h>
 #include <string>
 #include <utility>
@@ -19,14 +20,8 @@
 #include <wrl/client.h>
 
 static Settings g_settings{};
-static std::shared_ptr<CD3DRender> g_d3d;
-static Microsoft::WRL::ComPtr<ID3D11DeviceContext4> g_context4;
-static int g_d3d_adapter = -1;
-static bool g_is_amd = false;
 static std::mutex g_encoder_mutex;
 static std::shared_ptr<CEncoder> g_encoder;
-static std::map<uint64_t, Microsoft::WRL::ComPtr<ID3D11Texture2D>> g_opened;
-static std::map<uint64_t, Microsoft::WRL::ComPtr<ID3D11Fence>> g_fences;
 
 struct ScratchTexture {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
@@ -36,25 +31,40 @@ struct ScratchTexture {
 static constexpr int MAX_OPENXR_LAYERS = 16;
 static constexpr int MAX_SCRATCH_SLOTS = MAX_OPENXR_LAYERS * 3; // 2 per projection + 1 per quad
 
-// Submissions are serialized under the Rust ENCODER mutex, so one lazily-allocated scratch slot
-// per active layer suffices instead of triplicating VRAM across every swapchain image handle.
-static ScratchTexture g_scratch_array[MAX_SCRATCH_SLOTS];
-static ScratchTexture g_scratch_flat[MAX_SCRATCH_SLOTS];
+// All D3D11 device-bound state lives in a single optional struct so adapter switch and shutdown
+// tear down every dependent cache and scratch resource atomically via `reset_host_device()`.
+struct D3dHostDevice {
+    std::shared_ptr<CD3DRender> d3d;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4;
+    int adapter_index = -1;
+    bool is_amd = false;
+    std::map<uint64_t, Microsoft::WRL::ComPtr<ID3D11Texture2D>> opened;
+    std::map<uint64_t, Microsoft::WRL::ComPtr<ID3D11Fence>> fences;
+    // Submissions are serialized under the Rust ENCODER mutex, so one lazily-allocated scratch slot
+    // per active layer suffices instead of triplicating VRAM across every swapchain image handle.
+    ScratchTexture scratch_array[MAX_SCRATCH_SLOTS];
+    ScratchTexture scratch_flat[MAX_SCRATCH_SLOTS];
+};
+
+static std::optional<D3dHostDevice> g_host;
 
 static std::shared_ptr<CEncoder> current_encoder() {
     std::lock_guard<std::mutex> lock(g_encoder_mutex);
     return g_encoder;
 }
 
-static void reset_scratch_textures() {
-    auto encoder = current_encoder();
-    for (int i = 0; i < MAX_SCRATCH_SLOTS; ++i) {
-        if (encoder && g_scratch_flat[i].texture) {
-            encoder->EvictInputView(g_scratch_flat[i].texture.Get());
-        }
-        g_scratch_flat[i] = {};
-        g_scratch_array[i] = {};
+static void reset_host_device() {
+    if (!g_host) {
+        return;
     }
+    if (auto encoder = current_encoder()) {
+        for (int i = 0; i < MAX_SCRATCH_SLOTS; ++i) {
+            if (g_host->scratch_flat[i].texture) {
+                encoder->EvictInputView(g_host->scratch_flat[i].texture.Get());
+            }
+        }
+    }
+    g_host.reset();
 }
 
 static DXGI_FORMAT concrete_resolve_format(DXGI_FORMAT format) {
@@ -87,18 +97,21 @@ static void stop_current_encoder() {
 }
 
 extern "C" void balvr_openxr_release_image(uint64_t handle, uint64_t fence_handle) {
+    if (!g_host) {
+        return;
+    }
     auto encoder = current_encoder();
-    if (auto found = g_opened.find(handle); found != g_opened.end()) {
+    if (auto found = g_host->opened.find(handle); found != g_host->opened.end()) {
         if (encoder) {
             encoder->EvictInputView(found->second.Get());
         }
-        g_opened.erase(found);
+        g_host->opened.erase(found);
     }
     if (fence_handle != 0) {
         if (encoder) {
             encoder->EvictExternalFence((HANDLE)fence_handle);
         }
-        g_fences.erase(fence_handle);
+        g_host->fences.erase(fence_handle);
     }
 }
 
@@ -106,7 +119,7 @@ extern "C" void balvr_openxr_release_image(uint64_t handle, uint64_t fence_handl
 // Copy the whole array onto a reusable private texture first on AMD; other GPUs copy the slice
 // directly from the shared texture.
 static ID3D11Texture2D* private_array(int slot, D3D11_TEXTURE2D_DESC desc) {
-    ScratchTexture& scratch = g_scratch_array[slot];
+    ScratchTexture& scratch = g_host->scratch_array[slot];
     if (scratch.texture
         && scratch.desc.Width == desc.Width
         && scratch.desc.Height == desc.Height
@@ -122,7 +135,7 @@ static ID3D11Texture2D* private_array(int slot, D3D11_TEXTURE2D_DESC desc) {
     desc.CPUAccessFlags = 0;
     desc.Usage = D3D11_USAGE_DEFAULT;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> copy;
-    if (FAILED(g_d3d->GetDevice()->CreateTexture2D(&desc, nullptr, copy.GetAddressOf()))) {
+    if (FAILED(g_host->d3d->GetDevice()->CreateTexture2D(&desc, nullptr, copy.GetAddressOf()))) {
         fprintf(stderr, "BALVR OpenXR: private eye copy failed\n");
         return nullptr;
     }
@@ -148,7 +161,7 @@ static ID3D11Texture2D* flatten_slice(
     if (slice >= desc.ArraySize) {
         slice = 0;
     }
-    ScratchTexture& scratch = g_scratch_flat[slot];
+    ScratchTexture& scratch = g_host->scratch_flat[slot];
     if (!scratch.texture
         || scratch.desc.Width != desc.Width
         || scratch.desc.Height != desc.Height
@@ -164,7 +177,7 @@ static ID3D11Texture2D* flatten_slice(
         copy.SampleDesc.Count = 1;
         copy.SampleDesc.Quality = 0;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
-        if (FAILED(g_d3d->GetDevice()->CreateTexture2D(&copy, nullptr, target.GetAddressOf()))) {
+        if (FAILED(g_host->d3d->GetDevice()->CreateTexture2D(&copy, nullptr, target.GetAddressOf()))) {
             fprintf(stderr, "BALVR OpenXR: failed to flatten a texture array\n");
             return nullptr;
         }
@@ -174,11 +187,11 @@ static ID3D11Texture2D* flatten_slice(
     ID3D11Texture2D* dest = scratch.texture.Get();
     UINT subresource = slice * desc.MipLevels;
     if (desc.SampleDesc.Count > 1) {
-        g_d3d->GetContext()->ResolveSubresource(
+        g_host->d3d->GetContext()->ResolveSubresource(
             dest, 0, copy_src, subresource, concrete_resolve_format(desc.Format)
         );
     } else {
-        g_d3d->GetContext()->CopySubresourceRegion(dest, 0, 0, 0, 0, copy_src, subresource, nullptr);
+        g_host->d3d->GetContext()->CopySubresourceRegion(dest, 0, 0, 0, 0, copy_src, subresource, nullptr);
     }
     return dest;
 }
@@ -222,21 +235,21 @@ static vr::HmdMatrix34_t eye_matrix(float x) {
 }
 
 static ID3D11Texture2D* open_shared(uint64_t handle_value) {
-    if (handle_value == 0 || !g_d3d || !g_d3d->GetDevice()) {
+    if (handle_value == 0 || !g_host || !g_host->d3d || !g_host->d3d->GetDevice()) {
         return nullptr;
     }
-    auto found = g_opened.find(handle_value);
-    if (found != g_opened.end()) {
+    auto found = g_host->opened.find(handle_value);
+    if (found != g_host->opened.end()) {
         return found->second.Get();
     }
 
     Microsoft::WRL::ComPtr<ID3D11Device1> device;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
-    if (FAILED(g_d3d->GetDevice()->QueryInterface(IID_PPV_ARGS(device.GetAddressOf()))) ||
+    if (FAILED(g_host->d3d->GetDevice()->QueryInterface(IID_PPV_ARGS(device.GetAddressOf()))) ||
         FAILED(device->OpenSharedResource1((HANDLE)handle_value, IID_PPV_ARGS(texture.GetAddressOf())))) {
         return nullptr;
     }
-    ID3D11Texture2D* raw = g_opened.emplace(handle_value, std::move(texture)).first->second.Get();
+    ID3D11Texture2D* raw = g_host->opened.emplace(handle_value, std::move(texture)).first->second.Get();
     if (auto encoder = current_encoder()) {
         encoder->RegisterExternalNtHandle(raw, (HANDLE)handle_value);
     }
@@ -244,21 +257,21 @@ static ID3D11Texture2D* open_shared(uint64_t handle_value) {
 }
 
 static ID3D11Fence* open_shared_fence(uint64_t handle_value) {
-    if (handle_value == 0 || !g_d3d || !g_d3d->GetDevice()) {
+    if (handle_value == 0 || !g_host || !g_host->d3d || !g_host->d3d->GetDevice()) {
         return nullptr;
     }
-    auto found = g_fences.find(handle_value);
-    if (found != g_fences.end()) {
+    auto found = g_host->fences.find(handle_value);
+    if (found != g_host->fences.end()) {
         return found->second.Get();
     }
 
     Microsoft::WRL::ComPtr<ID3D11Device5> device5;
     Microsoft::WRL::ComPtr<ID3D11Fence> fence;
-    if (FAILED(g_d3d->GetDevice()->QueryInterface(IID_PPV_ARGS(device5.GetAddressOf()))) ||
+    if (FAILED(g_host->d3d->GetDevice()->QueryInterface(IID_PPV_ARGS(device5.GetAddressOf()))) ||
         FAILED(device5->OpenSharedFence((HANDLE)handle_value, IID_PPV_ARGS(fence.GetAddressOf())))) {
         return nullptr;
     }
-    return g_fences.emplace(handle_value, std::move(fence)).first->second.Get();
+    return g_host->fences.emplace(handle_value, std::move(fence)).first->second.Get();
 }
 
 // ReleaseSync is valid only after a successful acquire.
@@ -300,33 +313,29 @@ static bool ensure_device(const Settings* settings, uint64_t* out_luid) {
     if (!settings) {
         return false;
     }
-    if (g_d3d && g_d3d_adapter != settings->m_nAdapterIndex) {
-        g_opened.clear();
-        g_fences.clear();
-        reset_scratch_textures();
-        g_context4.Reset();
-        g_d3d.reset();
-        g_d3d_adapter = -1;
-        g_is_amd = false;
+    if (g_host && g_host->adapter_index != settings->m_nAdapterIndex) {
+        reset_host_device();
     }
     g_settings = *settings;
-    if (!g_d3d) {
-        g_d3d = std::make_shared<CD3DRender>();
+    if (!g_host) {
+        auto d3d = std::make_shared<CD3DRender>();
         uint32_t adapter = (uint32_t)g_settings.m_nAdapterIndex;
-        if (!g_d3d->Initialize(adapter) && !g_d3d->Initialize(0)) {
+        if (!d3d->Initialize(adapter) && !d3d->Initialize(0)) {
             fprintf(stderr, "BALVR OpenXR: D3D11 device init failed\n");
-            g_d3d.reset();
             return false;
         }
-        g_d3d_adapter = g_settings.m_nAdapterIndex;
-        g_is_amd = detect_amd_vendor(g_d3d->GetDevice());
+        D3dHostDevice host;
+        host.is_amd = detect_amd_vendor(d3d->GetDevice());
+        host.adapter_index = g_settings.m_nAdapterIndex;
+        host.d3d = std::move(d3d);
+        g_host.emplace(std::move(host));
     }
     if (out_luid) {
         *out_luid = 0;
         uint32_t adapter = (uint32_t)g_settings.m_nAdapterIndex;
-        g_d3d->GetAdapterLuid((int32_t)adapter, out_luid);
+        g_host->d3d->GetAdapterLuid((int32_t)adapter, out_luid);
         if (*out_luid == 0) {
-            g_d3d->GetAdapterLuid(0, out_luid);
+            g_host->d3d->GetAdapterLuid(0, out_luid);
         }
     }
     return true;
@@ -337,7 +346,7 @@ extern "C" bool balvr_openxr_device_init(const Settings* settings, uint64_t* out
 }
 
 extern "C" bool balvr_openxr_encoder_init(const Settings* settings, uint64_t* out_luid) {
-    // Stop any previous encoder before overwriting g_settings while keeping g_d3d and open
+    // Stop any previous encoder before overwriting g_settings while keeping g_host->d3d and open
     // shared swapchain textures alive.
     stop_current_encoder();
     if (!ensure_device(settings, out_luid)) {
@@ -345,8 +354,8 @@ extern "C" bool balvr_openxr_encoder_init(const Settings* settings, uint64_t* ou
     }
     try {
         auto encoder = std::make_shared<CEncoder>();
-        encoder->Initialize(g_d3d);
-        for (const auto& entry : g_opened) {
+        encoder->Initialize(g_host->d3d);
+        for (const auto& entry : g_host->opened) {
             encoder->RegisterExternalNtHandle(entry.second.Get(), (HANDLE)entry.first);
         }
         encoder->Start();
@@ -362,13 +371,7 @@ extern "C" bool balvr_openxr_encoder_init(const Settings* settings, uint64_t* ou
 
 extern "C" void balvr_openxr_encoder_shutdown() {
     stop_current_encoder();
-    g_opened.clear();
-    g_fences.clear();
-    reset_scratch_textures();
-    g_context4.Reset();
-    g_d3d.reset();
-    g_d3d_adapter = -1;
-    g_is_amd = false;
+    reset_host_device();
 }
 
 extern "C" void balvr_openxr_encoder_insert_idr() {
@@ -430,7 +433,7 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
     uint64_t presentation_time,
     uint64_t target_timestamp_ns
 ) {
-    if (!g_d3d) {
+    if (!g_host) {
         return false;
     }
     if (projection_count > MAX_OPENXR_LAYERS) {
@@ -521,9 +524,11 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         if (unique_fence_count == 0) {
             return true;
         }
-        if (!g_context4
+        if (!g_host->context4
             && FAILED(
-                g_d3d->GetContext()->QueryInterface(IID_PPV_ARGS(g_context4.GetAddressOf()))
+                g_host->d3d->GetContext()->QueryInterface(
+                    IID_PPV_ARGS(g_host->context4.GetAddressOf())
+                )
             )) {
             fprintf(stderr, "BALVR OpenXR: ID3D11DeviceContext4 unavailable for D3D12 interop\n");
             return false;
@@ -557,7 +562,9 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         }
         for (size_t i = 0; i < unique_fence_count; ++i) {
             if (unique_fences[i].wait_value > 0
-                && FAILED(g_context4->Wait(unique_fences[i].fence, unique_fences[i].wait_value))) {
+                && FAILED(
+                    g_host->context4->Wait(unique_fences[i].fence, unique_fences[i].wait_value)
+                )) {
                 return false;
             }
         }
@@ -574,16 +581,16 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         }
         acquired.count = 0;
         bool signaled = false;
-        if (g_context4) {
+        if (g_host->context4) {
             for (size_t i = 0; i < unique_fence_count; ++i) {
                 if (unique_fences[i].fence && unique_fences[i].signal_value > 0) {
-                    g_context4->Signal(unique_fences[i].fence, unique_fences[i].signal_value);
+                    g_host->context4->Signal(unique_fences[i].fence, unique_fences[i].signal_value);
                     signaled = true;
                 }
             }
         }
         if (signaled || had_keyed) {
-            g_d3d->GetContext()->Flush();
+            g_host->d3d->GetContext()->Flush();
         }
     };
 
@@ -648,12 +655,12 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
     );
 
     auto copy_array = [&](int slot, ID3D11Texture2D* texture, const D3D11_TEXTURE2D_DESC& desc) {
-        if (!g_is_amd || desc.ArraySize <= 1) {
+        if (!g_host->is_amd || desc.ArraySize <= 1) {
             return static_cast<ID3D11Texture2D*>(nullptr);
         }
         auto local = private_array(slot, desc);
         if (local) {
-            g_d3d->GetContext()->CopyResource(local, texture);
+            g_host->d3d->GetContext()->CopyResource(local, texture);
         }
         return local;
     };
@@ -738,7 +745,7 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
             texture_slices[i][1] = 0;
         }
         if (!textures[i][0] || !textures[i][1]) {
-            g_d3d->GetContext()->Flush();
+            g_host->d3d->GetContext()->Flush();
             release_all(held);
             encoder->SignalEncodeFinished();
             return false;
@@ -759,7 +766,7 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         auto local = copy_array(slot, tex, desc);
         ID3D11Texture2D* flat = flatten_slice(slot, tex, desc, local, q.slice);
         if (!flat) {
-            g_d3d->GetContext()->Flush();
+            g_host->d3d->GetContext()->Flush();
             release_all(held);
             encoder->SignalEncodeFinished();
             return false;
@@ -833,7 +840,7 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
 
     if (!ok) {
         if (!use_direct_vk_sync) {
-            g_d3d->GetContext()->Flush();
+            g_host->d3d->GetContext()->Flush();
             release_all(held);
         }
         encoder->SignalEncodeFinished();

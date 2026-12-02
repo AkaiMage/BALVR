@@ -1240,9 +1240,9 @@ mod tests {
     fn encoder_lifecycle_backs_off_failed_key_but_retries_new_key_immediately() {
         let now = Instant::now();
         let key = sample_key();
-        let lifecycle = EncoderLifecycle {
-            active: None,
-            failed: Some((key, now)),
+        let lifecycle = EncoderLifecycle::FailedBackoff {
+            key,
+            failed_at: now,
         };
         assert!(lifecycle.should_skip(key, now + Duration::from_millis(500)));
         assert!(!lifecycle.should_skip(key, now + ENCODER_RETRY_BACKOFF));

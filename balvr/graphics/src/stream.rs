@@ -383,6 +383,42 @@ struct DirectGpuTimer {
     max_ms: f64,
 }
 
+type TransferPoly = ([f32; 4], [f32; 4], f32);
+
+enum MainTransferMode {
+    Exact,
+    Polynomial {
+        base: TransferPoly,
+        toe_cache: RefCell<Option<(f32, Option<TransferPoly>)>>,
+    },
+}
+
+impl MainTransferMode {
+    fn new(base: Option<TransferPoly>) -> Self {
+        match base {
+            Some(base) => Self::Polynomial {
+                base,
+                toe_cache: RefCell::new(None),
+            },
+            None => Self::Exact,
+        }
+    }
+
+    fn resolve(&self, encoding_gamma: f32, toe_k: f32) -> Option<TransferPoly> {
+        let Self::Polynomial { base, toe_cache } = self else {
+            return None;
+        };
+        if toe_k <= 1e-4 {
+            return Some(*base);
+        }
+        let mut cache = toe_cache.borrow_mut();
+        if !matches!(*cache, Some((cached_k, _)) if (toe_k - cached_k).abs() <= 0.002) {
+            *cache = Some((toe_k, fit_srgb_gamma_toe_polynomial(encoding_gamma, toe_k)));
+        }
+        cache.and_then(|(_, fitted)| fitted)
+    }
+}
+
 struct DirectStreamBackend {
     context: Rc<GraphicsContext>,
     color_format: vk::Format,
@@ -406,9 +442,8 @@ struct DirectStreamBackend {
     enable_srgb_correction: bool,
     fix_limited_range: bool,
     encoding_gamma: f32,
-    transfer_poly: Option<([f32; 4], [f32; 4], f32)>,
-    toe_transfer_poly_cache: RefCell<(f32, ([f32; 4], [f32; 4], f32))>,
-    inset_transfer_poly: Option<([f32; 4], [f32; 4], f32)>,
+    main_transfer: MainTransferMode,
+    inset_transfer_poly: Option<TransferPoly>,
     retained_frame: RefCell<Option<RetainedDirectFrame>>,
     slot_resources: RefCell<[DirectSlotResources; FRAME_RING]>,
     semaphore_pool: RefCell<Vec<vk::Semaphore>>,
@@ -1046,11 +1081,7 @@ impl DirectStreamBackend {
             enable_srgb_correction,
             fix_limited_range,
             encoding_gamma,
-            transfer_poly,
-            toe_transfer_poly_cache: RefCell::new((
-                0.0,
-                transfer_poly.unwrap_or(([0.0; 4], [0.0; 4], 0.04045)),
-            )),
+            main_transfer: MainTransferMode::new(transfer_poly),
             inset_transfer_poly,
             retained_frame: RefCell::new(None),
             slot_resources: RefCell::new(std::array::from_fn(|_| DirectSlotResources::default())),
@@ -1539,15 +1570,16 @@ impl DirectStreamBackend {
         // Pre-resolve specialized pipelines before taking `cmd_ring` lock.
         let mut eye_main_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
         let mut eye_inset_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
-        let poly_transfer = u32::from(self.transfer_poly.is_some());
+        let toe_k = tone_params[3].clamp(0.0, 1.0);
+        let active_main_poly = self.main_transfer.resolve(self.encoding_gamma, toe_k);
+        let poly_transfer = u32::from(active_main_poly.is_some());
         let tone_shaping =
             u32::from(tone_params[0].clamp(0.0, 0.1) > 0.0 || tone_params[1].clamp(0.0, 0.5) > 0.0);
         let dither = u32::from(tone_params[2] > 0.0 && self.inset_transfer_poly.is_some());
-        let toe_k = tone_params[3].clamp(0.0, 1.0);
         let enc_gamma_is_identity =
             self.encoding_gamma == 0.0 || (self.encoding_gamma - 1.0).abs() < 1e-6;
         let poly_dark_cubic =
-            u32::from(self.transfer_poly.is_some() && (!enc_gamma_is_identity || toe_k > 1e-4));
+            u32::from(active_main_poly.is_some() && (!enc_gamma_is_identity || toe_k > 1e-4));
         let base_opaque = base_passthrough_mode == 0 && base_blend_alpha >= 0.999;
         for view_idx in 0..2 {
             let slot_idx = view_params[view_idx].swapchain_index as usize;
@@ -1637,25 +1669,8 @@ impl DirectStreamBackend {
         }];
 
         let precomputed_ffe = *self.precomputed_ffe.borrow();
-        let toe_k = tone_params[3].clamp(0.0, 1.0);
-        let (transfer_poly_0, transfer_poly_1, main_poly_thresh) = if let Some(base_poly) =
-            self.transfer_poly
-        {
-            if toe_k <= 1e-4 {
-                base_poly
-            } else {
-                let mut cache = self.toe_transfer_poly_cache.borrow_mut();
-                if (toe_k - cache.0).abs() > 0.002 {
-                    if let Some(fitted) = fit_srgb_gamma_toe_polynomial(self.encoding_gamma, toe_k)
-                    {
-                        *cache = (toe_k, fitted);
-                    }
-                }
-                cache.1
-            }
-        } else {
-            ([0.0; 4], [0.0; 4], 0.04045)
-        };
+        let (transfer_poly_0, transfer_poly_1, main_poly_thresh) =
+            active_main_poly.unwrap_or(([0.0; 4], [0.0; 4], 0.04045));
         let (inset_poly_0, inset_poly_1, inset_poly_thresh) = self
             .inset_transfer_poly
             .unwrap_or(([0.0; 4], [0.0; 4], 0.04045));

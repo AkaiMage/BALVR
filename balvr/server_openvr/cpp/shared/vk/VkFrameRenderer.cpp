@@ -184,15 +184,15 @@ void VkFrameRenderer::Reset() {
     m_ctx->DestroyImage(m_colorOutImg);
     m_ctx->DestroyImage(m_grainOutImg);
     m_ctx->DestroyImage(m_grainMaskImg);
-    m_ctx->DestroyImage(m_grainLumaImg);
     m_ctx->DestroyImage(m_composedImg);
 
     m_ctx->DestroyBuffer(m_compositeUbo);
     m_ctx->DestroyBuffer(m_lumaStatsBuf);
 
-    m_ctx->DestroyImage(m_pcOverlayDepthImg);
-    m_ctx->DestroyImage(m_baseVrSceneImg);
-    m_hasBaseVrScene.store(false, std::memory_order_release);
+    m_ctx->DestroyImage(m_pcOverlay.depthImg);
+    m_ctx->DestroyImage(m_pcOverlay.baseVrSceneImg);
+    m_pcOverlay.baseSceneState = BaseSceneState::Empty;
+    m_pcOverlay.hasBaseSceneFast.store(false, std::memory_order_release);
     m_ctx->DestroyImage(m_dummyR32f);
     m_ctx->DestroyImage(m_dummyRg16);
     m_ctx->DestroyImage(m_dummyR16);
@@ -227,11 +227,13 @@ void VkFrameRenderer::Reset() {
     m_timelineValue = 0;
     m_yuvToeState = {};
 #ifdef _WIN32
-    for (auto& kv : m_pcOverlayCache) {
+    for (auto& kv : m_pcOverlay.cache) {
         m_ctx->DestroyImage(kv.second.img);
     }
-    m_pcOverlayCache.clear();
+    m_pcOverlay.cache.clear();
+    m_pcOverlay.lastFailedHandle.reset();
 #endif
+    m_postTopology = PassthroughOutput{};
     m_initialized = false;
     {
         std::lock_guard<std::mutex> lock(m_renderedMutex);
@@ -247,12 +249,19 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
         const auto* settings = Settings_Instance();
         m_enableHdr = settings->m_enableHdr;
         m_grainThreshold = settings->m_grainFilterThreshold;
-        m_enableGrain = m_grainThreshold > 0.0f;
-        m_enableColorCorrection = settings->m_enableColorCorrection;
-        m_enableFfe = settings->m_enableFoveatedEncoding;
+        const bool enableGrain = m_grainThreshold > 0.0f;
+        const bool enableColor = settings->m_enableColorCorrection;
+        const bool enableFfe = settings->m_enableFoveatedEncoding;
+        if (enableFfe) {
+            m_postTopology = FusedFfrOutput{ enableGrain, enableColor };
+        } else if (enableGrain || enableColor) {
+            m_postTopology = UnfusedChain{ enableGrain, enableColor };
+        } else {
+            m_postTopology = PassthroughOutput{};
+        }
         m_renderWidth = settings->m_renderWidth;
         m_renderHeight = settings->m_renderHeight;
-        if (m_enableFfe) {
+        if (HasFfe()) {
             m_encodedWidth = settings->m_foveatedEncoding.encodedViewResolution[0] * 2;
             m_encodedHeight = settings->m_foveatedEncoding.encodedViewResolution[1];
         } else {
@@ -330,10 +339,10 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
         const VkImageUsageFlags workUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
             | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-        const bool finalIsComposed = !m_enableGrain && !m_enableColorCorrection && !m_enableFfe;
-        const bool finalIsGrain = m_enableGrain && !m_enableColorCorrection && !m_enableFfe;
-        const bool finalIsColor = m_enableColorCorrection && !m_enableFfe;
-        const bool finalIsFfe = m_enableFfe;
+        const bool finalIsComposed = std::holds_alternative<PassthroughOutput>(m_postTopology);
+        const bool finalIsGrain = UsesUnfusedGrain() && !UsesUnfusedColor();
+        const bool finalIsColor = UsesUnfusedColor();
+        const bool finalIsFfe = HasFfe();
 
         m_composedImg = m_ctx->CreateImage2D(
             m_renderWidth, m_renderHeight, workFmt, workSampleFmt, workUsage, true,
@@ -341,12 +350,12 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
         );
         m_outputImg = &m_composedImg;
 
-        if (m_enableGrain) {
+        if (HasGrain()) {
             m_grainMaskImg = m_ctx->CreateImage2D(
                 m_renderWidth / 2, m_renderHeight / 2, VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM,
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
             );
-            if (!m_enableFfe) {
+            if (UsesUnfusedGrain()) {
                 m_grainOutImg = m_ctx->CreateImage2D(
                     m_renderWidth, m_renderHeight, workFmt, workSampleFmt, workUsage, true,
                     exportOutputForD3D11 && finalIsGrain
@@ -355,7 +364,7 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
             }
         }
 
-        if (m_enableColorCorrection && !m_enableFfe) {
+        if (UsesUnfusedColor()) {
             m_colorOutImg = m_ctx->CreateImage2D(
                 m_renderWidth, m_renderHeight, workFmt, workSampleFmt, workUsage, true,
                 exportOutputForD3D11 && finalIsColor
@@ -363,7 +372,7 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
             m_outputImg = &m_colorOutImg;
         }
 
-        if (m_enableFfe) {
+        if (HasFfe()) {
             m_ffrOutImg = m_ctx->CreateImage2D(
                 m_encodedWidth, m_encodedHeight, workFmt, workSampleFmt, workUsage, true,
                 exportOutputForD3D11 && finalIsFfe
@@ -436,9 +445,9 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
             m_encodedWidth,
             m_encodedHeight,
             m_enableHdr ? "HDR FP16" : "SDR RGBA8",
-            m_enableGrain ? "on" : "off",
-            m_enableColorCorrection ? "on" : "off",
-            m_enableFfe ? "on" : "off"
+            HasGrain() ? "on" : "off",
+            HasColorCorrection() ? "on" : "off",
+            HasFfe() ? "on" : "off"
         );
         return true;
     } catch (const std::exception& e) {
@@ -588,7 +597,7 @@ void VkFrameRenderer::CreatePipelines() {
         { m_enableHdr ? 1u : 0u, 0u }
     );
 
-    if (m_enableGrain) {
+    if (HasGrain()) {
         m_grainMaskPipe = BuildPipeline(
             shaders::kgrain_mask_spv,
             shaders::kgrain_mask_spv_size,
@@ -599,7 +608,7 @@ void VkFrameRenderer::CreatePipelines() {
             },
             sizeof(GrainMaskPush)
         );
-        if (!m_enableFfe) {
+        if (UsesUnfusedGrain()) {
             m_grainFilterPipe = BuildPipeline(
                 shaders::kgrain_filter_spv,
                 shaders::kgrain_filter_spv_size,
@@ -615,7 +624,7 @@ void VkFrameRenderer::CreatePipelines() {
         }
     }
 
-    if (m_enableColorCorrection && !m_enableFfe) {
+    if (UsesUnfusedColor()) {
         m_colorCorrectionPipe = BuildPipeline(
             shaders::kcolor_correction_spv,
             shaders::kcolor_correction_spv_size,
@@ -628,7 +637,7 @@ void VkFrameRenderer::CreatePipelines() {
         );
     }
 
-    if (m_enableFfe) {
+    if (HasFfe()) {
         m_ffrPipe = BuildPipeline(
             shaders::kffr_spv,
             shaders::kffr_spv_size,
@@ -642,8 +651,8 @@ void VkFrameRenderer::CreatePipelines() {
             sizeof(FoveationPush),
             {
                 m_enableHdr ? 1u : 0u,
-                m_enableGrain ? 1u : 0u,
-                m_enableColorCorrection ? 1u : 0u,
+                HasGrain() ? 1u : 0u,
+                HasColorCorrection() ? 1u : 0u,
             }
         );
     }
@@ -778,9 +787,9 @@ uint64_t VkFrameRenderer::RenderFrame(
         && pcOverlayCount == 0 && layers[0].inputColorAdjust == 0
         && std::abs(encodingGamma - 1.0f) < 1e-6f
         && isUnitBounds(layers[0].bounds[0]) && isUnitBounds(layers[0].bounds[1])
-        && (m_enableGrain || m_enableFfe)) {
+        && (HasGrain() || HasFfe())) {
         const auto& l0 = layers[0];
-        if (m_enableGrain || !m_enableFfe) {
+        if (HasGrain() || !HasFfe()) {
             canSkipComposite = (l0.leftWidth == m_renderWidth / 2 && l0.leftHeight == m_renderHeight
                                 && l0.rightWidth == m_renderWidth / 2
                                 && l0.rightHeight == m_renderHeight);
@@ -886,7 +895,7 @@ uint64_t VkFrameRenderer::RenderFrame(
         };
         VkDescriptorImageInfo depthInfo{
             VK_NULL_HANDLE,
-            m_pcOverlayDepthImg.storageView != VK_NULL_HANDLE ? m_pcOverlayDepthImg.storageView
+            m_pcOverlay.depthImg.storageView != VK_NULL_HANDLE ? m_pcOverlay.depthImg.storageView
                                                               : m_dummyR32f.storageView,
             VK_IMAGE_LAYOUT_GENERAL
         };
@@ -1113,58 +1122,19 @@ uint64_t VkFrameRenderer::RenderFrame(
     // PC-composited VR overlay overflow panels (panels #3..N rendered directly on PC GPU
     // from D3D11 KMT shared textures exported by balvr_desktop_streamer --overlay).
 #ifdef _WIN32
-    if (!m_pcOverlayCache.empty()) {
-        bool needEvict = false;
-        for (const auto& kv : m_pcOverlayCache) {
-            bool active = false;
-            for (uint32_t q = 0; q < pcOverlayCount; ++q) {
-                if (pcOverlayMask.quads[q].sharedHandle == kv.first
-                    && pcOverlayMask.quads[q].width == kv.second.width
-                    && pcOverlayMask.quads[q].height == kv.second.height
-                    && pcOverlayMask.quads[q].dxgiFormat == kv.second.dxgiFormat) {
-                    active = true;
-                    break;
-                }
-            }
-            if (!active) {
-                needEvict = true;
-                break;
-            }
-        }
-        if (needEvict) {
-            WaitTimeline(m_timelineValue);
-            for (auto it = m_pcOverlayCache.begin(); it != m_pcOverlayCache.end();) {
-                bool active = false;
-                for (uint32_t q = 0; q < pcOverlayCount; ++q) {
-                    if (pcOverlayMask.quads[q].sharedHandle == it->first
-                        && pcOverlayMask.quads[q].width == it->second.width
-                        && pcOverlayMask.quads[q].height == it->second.height
-                        && pcOverlayMask.quads[q].dxgiFormat == it->second.dxgiFormat) {
-                        active = true;
-                        break;
-                    }
-                }
-                if (!active) {
-                    m_ctx->DestroyImage(it->second.img);
-                    it = m_pcOverlayCache.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-    }
+    SyncAndEvictOverlayCache(pcOverlayMask, pcOverlayCount);
 
     if (pcOverlayCount > 0) {
         // Snapshot the clean pre-panel VR game scene so CEncoder::Run() can independently
         // re-composite fresh 90 Hz PC overlay panel poses + captures if the VR game drops below
         // display refresh rate.
-        const bool baseFirstUse = (m_baseVrSceneImg.image == VK_NULL_HANDLE);
+        const bool baseFirstUse = (m_pcOverlay.baseVrSceneImg.image == VK_NULL_HANDLE);
         if (baseFirstUse) {
             const VkFormat workFmt
                 = m_enableHdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
             const VkFormat workSampleFmt
                 = m_enableHdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_SRGB;
-            m_baseVrSceneImg = m_ctx->CreateImage2D(
+            m_pcOverlay.baseVrSceneImg = m_ctx->CreateImage2D(
                 m_renderWidth,
                 m_renderHeight,
                 workFmt,
@@ -1198,7 +1168,7 @@ uint64_t VkFrameRenderer::RenderFrame(
             VK_IMAGE_LAYOUT_GENERAL,
             VK_QUEUE_FAMILY_IGNORED,
             VK_QUEUE_FAMILY_IGNORED,
-            m_baseVrSceneImg.image,
+            m_pcOverlay.baseVrSceneImg.image,
             { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
         };
         VkDependencyInfo snapPreDep{};
@@ -1215,7 +1185,7 @@ uint64_t VkFrameRenderer::RenderFrame(
             cmd,
             m_composedImg.image,
             VK_IMAGE_LAYOUT_GENERAL,
-            m_baseVrSceneImg.image,
+            m_pcOverlay.baseVrSceneImg.image,
             VK_IMAGE_LAYOUT_GENERAL,
             1,
             &snapCopy
@@ -1240,12 +1210,14 @@ uint64_t VkFrameRenderer::RenderFrame(
         snapPostDep.imageMemoryBarrierCount = 1;
         snapPostDep.pImageMemoryBarriers = &snapPost;
         fn.cmdPipelineBarrier2(cmd, &snapPostDep);
-        m_hasBaseVrScene.store(true, std::memory_order_release);
+        m_pcOverlay.baseSceneState = BaseSceneState::Valid;
+        m_pcOverlay.hasBaseSceneFast.store(true, std::memory_order_release);
 
         RecordPcOverlayPasses(cmd, pcOverlayMask, pcOverlayCount, targetTimestampNs);
         drewBase = true;
     } else {
-        m_hasBaseVrScene.store(false, std::memory_order_release);
+        m_pcOverlay.baseSceneState = BaseSceneState::Empty;
+        m_pcOverlay.hasBaseSceneFast.store(false, std::memory_order_release);
     }
 #endif
 
@@ -1426,6 +1398,44 @@ uint64_t VkFrameRenderer::RenderFrame(
 }
 
 #ifdef _WIN32
+void VkFrameRenderer::SyncAndEvictOverlayCache(
+    const FfiVrPcOverlayMask& pcOverlayMask, uint32_t pcOverlayCount
+) {
+    if (m_pcOverlay.cache.empty()) {
+        return;
+    }
+    auto isActive = [&](uint64_t handle, const ImportedPcOverlayTex& entry) {
+        for (uint32_t q = 0; q < pcOverlayCount; ++q) {
+            if (pcOverlayMask.quads[q].sharedHandle == handle
+                && pcOverlayMask.quads[q].width == entry.width
+                && pcOverlayMask.quads[q].height == entry.height
+                && pcOverlayMask.quads[q].dxgiFormat == entry.dxgiFormat) {
+                return true;
+            }
+        }
+        return false;
+    };
+    bool needEvict = false;
+    for (const auto& kv : m_pcOverlay.cache) {
+        if (!isActive(kv.first, kv.second)) {
+            needEvict = true;
+            break;
+        }
+    }
+    if (!needEvict) {
+        return;
+    }
+    WaitTimeline(m_timelineValue);
+    for (auto it = m_pcOverlay.cache.begin(); it != m_pcOverlay.cache.end();) {
+        if (!isActive(it->first, it->second)) {
+            m_ctx->DestroyImage(it->second.img);
+            it = m_pcOverlay.cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void VkFrameRenderer::RecordPcOverlayPasses(
     VkCommandBuffer cmd,
     const FfiVrPcOverlayMask& pcOverlayMask,
@@ -1466,7 +1476,7 @@ void VkFrameRenderer::RecordPcOverlayPasses(
         };
         VkDescriptorImageInfo depthInfo{
             VK_NULL_HANDLE,
-            m_pcOverlayDepthImg.storageView != VK_NULL_HANDLE ? m_pcOverlayDepthImg.storageView
+            m_pcOverlay.depthImg.storageView != VK_NULL_HANDLE ? m_pcOverlay.depthImg.storageView
                                                               : m_dummyR32f.storageView,
             VK_IMAGE_LAYOUT_GENERAL
         };
@@ -1503,8 +1513,8 @@ void VkFrameRenderer::RecordPcOverlayPasses(
         out[2] = v[2] + qw * tz + (qx * ty - qy * tx);
     };
 
-    if (m_pcOverlayDepthImg.image == VK_NULL_HANDLE) {
-        m_pcOverlayDepthImg = m_ctx->CreateImage2D(
+    if (m_pcOverlay.depthImg.image == VK_NULL_HANDLE) {
+        m_pcOverlay.depthImg = m_ctx->CreateImage2D(
             m_renderWidth,
             m_renderHeight,
             VK_FORMAT_R32_SFLOAT,
@@ -1513,7 +1523,7 @@ void VkFrameRenderer::RecordPcOverlayPasses(
         );
         TransitionImage(
             cmd,
-            m_pcOverlayDepthImg.image,
+            m_pcOverlay.depthImg.image,
             VK_IMAGE_LAYOUT_UNDEFINED,
             VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_2_NONE,
@@ -1521,11 +1531,11 @@ void VkFrameRenderer::RecordPcOverlayPasses(
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
         );
-        m_pcOverlayDepthImg.layout = VK_IMAGE_LAYOUT_GENERAL;
+        m_pcOverlay.depthImg.layout = VK_IMAGE_LAYOUT_GENERAL;
     } else {
         TransitionImage(
             cmd,
-            m_pcOverlayDepthImg.image,
+            m_pcOverlay.depthImg.image,
             VK_IMAGE_LAYOUT_GENERAL,
             VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -1612,8 +1622,8 @@ void VkFrameRenderer::RecordPcOverlayPasses(
             || quad.size[0] <= 0.0f || quad.size[1] <= 0.0f || quad.opacity <= 0.001f) {
             continue;
         }
-        auto it = m_pcOverlayCache.find(quad.sharedHandle);
-        if (it == m_pcOverlayCache.end()) {
+        auto it = m_pcOverlay.cache.find(quad.sharedHandle);
+        if (it == m_pcOverlay.cache.end()) {
             try {
                 ImportedPcOverlayTex imported{};
                 imported.img = m_ctx->ImportWin32Image(
@@ -1629,7 +1639,7 @@ void VkFrameRenderer::RecordPcOverlayPasses(
                 imported.width = quad.width;
                 imported.height = quad.height;
                 imported.dxgiFormat = quad.dxgiFormat;
-                it = m_pcOverlayCache.emplace(quad.sharedHandle, imported).first;
+                it = m_pcOverlay.cache.emplace(quad.sharedHandle, imported).first;
                 Info(
                     "VkFrameRenderer: imported PC overlay KMT handle %llu (%ux%u fmt=%u)\n",
                     static_cast<unsigned long long>(quad.sharedHandle),
@@ -1638,9 +1648,8 @@ void VkFrameRenderer::RecordPcOverlayPasses(
                     quad.dxgiFormat
                 );
             } catch (const std::exception& e) {
-                static uint64_t lastFailedHandle = 0;
-                if (lastFailedHandle != quad.sharedHandle) {
-                    lastFailedHandle = quad.sharedHandle;
+                if (m_pcOverlay.lastFailedHandle != quad.sharedHandle) {
+                    m_pcOverlay.lastFailedHandle = quad.sharedHandle;
                     Error(
                         "VkFrameRenderer: ImportWin32Image failed for PC overlay handle %llu (%ux%u fmt=%u): %s\n",
                         static_cast<unsigned long long>(quad.sharedHandle),
@@ -1699,7 +1708,7 @@ void VkFrameRenderer::RecordPcOverlayPasses(
             VK_IMAGE_LAYOUT_GENERAL,
             VK_QUEUE_FAMILY_IGNORED,
             VK_QUEUE_FAMILY_IGNORED,
-            m_pcOverlayDepthImg.image,
+            m_pcOverlay.depthImg.image,
             { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS }
         };
         VkDependencyInfo dep{};
@@ -1774,8 +1783,7 @@ uint64_t VkFrameRenderer::RecompositePcOverlayFrame(uint64_t targetTimestampNs) 
     (void)targetTimestampNs;
     return 0;
 #else
-    if (!m_initialized || !m_hasBaseVrScene.load(std::memory_order_acquire)
-        || m_baseVrSceneImg.image == VK_NULL_HANDLE) {
+    if (!m_pcOverlay.hasBaseSceneFast.load(std::memory_order_acquire)) {
         return 0;
     }
 
@@ -1786,6 +1794,12 @@ uint64_t VkFrameRenderer::RecompositePcOverlayFrame(uint64_t targetTimestampNs) 
     }
 
     std::lock_guard<std::mutex> recordLock(m_recordMutex);
+    if (!m_initialized || m_pcOverlay.baseSceneState != BaseSceneState::Valid
+        || m_pcOverlay.baseVrSceneImg.image == VK_NULL_HANDLE) {
+        return 0;
+    }
+    SyncAndEvictOverlayCache(pcOverlayMask, pcOverlayCount);
+
     const uint32_t slot = m_cmdCursor;
     m_cmdCursor = (m_cmdCursor + 1) % kCmdRingSize;
     if (m_cmdValues[slot] > 0) {
@@ -1800,7 +1814,7 @@ uint64_t VkFrameRenderer::RecompositePcOverlayFrame(uint64_t targetTimestampNs) 
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     fn.beginCommandBuffer(cmd, &bi);
 
-    // Restore clean pre-panel VR game scene from m_baseVrSceneImg -> m_composedImg.
+    // Restore clean pre-panel VR game scene from m_pcOverlay.baseVrSceneImg -> m_composedImg.
     VkImageMemoryBarrier2 preCopy[2]{};
     preCopy[0] = {
         VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -1813,7 +1827,7 @@ uint64_t VkFrameRenderer::RecompositePcOverlayFrame(uint64_t targetTimestampNs) 
         VK_IMAGE_LAYOUT_GENERAL,
         VK_QUEUE_FAMILY_IGNORED,
         VK_QUEUE_FAMILY_IGNORED,
-        m_baseVrSceneImg.image,
+        m_pcOverlay.baseVrSceneImg.image,
         { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
     };
     preCopy[1] = {
@@ -1842,7 +1856,7 @@ uint64_t VkFrameRenderer::RecompositePcOverlayFrame(uint64_t targetTimestampNs) 
     restoreCopy.extent = { m_renderWidth, m_renderHeight, 1 };
     fn.cmdCopyImage(
         cmd,
-        m_baseVrSceneImg.image,
+        m_pcOverlay.baseVrSceneImg.image,
         VK_IMAGE_LAYOUT_GENERAL,
         m_composedImg.image,
         VK_IMAGE_LAYOUT_GENERAL,
@@ -2129,7 +2143,7 @@ void VkFrameRenderer::RecordPostPasses(
     // pass and ~105 MB/frame of VRAM traffic).
     ColorCorrectionPush colorPush{};
     bool colorIsIdentity = true;
-    if (m_enableColorCorrection) {
+    if (HasColorCorrection()) {
         const auto* settings = Settings_Instance();
         const auto live = GetColorCorrection();
         colorPush.renderWidth = static_cast<float>(m_renderWidth);
@@ -2160,13 +2174,14 @@ void VkFrameRenderer::RecordPostPasses(
                            && colorPush.green == 1.0f && colorPush.blue == 1.0f);
     }
 
-    const bool fuseColorIntoFfr = m_enableFfe && m_enableColorCorrection;
-    const bool fuseGrainIntoFfr = m_enableFfe && m_enableGrain;
+    const auto* fusedFfr = std::get_if<FusedFfrOutput>(&m_postTopology);
+    const bool fuseColorIntoFfr = fusedFfr && fusedFfr->colorCorrection;
+    const bool fuseGrainIntoFfr = fusedFfr && fusedFfr->grain;
 
     // Gather foveation parameters + eye-tracked centers up front so foveal-ROI grain_mask knows
     // the exact 1:1 center bounding box for each eye.
     FoveationPush ffrPush{};
-    if (m_enableFfe) {
+    if (fusedFfr) {
         const auto* settings = Settings_Instance();
         const auto& foveation = settings->m_foveatedEncoding;
         ffrPush.targetResolution[0] = m_renderWidth / 2;
@@ -2257,7 +2272,7 @@ void VkFrameRenderer::RecordPostPasses(
 
     const float threshNorm = m_grainThreshold / 255.0f;
 
-    if (m_enableGrain) {
+    if (HasGrain()) {
         VkImageMemoryBarrier2 barriers[2]{};
         uint32_t bCount = 0;
         if (!directSplit) {
@@ -2458,7 +2473,7 @@ void VkFrameRenderer::RecordPostPasses(
         }
     }
 
-    if (m_enableColorCorrection && !fuseColorIntoFfr) {
+    if (UsesUnfusedColor()) {
         VkImageMemoryBarrier2 barriers[2] = {
             makeReadBarrier(*current),
             makeWriteBarrier(m_colorOutImg)
@@ -2498,7 +2513,7 @@ void VkFrameRenderer::RecordPostPasses(
         directSplit = false;
     }
 
-    if (m_enableFfe) {
+    if (fusedFfr) {
         VkImageMemoryBarrier2 barriers[3]{};
         uint32_t bCount = 0;
         if (!directSplit && current->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -2784,7 +2799,7 @@ void VkFrameRenderer::GetEncodingResolution(uint32_t* width, uint32_t* height) c
 
 bool VkFrameRenderer::GetFoveationCenterShifts(uint64_t targetTimestampNs, float shifts[2][2]) const {
     std::lock_guard<std::mutex> lock(m_renderedMutex);
-    if (!m_enableFfe || !m_renderedMeta || m_renderedMeta->timestampNs != targetTimestampNs) {
+    if (!HasFfe() || !m_renderedMeta || m_renderedMeta->timestampNs != targetTimestampNs) {
         return false;
     }
     for (int eye = 0; eye < 2; ++eye) {

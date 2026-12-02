@@ -2,6 +2,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <stdint.h>
 #include <string>
 
@@ -157,19 +158,21 @@ private:
 
     // Run first on the composed frame, before color correction can sharpen the grain: brightness,
     // then where it looks like grain at half resolution, then the filter there.
-    std::unique_ptr<d3d_render_utils::RenderPipeline> m_grainLumaPipeline;
-    std::unique_ptr<d3d_render_utils::RenderPipeline> m_grainMaskPipeline;
-    std::unique_ptr<d3d_render_utils::RenderPipeline> m_grainFilterPipeline;
+    struct GrainStage {
+        std::unique_ptr<d3d_render_utils::RenderPipeline> luma;
+        std::unique_ptr<d3d_render_utils::RenderPipeline> mask;
+        std::unique_ptr<d3d_render_utils::RenderPipeline> filter;
+    };
+    struct ColorCorrectionStage {
+        std::unique_ptr<d3d_render_utils::RenderPipeline> pipeline;
+        ComPtr<ID3D11Buffer> buffer;
+        bool uploaded = false;
+        uint8_t lastBytes[64] = {};
+    };
 
-    std::unique_ptr<d3d_render_utils::RenderPipeline> m_colorCorrectionPipeline;
-    ComPtr<ID3D11Buffer> m_colorCorrectionBuffer;
-    bool enableColorCorrection;
-    bool m_colorCorrectionUploaded = false;
-    uint8_t m_lastColorCorrectionBytes[64] = {};
-
+    std::optional<GrainStage> m_grain;
+    std::optional<ColorCorrectionStage> m_colorCorrection;
     std::unique_ptr<FFR> m_ffr;
-    bool enableFFE;
-
     std::unique_ptr<d3d_render_utils::RenderPipelineYUV> m_yuvPipeline;
 
     static bool SetGpuPriority(ID3D11Device* device) {

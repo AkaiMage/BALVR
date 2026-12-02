@@ -6,7 +6,9 @@
 
 #include "balvr_server/bindings.h"
 
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 class OvrDirectModeComponent : public vr::IVRDriverDirectModeComponent {
@@ -62,19 +64,21 @@ private:
     // Resource for each process
     struct ProcessResource {
         ComPtr<ID3D11Texture2D> textures[3];
-        HANDLE sharedHandles[3];
-        uint32_t pid;
+        HANDLE sharedHandles[3] = {};
+        uint32_t pid = 0;
+        uint32_t nextIndex = 0;
     };
-    std::unordered_map<HANDLE, std::pair<ProcessResource*, int>> m_handleMap;
-    std::unordered_map<ProcessResource*, uint32_t> m_swapchainIndices;
-    HANDLE m_cachedSyncHandle = nullptr;
-    ComPtr<IDXGIKeyedMutex> m_cachedSyncMutex;
+    std::unordered_map<HANDLE, std::pair<std::shared_ptr<ProcessResource>, int>> m_handleMap;
+
+    struct CachedSyncMutex {
+        HANDLE handle = nullptr;
+        ComPtr<IDXGIKeyedMutex> mutex;
+    };
+    std::optional<CachedSyncMutex> m_cachedSync;
 
     static const int MAX_LAYERS = 10;
     int m_submitLayer = 0;
     SubmitLayerPerEye_t m_submitLayers[MAX_LAYERS][2] = {};
-    vr::HmdQuaternion_t m_prevFramePoseRotation = {};
-    vr::HmdQuaternion_t m_framePoseRotation = {};
     uint64_t m_targetTimestampNs = 0;
     uint64_t m_prevTargetTimestampNs = 0;
 

@@ -155,20 +155,14 @@ void FrameRender::Reset() {
     m_nextInputView = 0;
     m_ffr.reset();
     m_yuvPipeline.reset();
-    m_grainFilterPipeline.reset();
-    m_grainMaskPipeline.reset();
-    m_grainLumaPipeline.reset();
-    m_colorCorrectionPipeline.reset();
-    m_colorCorrectionBuffer.Reset();
-    m_colorCorrectionUploaded = false;
+    m_grain.reset();
+    m_colorCorrection.reset();
     m_pStagingTexture.Reset();
     m_pRenderTargetView.Reset();
     m_pBlendState.Reset();
     m_pBlendStatePremultiplied.Reset();
     m_pBlendStateFirst.Reset();
     m_depthStencilState.Reset();
-    enableColorCorrection = false;
-    enableFFE = false;
 }
 
 bool FrameRender::Startup() {
@@ -524,35 +518,36 @@ bool FrameRender::Initialize() {
         ComPtr<ID3D11Buffer> grainFilterBuffer
             = CreateBuffer(m_pD3DRender->GetDevice(), grainFilterParams);
 
-        m_grainLumaPipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
-        m_grainLumaPipeline->Initialize(
+        GrainStage grain;
+        grain.luma = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
+        grain.luma->Initialize(
             { m_pStagingTexture.Get() },
             quadVertexShader.Get(),
             grainLumaShaderCSO,
             lumaTexture.Get()
         );
-        m_grainMaskPipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
-        m_grainMaskPipeline->Initialize(
+        grain.mask = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
+        grain.mask->Initialize(
             { lumaTexture.Get() },
             quadVertexShader.Get(),
             grainMaskShaderCSO,
             maskTexture.Get(),
             grainFilterBuffer.Get()
         );
-        m_grainFilterPipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
-        m_grainFilterPipeline->Initialize(
+        grain.filter = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
+        grain.filter->Initialize(
             { m_pStagingTexture.Get(), maskTexture.Get() },
             quadVertexShader.Get(),
             grainFilterShaderCSO,
             filteredTexture.Get(),
             grainFilterBuffer.Get()
         );
+        m_grain = std::move(grain);
 
         m_pStagingTexture = filteredTexture;
     }
 
-    enableColorCorrection = Settings_Instance()->m_enableColorCorrection;
-    if (enableColorCorrection) {
+    if (Settings_Instance()->m_enableColorCorrection) {
         std::vector<uint8_t> colorCorrectionShaderCSO(
             COLOR_CORRECTION_CSO_PTR, COLOR_CORRECTION_CSO_PTR + COLOR_CORRECTION_CSO_LEN
         );
@@ -568,24 +563,24 @@ bool FrameRender::Initialize() {
         // DEFAULT so the sliders can replace the constants on later frames.
         // IMMUTABLE would freeze the values from the moment streaming started.
         auto colorCorrectionStruct = colorCorrectionFromSettings();
-        m_colorCorrectionBuffer = CreateBuffer(
+        ColorCorrectionStage cc;
+        cc.buffer = CreateBuffer(
             m_pD3DRender->GetDevice(), colorCorrectionStruct, D3D11_USAGE_DEFAULT
         );
-
-        m_colorCorrectionPipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
-        m_colorCorrectionPipeline->Initialize(
+        cc.pipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
+        cc.pipeline->Initialize(
             { m_pStagingTexture.Get() },
             quadVertexShader.Get(),
             colorCorrectionShaderCSO,
             colorCorrectedTexture.Get(),
-            m_colorCorrectionBuffer.Get()
+            cc.buffer.Get()
         );
+        m_colorCorrection = std::move(cc);
 
         m_pStagingTexture = colorCorrectedTexture;
     }
 
-    enableFFE = Settings_Instance()->m_enableFoveatedEncoding;
-    if (enableFFE) {
+    if (Settings_Instance()->m_enableFoveatedEncoding) {
         m_ffr = std::make_unique<FFR>(m_pD3DRender->GetDevice());
         m_ffr->Initialize(m_pStagingTexture.Get());
 
@@ -1221,48 +1216,48 @@ uint32_t FrameRender::InputColorAdjust(DXGI_FORMAT format) const {
 }
 
 void FrameRender::RunPostPasses(uint64_t targetTimestampNs) {
-    if (m_grainFilterPipeline) {
-        m_grainLumaPipeline->Render();
-        m_grainMaskPipeline->Render();
-        m_grainFilterPipeline->Render();
+    if (m_grain) {
+        m_grain->luma->Render();
+        m_grain->mask->Render();
+        m_grain->filter->Render();
     }
-    if (enableColorCorrection) {
+    if (m_colorCorrection) {
         // enabled == 0 means the switch was turned off and SteamVR has not restarted yet.
         // Keep the constants already in the buffer so the picture does not jump backward.
         const auto live = GetColorCorrection();
         if (live.enabled) {
             auto colorCorrectionStruct = colorCorrectionFromLive(live);
             static_assert(
-                sizeof(colorCorrectionStruct) <= sizeof(m_lastColorCorrectionBytes),
+                sizeof(colorCorrectionStruct) <= sizeof(m_colorCorrection->lastBytes),
                 "ColorCorrectionConstants exceeds cached byte buffer"
             );
-            if (!m_colorCorrectionUploaded
+            if (!m_colorCorrection->uploaded
                 || std::memcmp(
-                       m_lastColorCorrectionBytes,
+                       m_colorCorrection->lastBytes,
                        &colorCorrectionStruct,
                        sizeof(colorCorrectionStruct)
                    ) != 0) {
                 UpdateBuffer(
                     m_pD3DRender->GetContext(),
-                    m_colorCorrectionBuffer.Get(),
+                    m_colorCorrection->buffer.Get(),
                     &colorCorrectionStruct
                 );
                 std::memcpy(
-                    m_lastColorCorrectionBytes,
+                    m_colorCorrection->lastBytes,
                     &colorCorrectionStruct,
                     sizeof(colorCorrectionStruct)
                 );
-                m_colorCorrectionUploaded = true;
+                m_colorCorrection->uploaded = true;
             }
         }
-        m_colorCorrectionPipeline->Render();
+        m_colorCorrection->pipeline->Render();
     }
 
-    if (enableFFE) {
+    if (m_ffr) {
         m_ffr->Render(targetTimestampNs);
     }
 
-    if (Settings_Instance()->m_enableHdr) {
+    if (m_yuvPipeline) {
         m_yuvPipeline->Render();
     }
 
@@ -1272,7 +1267,7 @@ void FrameRender::RunPostPasses(uint64_t targetTimestampNs) {
 ComPtr<ID3D11Texture2D> FrameRender::GetTexture() { return m_pStagingTexture; }
 
 void FrameRender::GetEncodingResolution(uint32_t* width, uint32_t* height) {
-    if (enableFFE) {
+    if (m_ffr) {
         m_ffr->GetOptimizedResolution(width, height);
     } else {
         *width = Settings_Instance()->m_renderWidth;
@@ -1281,5 +1276,5 @@ void FrameRender::GetEncodingResolution(uint32_t* width, uint32_t* height) {
 }
 
 bool FrameRender::GetFoveationCenterShifts(uint64_t targetTimestampNs, float shifts[2][2]) {
-    return enableFFE && m_ffr && m_ffr->GetRenderedCenterShifts(targetTimestampNs, shifts);
+    return m_ffr && m_ffr->GetRenderedCenterShifts(targetTimestampNs, shifts);
 }

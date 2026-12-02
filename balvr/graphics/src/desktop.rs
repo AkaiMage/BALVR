@@ -118,11 +118,24 @@ struct ActiveGpuPassTimer {
     since: std::time::Instant,
 }
 
+/// Tracks whether a per-frame Vulkan descriptor/UBO ring slot has already been reset for the
+/// current command-buffer submission (`submit_gen`), eliminating `0` sentinel generations.
+struct PerSubmitSlotReset(Cell<Option<u64>>);
+
+impl PerSubmitSlotReset {
+    fn new() -> Self {
+        Self(Cell::new(None))
+    }
+
+    fn take_needs_reset(&self, submit_gen: u64) -> bool {
+        self.0.replace(Some(submit_gen)) != Some(submit_gen)
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum QuerySlotState {
     #[default]
     Idle,
-    Recording,
     InFlight,
 }
 
@@ -249,12 +262,14 @@ impl ActiveGpuPassTimer {
         let Some(pass) = self.passes.get_mut(index) else {
             return;
         };
+        if pass.recording_slot.is_some() {
+            return;
+        }
         let slot = pass.next;
         let start_q = pass.base_query + (slot * 2) as u32;
         let core = self.context.vk_core();
 
         match pass.slots[slot] {
-            QuerySlotState::Recording => return,
             QuerySlotState::InFlight => {
                 let mut results = [0u64; 2];
                 let ready = unsafe {
@@ -292,7 +307,6 @@ impl ActiveGpuPassTimer {
                 start_q,
             );
         }
-        pass.slots[slot] = QuerySlotState::Recording;
         pass.recording_slot = Some(slot);
         pass.next = (slot + 1) % TIMER_DEPTH;
     }
@@ -551,7 +565,7 @@ pub struct DesktopPictureBlitter {
     encoding_gamma: f32,
     transfer_poly: Option<([f32; 4], [f32; 4])>,
     logged_padded_buffer: Cell<Option<UVec2>>,
-    last_reset_gen: Cell<u64>,
+    last_reset_gen: PerSubmitSlotReset,
 }
 
 /// How a foveated desktop picture was squeezed: `params` describe one view, `views` (across,
@@ -600,7 +614,7 @@ impl DesktopPictureBlitter {
             encoding_gamma,
             transfer_poly,
             logged_padded_buffer: Cell::new(None),
-            last_reset_gen: Cell::new(0),
+            last_reset_gen: PerSubmitSlotReset::new(),
         }
     }
 
@@ -934,7 +948,7 @@ impl DesktopPictureBlitter {
                 &[],
             );
             if let Some(ubo) = &fov_ubo_data {
-                if self.last_reset_gen.replace(submit_gen) != submit_gen {
+                if self.last_reset_gen.take_needs_reset(submit_gen) {
                     self.foveation_ubo.reset_slot(slot);
                 }
                 let dyn_off = self.foveation_ubo.write(slot, ubo);
@@ -1253,6 +1267,50 @@ pub struct PanelSwapchainImage {
     pub foveation_size: UVec2,
 }
 
+/// How a `PanelSurface` composites against the background and other panels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PanelCompositing {
+    /// Fully opaque surface.
+    Opaque,
+    /// Straight-alpha translucent surface (`opacity` in `0.0..1.0`).
+    Translucent { opacity: f32 },
+    /// Premultiplied-alpha cutout surface (CRT, menu, keyboard, watch, toast). When `blend_over`
+    /// is true, drawn after other panels and blended over them (using stencil when available).
+    Cutout { blend_over: bool, opacity: f32 },
+}
+
+impl PanelCompositing {
+    pub fn is_cutout(self) -> bool {
+        matches!(self, Self::Cutout { .. })
+    }
+
+    pub fn is_blend_over(self) -> bool {
+        matches!(
+            self,
+            Self::Cutout {
+                blend_over: true,
+                ..
+            }
+        )
+    }
+
+    pub fn opacity(self) -> f32 {
+        match self {
+            Self::Opaque => 1.0,
+            Self::Translucent { opacity } | Self::Cutout { opacity, .. } => opacity.clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// Previous-frame fade state for a slow desktop stream (`weight` in `0.0..1.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelFrameBlend {
+    /// Per eye: the `VkImageView` (`sample_view()`) that `texture[eye]` replaced.
+    pub previous: [u64; 2],
+    /// Weight of `texture` against `previous` (`0.0` = all previous, `1.0` = all current).
+    pub weight: f32,
+}
+
 /// One panel rectangle sampled from a stream texture (`VkImageView` handles as `u64`).
 pub struct PanelSurface {
     /// Per eye (0 left, 1 right): `VkImageView` (`sample_view()`) that eye samples.
@@ -1262,32 +1320,20 @@ pub struct PanelSurface {
     /// Per eye, [u0, v0, u1, v1] of `texture[eye]` from its top left. Where the two differ,
     /// each eye's sampling stays inside its own rect, so a view never shows its neighbour's edge.
     pub uv: [[f32; 4]; 2],
-    /// Per eye: the picture `texture[eye]` replaced, laid out alike, which a stream arriving
-    /// slower than the display fades from. Read only while `blend` is under 1.
-    pub previous: [u64; 2],
-    /// Weight of `texture` against `previous`: 1 shows `texture` alone, at one texture read.
-    pub blend: f32,
+    /// Optional previous-frame fade (`None` when showing `texture` alone at one texture read).
+    pub frame_blend: Option<PanelFrameBlend>,
     pub center: Vec3,
     pub right: Vec3,
     pub up: Vec3,
     pub mipmapped: bool,
     pub color: PanelColor,
-    /// The texture has premultiplied alpha, as a `CrtTarget` does. Its transparent pixels are
-    /// left out, so whatever is behind the panel shows there.
-    pub cutout: bool,
-    /// Drawn after the other panels and blended over them where this surface is nearer, so a
-    /// partial-alpha texel (the keyboard's shadow) darkens a panel instead of replacing it.
-    /// `cutout` must be set: the shader writes straight alpha, which is what the blend uses.
-    /// Needs a stencil buffer; without one the surface is drawn like any other cutout.
-    pub blend_over: bool,
+    pub compositing: PanelCompositing,
     /// Arc from the center to each side edge, in radians. 0 is flat. The width stays the arc
     /// length and the edges come toward the viewer. Matches `surface_offset` in the client and
     /// `curve` in `panel_geometry.glsl`.
     pub curve: f32,
     /// Multiplies the picture. 1 leaves it. Below 1 darkens a curved panel whose menu is open.
     pub shade: f32,
-    /// Straight alpha multiplier (`1.0` = opaque, `< 1.0` = translucent over VR / other panels).
-    pub opacity: f32,
 }
 
 #[repr(C)]
@@ -1469,7 +1515,7 @@ pub struct CrtBaker {
     sampler_linear: vk::Sampler,
     pipeline_layout: vk::PipelineLayout,
     pipelines: RefCell<HashMap<vk::Format, vk::Pipeline>>,
-    last_reset_gen: Cell<u64>,
+    last_reset_gen: PerSubmitSlotReset,
 }
 
 impl CrtBaker {
@@ -1562,7 +1608,7 @@ impl CrtBaker {
             sampler_linear,
             pipeline_layout,
             pipelines: RefCell::new(HashMap::new()),
-            last_reset_gen: Cell::new(0),
+            last_reset_gen: PerSubmitSlotReset::new(),
         }
     }
 
@@ -1655,7 +1701,7 @@ impl CrtBaker {
         color: &PanelColor,
         crt: &CrtEffect,
     ) {
-        let reset_slot = self.last_reset_gen.replace(submit_gen) != submit_gen;
+        let reset_slot = self.last_reset_gen.take_needs_reset(submit_gen);
         picture.record_ensure_mipmaps(cmd);
         let pipeline = self.get_or_create_pipeline(target);
         let device = self.context.ash_device();
@@ -2820,10 +2866,20 @@ impl PanelGeometry {
             .cmd_ring
             .borrow_mut()
             .record_and_submit(|cmd, slot| {
+                unsafe {
+                    self.context
+                        .ash_device()
+                        .reset_descriptor_pool(
+                            self.desc_pools[slot],
+                            vk::DescriptorPoolResetFlags::empty(),
+                        )
+                        .expect("vkResetDescriptorPool (PanelGeometry) failed");
+                }
+                self.panel_ubo.reset_slot(slot);
+                self.pointer_ubo.reset_slot(slot);
                 self.record_draw_eye(
                     cmd,
                     slot,
-                    true,
                     target.color_image,
                     fdm_image,
                     swapchain,
@@ -2967,11 +3023,22 @@ impl PanelGeometry {
             }
         }
 
+        // Reset this ring slot's descriptor pool and UBO sub-allocators ONCE before drawing either
+        // eye so an eye-0 early return (e.g. off-screen overlay bounds in `load_existing` mode)
+        // never leaks descriptor sets into eye 1.
+        let device = self.context.ash_device();
+        unsafe {
+            device
+                .reset_descriptor_pool(self.desc_pools[slot], vk::DescriptorPoolResetFlags::empty())
+                .expect("vkResetDescriptorPool (PanelGeometry) failed");
+            self.panel_ubo.reset_slot(slot);
+            self.pointer_ubo.reset_slot(slot);
+        }
+
         for eye in 0..2 {
             self.record_draw_eye(
                 cmd,
                 slot,
-                eye == 0,
                 targets[eye].color_image,
                 fdm_images[eye],
                 swapchain,
@@ -2992,7 +3059,6 @@ impl PanelGeometry {
         &self,
         cmd: vk::CommandBuffer,
         slot: usize,
-        reset_slot: bool,
         color_image: u64,
         foveation_image: Option<u64>,
         swapchain: UVec2,
@@ -3021,7 +3087,7 @@ impl PanelGeometry {
         let view_proj_mat = eye_view_projection(eye);
         let view_proj = view_proj_mat.to_cols_array();
         let fovea = sharpen_fovea(eye, gaze, viewport);
-        let has_blend_over = panels.iter().any(|p| p.blend_over);
+        let has_blend_over = panels.iter().any(|p| p.compositing.is_blend_over());
         let use_stencil = has_blend_over && self.has_stencil;
 
         // When compositing over an existing VR swapchain (`load_existing`), restrict the
@@ -3074,13 +3140,6 @@ impl PanelGeometry {
         let device = self.context.ash_device();
         unsafe {
             let desc_pool = self.desc_pools[slot];
-            if reset_slot {
-                device
-                    .reset_descriptor_pool(desc_pool, vk::DescriptorPoolResetFlags::empty())
-                    .expect("vkResetDescriptorPool (PanelGeometry) failed");
-                self.panel_ubo.reset_slot(slot);
-                self.pointer_ubo.reset_slot(slot);
-            }
 
             device.cmd_begin_render_pass(
                 cmd,
@@ -3120,23 +3179,24 @@ impl PanelGeometry {
             }
 
             let draw_one_panel = |panel: &PanelSurface, variants: PanelPipeVariants| {
-                let blended = panel.blend < 1.0 && panel.previous[eye_index] != 0;
+                let blend = panel
+                    .frame_blend
+                    .filter(|b| b.weight < 1.0 && b.previous[eye_index] != 0);
                 let tone_active = panel.color.brightness != 0.0
                     || panel.color.contrast != 1.0
                     || panel.color.saturation != 1.0
                     || panel.color.gamma != 1.0;
                 let pipeline = if tone_active {
                     variants[2]
-                } else if blended {
+                } else if blend.is_some() {
                     variants[1]
                 } else {
                     variants[0]
                 };
                 let pic_view = vk::ImageView::from_raw(panel.texture[eye_index]);
-                let prev_view = if blended {
-                    vk::ImageView::from_raw(panel.previous[eye_index])
-                } else {
-                    pic_view
+                let prev_view = match blend {
+                    Some(b) => vk::ImageView::from_raw(b.previous[eye_index]),
+                    None => pic_view,
                 };
                 let sampler = if panel.mipmapped {
                     self.sampler_mip
@@ -3197,7 +3257,7 @@ impl PanelGeometry {
                         panel.right.x,
                         panel.right.y,
                         panel.right.z,
-                        if blended { panel.blend } else { 1.0 },
+                        blend.map_or(1.0, |b| b.weight),
                     ],
                     up_shade: [panel.up.x, panel.up.y, panel.up.z, panel.shade],
                     uv_rect: [u0, v0, u1, v1],
@@ -3215,7 +3275,7 @@ impl PanelGeometry {
                         tex_size.x,
                         tex_size.y,
                     ],
-                    opacity_pad: [panel.opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+                    opacity_pad: [panel.compositing.opacity(), 0.0, 0.0, 0.0],
                 };
                 let dyn_off = self.panel_ubo.write(slot, &ubo);
 
@@ -3242,51 +3302,39 @@ impl PanelGeometry {
             if self.load_existing {
                 // Single-layer VR compositing: VR game pixels are already in the color buffer,
                 // so opaque panels write directly while translucent/cutout surfaces blend over them.
-                for panel in panels.iter().filter(|p| !p.blend_over) {
-                    let pipe = if panel.cutout {
-                        pipes.cutout_blend_existing
-                    } else if panel.opacity < 0.999 {
-                        pipes.plain_blend_existing
-                    } else {
-                        pipes.plain_no_stencil
+                for panel in panels.iter().filter(|p| !p.compositing.is_blend_over()) {
+                    let pipe = match panel.compositing {
+                        PanelCompositing::Opaque => pipes.plain_no_stencil,
+                        PanelCompositing::Translucent { .. } => pipes.plain_blend_existing,
+                        PanelCompositing::Cutout { .. } => pipes.cutout_blend_existing,
                     };
                     draw_one_panel(panel, pipe);
                 }
-                for panel in panels.iter().filter(|p| p.blend_over) {
-                    let pipe = if panel.cutout {
-                        pipes.cutout_blend_existing
-                    } else {
-                        pipes.plain_blend_existing
-                    };
-                    draw_one_panel(panel, pipe);
+                for panel in panels.iter().filter(|p| p.compositing.is_blend_over()) {
+                    draw_one_panel(panel, pipes.cutout_blend_existing);
                 }
             } else {
-                for panel in panels.iter().filter(|p| !p.blend_over) {
-                    let pipe = match (panel.cutout, use_stencil) {
-                        (false, false) => pipes.plain_no_stencil,
-                        (false, true) => pipes.plain_write_stencil,
-                        (true, false) => pipes.cutout_no_stencil,
-                        (true, true) => pipes.cutout_write_stencil,
+                for panel in panels.iter().filter(|p| !p.compositing.is_blend_over()) {
+                    let pipe = match (panel.compositing, use_stencil) {
+                        (PanelCompositing::Cutout { .. }, false) => pipes.cutout_no_stencil,
+                        (PanelCompositing::Cutout { .. }, true) => pipes.cutout_write_stencil,
+                        (_, false) => pipes.plain_no_stencil,
+                        (_, true) => pipes.plain_write_stencil,
                     };
                     draw_one_panel(panel, pipe);
                 }
 
                 if has_blend_over {
                     if use_stencil {
-                        for panel in panels.iter().filter(|p| p.blend_over) {
+                        for panel in panels.iter().filter(|p| p.compositing.is_blend_over()) {
                             draw_one_panel(panel, pipes.cutout_blend_over_empty);
                         }
-                        for panel in panels.iter().filter(|p| p.blend_over) {
+                        for panel in panels.iter().filter(|p| p.compositing.is_blend_over()) {
                             draw_one_panel(panel, pipes.cutout_blend_over_panel);
                         }
                     } else {
-                        for panel in panels.iter().filter(|p| p.blend_over) {
-                            let pipe = if panel.cutout {
-                                pipes.cutout_no_stencil
-                            } else {
-                                pipes.plain_no_stencil
-                            };
-                            draw_one_panel(panel, pipe);
+                        for panel in panels.iter().filter(|p| p.compositing.is_blend_over()) {
+                            draw_one_panel(panel, pipes.cutout_no_stencil);
                         }
                     }
                 }
@@ -3786,7 +3834,7 @@ pub struct QuadPlaneMasker {
     sampler: vk::Sampler,
     desc_pools: [vk::DescriptorPool; FRAME_RING],
     framebuffers: RefCell<HashMap<(u64, UVec2), (vk::ImageView, vk::Framebuffer)>>,
-    last_reset_gen: Cell<u64>,
+    last_reset_gen: PerSubmitSlotReset,
 }
 
 impl QuadPlaneMasker {
@@ -3959,7 +4007,7 @@ impl QuadPlaneMasker {
             sampler,
             desc_pools,
             framebuffers: RefCell::new(HashMap::new()),
-            last_reset_gen: Cell::new(0),
+            last_reset_gen: PerSubmitSlotReset::new(),
         }
     }
 
@@ -4023,7 +4071,7 @@ impl QuadPlaneMasker {
         size: UVec2,
         params: QuadMaskParams,
     ) {
-        let reset_slot = self.last_reset_gen.replace(submit_gen) != submit_gen;
+        let reset_slot = self.last_reset_gen.take_needs_reset(submit_gen);
         let device = self.context.ash_device();
         let fb = self.get_or_create_fb(dst_vk_image, size);
         let pool = self.desc_pools[slot];
@@ -5671,18 +5719,15 @@ mod tests {
             texture: [1; 2],
             texture_size: [UVec2::new(1920, 1080); 2],
             uv: [[0.0, 0.0, 1.0, 1.0]; 2],
-            previous: [1; 2],
-            blend: 1.0,
+            frame_blend: None,
             center: Vec3::new(0.0, 0.0, -1.5),
             right: Vec3::X * 0.4,
             up: Vec3::Y * 0.25,
             mipmapped: false,
             color: PanelColor::default(),
-            cutout: false,
-            blend_over: false,
+            compositing: PanelCompositing::Opaque,
             curve: 0.0,
             shade: 1.0,
-            opacity: 1.0,
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(frame.view.fov.right < 0.5, "{}", frame.view.fov.right);
@@ -5714,18 +5759,15 @@ mod tests {
             texture: [1; 2],
             texture_size: [UVec2::new(1920, 1080); 2],
             uv: [[0.0, 0.0, 1.0, 1.0]; 2],
-            previous: [1; 2],
-            blend: 1.0,
+            frame_blend: None,
             center: Vec3::new(0.2, 0.0, -0.3),
             right: Vec3::new(0.5, 0.0, 0.5),
             up: Vec3::Y * 0.2,
             mipmapped: false,
             color: PanelColor::default(),
-            cutout: false,
-            blend_over: false,
+            compositing: PanelCompositing::Opaque,
             curve: 0.0,
             shade: 1.0,
-            opacity: 1.0,
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(

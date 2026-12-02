@@ -567,36 +567,129 @@ fn unknown_player(source: StreamSourceId) -> DesktopPlayerState {
     }
 }
 
-/// Which coordinate space a panel is anchored to.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PanelAnchor {
-    #[default]
-    Room,
+/// Non-room coordinate space a panel can be attached to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorSpace {
     LeftHand,
     RightHand,
     Head,
 }
 
-const PANEL_ANCHORS: [PanelAnchor; 4] = [
-    PanelAnchor::Room,
-    PanelAnchor::LeftHand,
-    PanelAnchor::RightHand,
-    PanelAnchor::Head,
-];
+impl AnchorSpace {
+    fn pose(self, head: Pose, hands: [Option<Pose>; 2]) -> Option<Pose> {
+        match self {
+            Self::LeftHand => hands[0],
+            Self::RightHand => hands[1],
+            Self::Head => Some(head),
+        }
+    }
+}
 
-impl PanelAnchor {
+/// How a panel is attached in space: fixed in the room, or riding along with a hand/head at a
+/// local offset (captured immediately when the space is tracked, or lazily on first tracked frame).
+#[derive(Clone, Copy, Debug, Default)]
+pub enum PanelAttachment {
+    #[default]
+    Room,
+    Anchored {
+        space: AnchorSpace,
+        offset: Option<Pose>,
+    },
+}
+
+impl PartialEq for PanelAttachment {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Room, Self::Room) => true,
+            (
+                Self::Anchored {
+                    space: s1,
+                    offset: o1,
+                },
+                Self::Anchored {
+                    space: s2,
+                    offset: o2,
+                },
+            ) => {
+                s1 == s2
+                    && match (o1, o2) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            a.orientation == b.orientation && a.position == b.position
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+}
+
+impl PanelAttachment {
+    fn is_room(self) -> bool {
+        matches!(self, Self::Room)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Room => "Room",
-            Self::LeftHand => "Left hand",
-            Self::RightHand => "Right hand",
-            Self::Head => "Head",
+            Self::Anchored {
+                space: AnchorSpace::LeftHand,
+                ..
+            } => "Left hand",
+            Self::Anchored {
+                space: AnchorSpace::RightHand,
+                ..
+            } => "Right hand",
+            Self::Anchored {
+                space: AnchorSpace::Head,
+                ..
+            } => "Head",
         }
     }
 
-    fn next(self) -> Self {
-        let idx = PANEL_ANCHORS.iter().position(|&a| a == self).unwrap_or(0);
-        PANEL_ANCHORS[(idx + 1) % PANEL_ANCHORS.len()]
+    fn next_space(self) -> Self {
+        match self {
+            Self::Room => Self::Anchored {
+                space: AnchorSpace::LeftHand,
+                offset: None,
+            },
+            Self::Anchored {
+                space: AnchorSpace::LeftHand,
+                ..
+            } => Self::Anchored {
+                space: AnchorSpace::RightHand,
+                offset: None,
+            },
+            Self::Anchored {
+                space: AnchorSpace::RightHand,
+                ..
+            } => Self::Anchored {
+                space: AnchorSpace::Head,
+                offset: None,
+            },
+            Self::Anchored {
+                space: AnchorSpace::Head,
+                ..
+            } => Self::Room,
+        }
+    }
+
+    fn refresh(&mut self, panel_pose: Pose, head: Pose, hands: [Option<Pose>; 2]) {
+        if let Self::Anchored { space, offset } = self {
+            *offset = space.pose(head, hands).map(|a| a.inverse() * panel_pose);
+        }
+    }
+
+    fn apply(&mut self, panel_pose: &mut Pose, head: Pose, hands: [Option<Pose>; 2]) {
+        if let Self::Anchored { space, offset } = self
+            && let Some(anchor) = space.pose(head, hands)
+        {
+            match *offset {
+                Some(off) => *panel_pose = anchor * off,
+                None => *offset = Some(anchor.inverse() * *panel_pose),
+            }
+        }
     }
 }
 
@@ -620,8 +713,8 @@ struct PanelLook {
     curve_deg: f32,
     /// When true, this panel stays visible in VR gameplay when Overlay Edit Mode is off.
     pinned: bool,
-    /// Which space this panel rides along with.
-    anchor: PanelAnchor,
+    /// Which space this panel rides along with, and its local offset when anchored.
+    attachment: PanelAttachment,
 }
 
 impl Default for PanelLook {
@@ -635,7 +728,7 @@ impl Default for PanelLook {
             stereo: StereoMode::default(),
             curve_deg: 0.0,
             pinned: false,
-            anchor: PanelAnchor::Room,
+            attachment: PanelAttachment::Room,
         }
     }
 }
@@ -816,8 +909,6 @@ pub struct DesktopPanel {
     head: Pose,
     /// Latest hand grip poses (left, right), used for hand-anchored panels.
     last_hands: [Option<Pose>; 2],
-    /// Local pose offset of the first panel relative to its anchor when `look.anchor != Room`.
-    anchor_offset: Option<Pose>,
     /// Combined eye gaze in stage space. This chooses the panel the menu opens on.
     gaze: Option<Pose>,
     /// The eyes' combined field of view, about the head. `None` until the first frame is drawn.
@@ -851,15 +942,7 @@ pub struct DesktopPanel {
     pending_players: Vec<DesktopPlayerControl>,
     /// When the latest input poll ran. Control bars linger by it.
     clock: Instant,
-    /// The video panel each ray is on, from the latest pointer poll.
-    bar_rays: [Option<u64>; 2],
-    /// The last video panel a ray was on, and when.
-    bar_seen: Option<(u64, Instant)>,
-    /// Control under a ray on the shown bar.
-    bar_hover: Option<BarPart>,
-    /// Seeks owed to a thumbstick held sideways on a video panel, as `sweep_accum`. `None`
-    /// while it is not, so the next tilt seeks at once.
-    seek_accum: Option<f32>,
+    video_bar: VideoBarState,
     keyboard: VirtualKeyboard,
 }
 
@@ -965,6 +1048,45 @@ pub struct MenuFrame {
     pub button_height_m: f32,
 }
 
+#[derive(Default)]
+struct VideoBarState {
+    /// The video panel each ray is on, from the latest pointer poll.
+    rays: [Option<u64>; 2],
+    /// The last video panel a ray was on, and when.
+    seen: Option<(u64, Instant)>,
+    /// Control under a ray on the shown bar, tagged with the panel id it belongs to.
+    hover: Option<(u64, BarPart)>,
+    /// Seeks owed to a thumbstick held sideways on a video panel, as `sweep_accum`. `None`
+    /// while it is not, so the next tilt seeks at once.
+    seek_accum: Option<f32>,
+}
+
+impl VideoBarState {
+    fn on_menu_open(&mut self) {
+        self.rays = [None; 2];
+        self.hover = None;
+        self.seek_accum = None;
+    }
+
+    fn on_panel_deleted(&mut self, id: u64) {
+        for ray in &mut self.rays {
+            if *ray == Some(id) {
+                *ray = None;
+            }
+        }
+        if self.seen.is_some_and(|(seen, _)| seen == id) {
+            self.seen = None;
+        }
+        if self.hover.is_some_and(|(hovered, _)| hovered == id) {
+            self.hover = None;
+        }
+    }
+
+    fn is_hovered(&self, panel: u64, part: BarPart) -> bool {
+        self.hover == Some((panel, part))
+    }
+}
+
 struct CopyPanel {
     id: u64,
     pose: Pose,
@@ -973,7 +1095,6 @@ struct CopyPanel {
     source: StreamSourceId,
     allow_rotation: bool,
     look: PanelLook,
-    anchor_offset: Option<Pose>,
 }
 
 /// What a ray is on in a setting row.
@@ -1081,7 +1202,6 @@ impl DesktopPanel {
                 position: Vec3::ZERO,
             },
             last_hands: [None, None],
-            anchor_offset: None,
             gaze: None,
             view_fov: None,
             menu: None,
@@ -1104,10 +1224,7 @@ impl DesktopPanel {
             pending_shows: Vec::new(),
             pending_players: Vec::new(),
             clock: Instant::now(),
-            bar_rays: [None; 2],
-            bar_seen: None,
-            bar_hover: None,
-            seek_accum: None,
+            video_bar: VideoBarState::default(),
             keyboard: VirtualKeyboard::new(),
         }
     }
@@ -1227,7 +1344,7 @@ impl DesktopPanel {
                     },
                     opacity: look.opacity,
                     pinned: look.pinned,
-                    stationary: look.anchor == PanelAnchor::Room && grabbed != Some(id),
+                    stationary: look.attachment.is_room() && grabbed != Some(id),
                 })
             })
             .collect()
@@ -1473,7 +1590,6 @@ impl DesktopPanel {
             self.source = source;
             self.allow_rotation = false;
             self.look = PanelLook::default();
-            self.anchor_offset = None;
             self.note_source(PANEL_ID);
         } else {
             let id = self.next_id;
@@ -1488,21 +1604,11 @@ impl DesktopPanel {
                 source,
                 allow_rotation: false,
                 look: PanelLook::default(),
-                anchor_offset: None,
             });
             self.note_source(PANEL_ID);
             self.note_source(id);
         }
         info!("Desktop panel spawned from Quick Menu");
-    }
-
-    fn anchor_pose(anchor: PanelAnchor, head: Pose, hands: [Option<Pose>; 2]) -> Option<Pose> {
-        match anchor {
-            PanelAnchor::Room => None,
-            PanelAnchor::LeftHand => hands[0],
-            PanelAnchor::RightHand => hands[1],
-            PanelAnchor::Head => Some(head),
-        }
     }
 
     /// Updates poses for any anchored (`LeftHand`, `RightHand`, `Head`) panels not currently
@@ -1512,22 +1618,14 @@ impl DesktopPanel {
         self.head = head;
         self.last_hands = hands;
         let grabbed = self.grab.map(|g| g.panel);
-        if self.primary_state.has_primary()
-            && grabbed != Some(PANEL_ID)
-            && let Some(anchor) = Self::anchor_pose(self.look.anchor, head, hands)
-            && let Some(offset) = self.anchor_offset
-        {
-            self.pose = anchor * offset;
+        if self.primary_state.has_primary() && grabbed != Some(PANEL_ID) {
+            self.look.attachment.apply(&mut self.pose, head, hands);
         }
         for copy in &mut self.copies {
             if grabbed == Some(copy.id) {
                 continue;
             }
-            if let Some(anchor) = Self::anchor_pose(copy.look.anchor, head, hands)
-                && let Some(offset) = copy.anchor_offset
-            {
-                copy.pose = anchor * offset;
-            }
+            copy.look.attachment.apply(&mut copy.pose, head, hands);
         }
     }
 
@@ -2212,7 +2310,7 @@ impl DesktopPanel {
             self.menu_source_name(),
             "Keyboard".to_string(),
             "Pin in VR".to_string(),
-            format!("Anchor  {}", self.menu_look().anchor.name()),
+            format!("Anchor  {}", self.menu_look().attachment.name()),
             "Panel options".to_string(),
             "SOURCE".to_string(),
             match self.menu_subview() {
@@ -2258,7 +2356,7 @@ impl DesktopPanel {
         let source = self.panel_source(menu_id);
         let allow_rotation = self.panel_allows_rotation(menu_id);
         let mut look = self.panel_look(menu_id);
-        look.anchor = PanelAnchor::Room;
+        look.attachment = PanelAttachment::Room;
         let copy_width = (width * DUPLICATE_SCALE).max(MIN_WIDTH_M.min(width));
         let forward = (self.head.position - pose.position).length() * DUPLICATE_FORWARD_FRACTION;
         self.copies.push(CopyPanel {
@@ -2269,7 +2367,6 @@ impl DesktopPanel {
             source,
             allow_rotation,
             look,
-            anchor_offset: None,
         });
         self.note_source(menu_id);
         self.note_source(id);
@@ -2293,9 +2390,7 @@ impl DesktopPanel {
         // A grab on another panel picks itself up again on the next update.
         self.grab = None;
         self.pending_selects.retain(|select| select.panel != id);
-        if self.bar_seen.is_some_and(|(seen, _)| seen == id) {
-            self.bar_seen = None;
-        }
+        self.video_bar.on_panel_deleted(id);
         if id != PANEL_ID {
             self.copies.retain(|copy| copy.id != id);
             self.pending_closes.push(id);
@@ -2310,7 +2405,6 @@ impl DesktopPanel {
             self.source = copy.source;
             self.allow_rotation = copy.allow_rotation;
             self.look = copy.look;
-            self.anchor_offset = copy.anchor_offset;
             self.pending_selects
                 .retain(|select| select.panel != copy.id);
             self.pending_closes.push(copy.id);
@@ -2356,7 +2450,6 @@ impl DesktopPanel {
                 self.source = show.source;
                 self.allow_rotation = false;
                 self.look = look;
-                self.anchor_offset = None;
                 self.note_source(PANEL_ID);
             } else {
                 let id = self.next_id;
@@ -2371,7 +2464,6 @@ impl DesktopPanel {
                     source: show.source,
                     allow_rotation: false,
                     look,
-                    anchor_offset: None,
                 });
                 self.note_source(id);
             }
@@ -2425,7 +2517,8 @@ impl DesktopPanel {
             return Some(id);
         }
         let rays = match self
-            .bar_rays
+            .video_bar
+            .rays
             .map(|ray| ray.filter(|id| self.is_video_panel(*id)))
         {
             [Some(left), Some(right)] => Some(if self.prefer_right_hand() {
@@ -2439,7 +2532,7 @@ impl DesktopPanel {
         if rays.is_some() {
             return rays;
         }
-        if let Some((id, since)) = self.bar_seen
+        if let Some((id, since)) = self.video_bar.seen
             && self.is_video_panel(id)
             && self.clock.saturating_duration_since(since) < BAR_LINGER
         {
@@ -2555,7 +2648,7 @@ impl DesktopPanel {
             (BarPart::VolumeUp, bar.volume_up_x, false),
             (BarPart::Close, bar.close_x, true),
         ] {
-            let hovered = self.bar_hover == Some(part);
+            let hovered = self.video_bar.is_hovered(id, part);
             let fill = match (danger, hovered) {
                 (true, true) => MENU_DANGER_HOVER,
                 (true, false) => MENU_DANGER,
@@ -2693,7 +2786,7 @@ impl DesktopPanel {
         ));
 
         if bar.scrub_right > bar.scrub_left + h * 0.2 {
-            let active = self.bar_hover == Some(BarPart::Scrub)
+            let active = self.video_bar.is_hovered(id, BarPart::Scrub)
                 || self
                     .hands
                     .iter()
@@ -2814,8 +2907,8 @@ impl DesktopPanel {
                 }
                 return;
             }
-            self.bar_seen = Some((scrub.panel, self.clock));
-            self.bar_hover = Some(BarPart::Scrub);
+            self.video_bar.seen = Some((scrub.panel, self.clock));
+            self.video_bar.hover = Some((scrub.panel, BarPart::Scrub));
             let due = scrub.sent.is_none_or(|(last, at)| {
                 (scrub.fraction - last).abs() > 0.002
                     && self.clock.saturating_duration_since(at) >= SCRUB_SEND_INTERVAL
@@ -2845,7 +2938,7 @@ impl DesktopPanel {
             .then(|| bar.part_at(x, y))
             .flatten();
         if let Some(part) = part {
-            self.bar_hover = Some(part);
+            self.video_bar.hover = Some((id, part));
         }
         if !rising {
             return;
@@ -2944,28 +3037,22 @@ impl DesktopPanel {
         );
     }
 
-    fn set_panel_anchor_offset(&mut self, id: u64, offset: Option<Pose>) {
-        if id == PANEL_ID {
-            self.anchor_offset = offset;
-        } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
-            copy.anchor_offset = offset;
-        }
-    }
-
     fn refresh_anchor_offset(&mut self, id: u64) {
-        let anchor = self.panel_look(id).anchor;
-        let offset = Self::anchor_pose(anchor, self.head, self.last_hands)
-            .map(|anchor_pose| anchor_pose.inverse() * self.panel_pose(id));
-        self.set_panel_anchor_offset(id, offset);
+        let panel_pose = self.panel_pose(id);
+        let head = self.head;
+        let hands = self.last_hands;
+        if let Some(look) = self.panel_look_mut(id) {
+            look.attachment.refresh(panel_pose, head, hands);
+        }
     }
 
     fn cycle_anchor(&mut self) {
         let Some(id) = self.menu_panel_id() else {
             return;
         };
-        let next = self.panel_look(id).anchor.next();
+        let next = self.panel_look(id).attachment.next_space();
         if let Some(look) = self.panel_look_mut(id) {
-            look.anchor = next;
+            look.attachment = next;
         }
         self.refresh_anchor_offset(id);
         info!("Desktop panel {id} anchor: {}", next.name());
@@ -3626,8 +3713,7 @@ impl DesktopPanel {
         let mut events = Vec::new();
         let menu_open = if let Some(menu) = &mut self.menu {
             menu.hover = None;
-            self.bar_rays = [None; 2];
-            self.bar_hover = None;
+            self.video_bar.on_menu_open();
             for hand_state in &mut self.hands {
                 if matches!(hand_state, HandInteraction::VideoScrub(_)) {
                     *hand_state = HandInteraction::Idle;
@@ -3635,7 +3721,7 @@ impl DesktopPanel {
             }
             true
         } else {
-            self.bar_hover = None;
+            self.video_bar.hover = None;
             false
         };
         let near_keys = self.keyboard.poll_touch(aims, self.clock);
@@ -3656,7 +3742,7 @@ impl DesktopPanel {
                 && (near_keys[hand] || keyboard_hit.is_some() || self.keyboard.laser_holding(hand));
             if take_keyboard {
                 self.hands[hand] = HandInteraction::Keyboard;
-                self.bar_rays[hand] = None;
+                self.video_bar.rays[hand] = None;
                 let ray_hit = keyboard_hit.filter(|_| !near_keys[hand]);
                 self.keyboard.laser(
                     hand,
@@ -3699,12 +3785,12 @@ impl DesktopPanel {
             let live_point = cast.as_ref().map(|cast| cast.point);
             let live_panel = cast.as_ref().map(|cast| cast.panel);
 
-            self.bar_rays[hand] = cast
+            self.video_bar.rays[hand] = cast
                 .as_ref()
                 .filter(|cast| !menu_open && self.is_video_panel(cast.panel))
                 .map(|cast| cast.panel);
-            if let Some(id) = self.bar_rays[hand] {
-                self.bar_seen = Some((id, self.clock));
+            if let Some(id) = self.video_bar.rays[hand] {
+                self.video_bar.seen = Some((id, self.clock));
             }
 
             if menu_open {
@@ -4140,8 +4226,11 @@ impl DesktopPanel {
             cursor = Some((x, y, source));
         }
         if let Some((panel, source)) = seek_source {
-            self.bar_seen = Some((panel, self.clock));
-            let accum = self.seek_accum.get_or_insert_with(|| seek_tilt.signum());
+            self.video_bar.seen = Some((panel, self.clock));
+            let accum = self
+                .video_bar
+                .seek_accum
+                .get_or_insert_with(|| seek_tilt.signum());
             *accum += seek_tilt * dt * STICK_SEEKS_PER_SEC;
             let steps = accum.trunc() as i32;
             *accum -= steps as f32;
@@ -4159,7 +4248,7 @@ impl DesktopPanel {
                 stored.ended = false;
             }
         } else {
-            self.seek_accum = None;
+            self.video_bar.seek_accum = None;
         }
         let (x, y, source) = cursor?;
         Some(DesktopScroll {
@@ -4750,7 +4839,7 @@ impl DesktopPanel {
                     .lerp(target.position, ease(HELD_POSITION_RATE)),
             },
         );
-        if id != KEYBOARD_ID && self.panel_look(id).anchor != PanelAnchor::Room {
+        if id != KEYBOARD_ID && !self.panel_look(id).attachment.is_room() {
             self.refresh_anchor_offset(id);
         }
     }

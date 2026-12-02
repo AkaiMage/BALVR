@@ -244,8 +244,7 @@ impl SocketConnection {
     pub fn subscribe_to_reliable_stream<T>(&self) -> ConResult<ControlSocketReceiver<T>> {
         Ok(ControlSocketReceiver {
             inner: self.control_socket.inner.try_clone().to_con()?,
-            buffer: vec![],
-            read_phase: control_socket::FrameReadPhase::new(),
+            reader: control_socket::FramedReader::new(),
             _phantom: PhantomData,
         })
     }

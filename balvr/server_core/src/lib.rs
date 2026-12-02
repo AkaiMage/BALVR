@@ -876,30 +876,43 @@ pub fn vr_occlusion_quads() -> Vec<balvr_packets::VrOcclusionQuad> {
     VR_OCCLUSION_QUADS.lock().clone()
 }
 
-static VR_PC_OVERLAY_PANELS: LazyLock<Mutex<Vec<balvr_packets::VrPcOverlayPanel>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+struct ValidSharedTexture {
+    shared_handle: u64,
+    width: u32,
+    height: u32,
+    dxgi_format: u32,
+}
 
-static VR_PC_COMPOSITE_SOURCES: LazyLock<Mutex<Vec<balvr_packets::StreamSourceId>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+impl ValidSharedTexture {
+    fn from_info(tex: balvr_packets::overlay_ipc::PcCompositeTextureInfo) -> Option<Self> {
+        (tex.shared_handle != 0 && tex.width > 0 && tex.height > 0).then_some(Self {
+            shared_handle: tex.shared_handle,
+            width: tex.width,
+            height: tex.height,
+            dxgi_format: tex.dxgi_format,
+        })
+    }
+}
 
-static PC_COMPOSITE_TEXTURES: LazyLock<
-    Mutex<
-        std::collections::HashMap<
-            balvr_packets::StreamSourceId,
-            balvr_packets::overlay_ipc::PcCompositeTextureInfo,
-        >,
-    >,
-> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+#[derive(Default)]
+struct PcCompositeState {
+    panels: Vec<balvr_packets::VrPcOverlayPanel>,
+    sources: Vec<balvr_packets::StreamSourceId>,
+    textures: std::collections::HashMap<balvr_packets::StreamSourceId, ValidSharedTexture>,
+}
+
+static PC_COMPOSITE: LazyLock<Mutex<PcCompositeState>> =
+    LazyLock::new(|| Mutex::new(PcCompositeState::default()));
 
 pub fn set_vr_pc_overlay_panels_and_sources(
     mut panels: Vec<balvr_packets::VrPcOverlayPanel>,
     sources: Vec<balvr_packets::StreamSourceId>,
 ) -> bool {
     panels.truncate(8);
-    *VR_PC_OVERLAY_PANELS.lock() = panels;
-    let mut prev = VR_PC_COMPOSITE_SOURCES.lock();
-    if *prev != sources {
-        *prev = sources;
+    let mut state = PC_COMPOSITE.lock();
+    state.panels = panels;
+    if state.sources != sources {
+        state.sources = sources;
         true
     } else {
         false
@@ -907,23 +920,28 @@ pub fn set_vr_pc_overlay_panels_and_sources(
 }
 
 pub fn has_vr_pc_overlay_panels() -> bool {
-    !VR_PC_OVERLAY_PANELS.lock().is_empty() && !PC_COMPOSITE_TEXTURES.lock().is_empty()
+    let state = PC_COMPOSITE.lock();
+    !state.panels.is_empty() && !state.textures.is_empty()
 }
 
 pub fn set_pc_composite_textures(
     textures: Vec<balvr_packets::overlay_ipc::PcCompositeTextureInfo>,
 ) {
-    let mut map = PC_COMPOSITE_TEXTURES.lock();
-    map.clear();
+    let mut state = PC_COMPOSITE.lock();
+    state.textures.clear();
     for tex in textures {
-        map.insert(tex.source, tex);
+        let source = tex.source;
+        if let Some(valid) = ValidSharedTexture::from_info(tex) {
+            state.textures.insert(source, valid);
+        }
     }
 }
 
 pub fn clear_pc_composite_state() {
-    VR_PC_OVERLAY_PANELS.lock().clear();
-    VR_PC_COMPOSITE_SOURCES.lock().clear();
-    PC_COMPOSITE_TEXTURES.lock().clear();
+    let mut state = PC_COMPOSITE.lock();
+    state.panels.clear();
+    state.sources.clear();
+    state.textures.clear();
 }
 
 /// Color-correction sliders of the running streamer, copied without cloning the rest of the
@@ -1187,23 +1205,16 @@ impl ServerCoreContext {
     pub fn vr_pc_overlay_quads_recentered(
         &self,
     ) -> Vec<balvr_common::openxr_session::VrPcOverlayQuad> {
-        let panels = VR_PC_OVERLAY_PANELS.lock().clone();
-        if panels.is_empty() {
-            return Vec::new();
-        }
-        let textures = PC_COMPOSITE_TEXTURES.lock();
-        if textures.is_empty() {
+        let state = PC_COMPOSITE.lock();
+        if state.panels.is_empty() || state.textures.is_empty() {
             return Vec::new();
         }
         let tm = self.connection_context.tracking_manager.read();
-        let mut out = Vec::with_capacity(panels.len());
-        for p in &panels {
-            let Some(tex) = textures.get(&p.source) else {
+        let mut out = Vec::with_capacity(state.panels.len());
+        for p in &state.panels {
+            let Some(tex) = state.textures.get(&p.source) else {
                 continue;
             };
-            if tex.shared_handle == 0 || tex.width == 0 || tex.height == 0 {
-                continue;
-            }
             let pose = tm.recenter_pose(Pose {
                 orientation: Quat::from_array(p.orientation).normalize(),
                 position: Vec3::from_array(p.position),

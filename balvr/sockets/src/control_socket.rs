@@ -112,19 +112,18 @@ fn framed_send<S: Serialize>(
     Ok(())
 }
 
-pub(crate) enum FrameReadPhase {
+enum FrameReadPhase {
     Prefix {
         buf: [u8; FRAMED_PREFIX_LENGTH],
         filled: usize,
     },
     Payload {
-        target_len: usize,
         filled: usize,
     },
 }
 
 impl FrameReadPhase {
-    pub(crate) const fn new() -> Self {
+    const fn new() -> Self {
         Self::Prefix {
             buf: [0; FRAMED_PREFIX_LENGTH],
             filled: 0,
@@ -132,76 +131,89 @@ impl FrameReadPhase {
     }
 }
 
-fn framed_recv<R: DeserializeOwned>(
-    socket: &mut TcpStream,
-    buffer: &mut Vec<u8>,
-    phase: &mut FrameReadPhase,
-    timeout: Duration,
-) -> ConResult<R> {
-    let deadline = Instant::now() + timeout;
+pub(crate) struct FramedReader {
+    buffer: Vec<u8>,
+    phase: FrameReadPhase,
+}
 
-    loop {
-        match phase {
-            FrameReadPhase::Prefix { buf, filled } => {
-                while *filled < FRAMED_PREFIX_LENGTH {
-                    match socket.read(&mut buf[*filled..]) {
-                        Ok(0) => con_bail!("Control socket closed by peer"),
-                        Ok(count) => {
-                            *filled += count;
-                            if *filled < FRAMED_PREFIX_LENGTH && Instant::now() >= deadline {
-                                return balvr_common::try_again();
-                            }
-                        }
-                        Err(e) if balvr_common::is_retryable_io_error(&e) => {
-                            if Instant::now() >= deadline {
-                                return balvr_common::try_again();
-                            }
-                        }
-                        Err(e) => return Err(e).handle_try_again(),
-                    }
-                }
-                let payload_size = u32::from_le_bytes(*buf) as usize;
-                if payload_size > MAX_FRAMED_PAYLOAD_LENGTH {
-                    con_bail!("Control packet too large: {payload_size} bytes");
-                }
-                buffer.resize(payload_size, 0);
-                *phase = FrameReadPhase::Payload {
-                    target_len: payload_size,
-                    filled: 0,
-                };
-            }
-            FrameReadPhase::Payload { target_len, filled } => {
-                while *filled < *target_len {
-                    match socket.read(&mut buffer[*filled..*target_len]) {
-                        Ok(0) => con_bail!("Control socket closed by peer"),
-                        Ok(count) => {
-                            *filled += count;
-                            if *filled < *target_len && Instant::now() >= deadline {
-                                return balvr_common::try_again();
-                            }
-                        }
-                        Err(e) if balvr_common::is_retryable_io_error(&e) => {
-                            if Instant::now() >= deadline {
-                                return balvr_common::try_again();
-                            }
-                        }
-                        Err(e) => return Err(e).handle_try_again(),
-                    }
-                }
-                break;
-            }
+impl FramedReader {
+    pub(crate) fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            phase: FrameReadPhase::new(),
         }
     }
 
-    let (packet, _) = bincode::serde::decode_from_slice(
-        buffer,
-        config::standard().with_limit::<MAX_FRAMED_PAYLOAD_LENGTH>(),
-    )
-    .to_con()?;
+    fn recv<R: DeserializeOwned>(
+        &mut self,
+        socket: &mut TcpStream,
+        timeout: Duration,
+    ) -> ConResult<R> {
+        let deadline = Instant::now() + timeout;
 
-    *phase = FrameReadPhase::new();
+        loop {
+            match &mut self.phase {
+                FrameReadPhase::Prefix { buf, filled } => {
+                    while *filled < FRAMED_PREFIX_LENGTH {
+                        match socket.read(&mut buf[*filled..]) {
+                            Ok(0) => con_bail!("Control socket closed by peer"),
+                            Ok(count) => {
+                                *filled += count;
+                                if *filled < FRAMED_PREFIX_LENGTH && Instant::now() >= deadline {
+                                    return balvr_common::try_again();
+                                }
+                            }
+                            Err(e) if balvr_common::is_retryable_io_error(&e) => {
+                                if Instant::now() >= deadline {
+                                    return balvr_common::try_again();
+                                }
+                            }
+                            Err(e) => return Err(e).handle_try_again(),
+                        }
+                    }
+                    let payload_size = u32::from_le_bytes(*buf) as usize;
+                    if payload_size > MAX_FRAMED_PAYLOAD_LENGTH {
+                        con_bail!("Control packet too large: {payload_size} bytes");
+                    }
+                    self.buffer.resize(payload_size, 0);
+                    self.phase = FrameReadPhase::Payload { filled: 0 };
+                }
+                FrameReadPhase::Payload { filled } => {
+                    let target_len = self.buffer.len();
+                    while *filled < target_len {
+                        match socket.read(&mut self.buffer[*filled..target_len]) {
+                            Ok(0) => con_bail!("Control socket closed by peer"),
+                            Ok(count) => {
+                                *filled += count;
+                                if *filled < target_len && Instant::now() >= deadline {
+                                    return balvr_common::try_again();
+                                }
+                            }
+                            Err(e) if balvr_common::is_retryable_io_error(&e) => {
+                                if Instant::now() >= deadline {
+                                    return balvr_common::try_again();
+                                }
+                            }
+                            Err(e) => return Err(e).handle_try_again(),
+                        }
+                    }
+                    break;
+                }
+            }
+        }
 
-    Ok(packet)
+        // Reset phase before deserializing so a corrupt payload never leaves the reader stuck in
+        // `Payload { filled: target_len }` re-decoding the same buffer on future `recv()` calls.
+        self.phase = FrameReadPhase::new();
+
+        let (packet, _) = bincode::serde::decode_from_slice(
+            &self.buffer,
+            config::standard().with_limit::<MAX_FRAMED_PAYLOAD_LENGTH>(),
+        )
+        .to_con()?;
+
+        Ok(packet)
+    }
 }
 
 pub struct ControlSocketSender<T> {
@@ -218,19 +230,13 @@ impl<S: Serialize> ControlSocketSender<S> {
 
 pub struct ControlSocketReceiver<T> {
     pub(crate) inner: TcpStream,
-    pub(crate) buffer: Vec<u8>,
-    pub(crate) read_phase: FrameReadPhase,
+    pub(crate) reader: FramedReader,
     pub(crate) _phantom: PhantomData<T>,
 }
 
 impl<R: DeserializeOwned> ControlSocketReceiver<R> {
     pub fn recv(&mut self, timeout: Duration) -> ConResult<R> {
-        framed_recv(
-            &mut self.inner,
-            &mut self.buffer,
-            &mut self.read_phase,
-            timeout,
-        )
+        self.reader.recv(&mut self.inner, timeout)
     }
 }
 
@@ -244,8 +250,7 @@ pub fn get_server_listener(timeout: Duration) -> Result<TcpListener> {
 // the specified types can be exchanged
 pub struct ProtoControlSocket {
     pub(crate) inner: TcpStream,
-    recv_buffer: Vec<u8>,
-    read_phase: FrameReadPhase,
+    reader: FramedReader,
 }
 
 pub enum PeerType<'a> {
@@ -265,8 +270,7 @@ impl ProtoControlSocket {
         Ok((
             Self {
                 inner: socket,
-                recv_buffer: vec![],
-                read_phase: FrameReadPhase::new(),
+                reader: FramedReader::new(),
             },
             peer_ip,
         ))
@@ -277,12 +281,7 @@ impl ProtoControlSocket {
     }
 
     pub fn recv<R: DeserializeOwned>(&mut self, timeout: Duration) -> ConResult<R> {
-        framed_recv(
-            &mut self.inner,
-            &mut self.recv_buffer,
-            &mut self.read_phase,
-            timeout,
-        )
+        self.reader.recv(&mut self.inner, timeout)
     }
 
     pub fn split<S: Serialize, R: DeserializeOwned>(
@@ -299,8 +298,7 @@ impl ProtoControlSocket {
             },
             ControlSocketReceiver {
                 inner: self.inner,
-                buffer: self.recv_buffer,
-                read_phase: self.read_phase,
+                reader: self.reader,
                 _phantom: PhantomData,
             },
         ))
@@ -319,24 +317,24 @@ mod tests {
         let (mut socket, _) = listener.accept().unwrap();
         let timeout = Duration::from_secs(1);
         socket.set_read_timeout(Some(timeout)).unwrap();
-        let mut buffer = Vec::new();
-        let mut phase = FrameReadPhase::new();
+        let mut reader = FramedReader::new();
 
         peer.write_all(&[1, 0]).unwrap();
         assert!(matches!(
-            framed_recv::<u8>(&mut socket, &mut buffer, &mut phase, Duration::ZERO),
+            reader.recv::<u8>(&mut socket, Duration::ZERO),
             Err(ConnectionError::TryAgain(_))
         ));
         peer.write_all(&[0, 0, 42]).unwrap();
         assert_eq!(
-            framed_recv::<u8>(&mut socket, &mut buffer, &mut phase, timeout)
+            reader
+                .recv::<u8>(&mut socket, timeout)
                 .unwrap_or_else(|error| panic!("{error}")),
             42,
         );
 
         drop(peer);
         assert!(matches!(
-            framed_recv::<u8>(&mut socket, &mut buffer, &mut phase, timeout),
+            reader.recv::<u8>(&mut socket, timeout),
             Err(ConnectionError::Other(_))
         ));
     }

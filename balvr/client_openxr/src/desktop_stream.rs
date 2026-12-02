@@ -30,8 +30,9 @@ use balvr_common::{
 use balvr_graphics::{
     CrtBaker, CrtEffect, CrtTarget, DecodedFrame, DesktopFrameBatcher, DesktopOverlayRenderer,
     DesktopPictureBlitter, DesktopPictureTarget, FoveatedFrame, GpuPassTimer, GraphicsContext,
-    MenuQuad, OverlaySurface, PanelColor, PanelEffect, PanelGeometry, PanelSurface,
-    PanelSwapchainImage, PointerRay, QuadMaskParams, QuadPlaneMasker, view_params_for_panel,
+    MenuQuad, OverlaySurface, PanelColor, PanelCompositing, PanelEffect, PanelFrameBlend,
+    PanelGeometry, PanelSurface, PanelSwapchainImage, PointerRay, QuadMaskParams, QuadPlaneMasker,
+    view_params_for_panel,
 };
 use balvr_packets::{
     DesktopGaze, DesktopPlayerState, DesktopShowSource, DesktopSourceDetail, DesktopStreamConfig,
@@ -43,6 +44,7 @@ use openxr as xr;
 use std::{
     collections::{HashMap, VecDeque},
     mem::{self, ManuallyDrop},
+    num::NonZeroU64,
     ops::{Deref, DerefMut},
     rc::Rc,
     sync::{
@@ -166,6 +168,51 @@ impl Feed {
     }
 }
 
+/// Previous picture target for frame blending, retaining its GPU allocation across idle periods.
+enum PicturePrevious {
+    None,
+    Idle(DesktopPictureTarget),
+    Fading(DesktopPictureTarget),
+}
+
+impl PicturePrevious {
+    fn fading_target(&self) -> Option<&DesktopPictureTarget> {
+        match self {
+            Self::Fading(target) => Some(target),
+            Self::None | Self::Idle(_) => None,
+        }
+    }
+
+    fn is_fading(&self) -> bool {
+        matches!(self, Self::Fading(_))
+    }
+
+    fn activate_or_alloc(
+        &mut self,
+        alloc: impl FnOnce() -> DesktopPictureTarget,
+    ) -> &mut DesktopPictureTarget {
+        let prev = mem::replace(self, Self::None);
+        let target = match prev {
+            Self::None => alloc(),
+            Self::Idle(t) | Self::Fading(t) => t,
+        };
+        *self = Self::Fading(target);
+        match self {
+            Self::Fading(t) => t,
+            _ => unreachable!(),
+        }
+    }
+
+    fn deactivate(&mut self) {
+        if matches!(self, Self::Fading(_)) {
+            let Self::Fading(target) = mem::replace(self, Self::None) else {
+                unreachable!();
+            };
+            *self = Self::Idle(target);
+        }
+    }
+}
+
 /// One desktop stream's picture, at the stream's picture size.
 struct StreamPicture {
     size: UVec2,
@@ -179,12 +226,11 @@ struct StreamPicture {
     /// With frame blending, the picture `target` replaced, once the stream first blends. Copies
     /// then alternate between the two: each goes into the older one, which becomes `target`, so
     /// fading from the last picture costs no copy of its own.
-    previous: Option<DesktopPictureTarget>,
+    previous: PicturePrevious,
     mip_levels: u32,
-    /// A decoded picture has been copied in, so the eye pass can sample it.
-    ready: bool,
-    /// How many pictures have been copied in, so a CRT drawn from an older one is drawn again.
-    copies: u64,
+    /// `None` until the first decoded picture is copied in; `Some(n)` counts copied pictures
+    /// (`>= 1`) so a CRT drawn from an older one is drawn again.
+    copies: Option<NonZeroU64>,
     blend: FrameBlend,
 }
 
@@ -194,6 +240,26 @@ impl StreamPicture {
         self.foveation.map_or(self.size, |params| {
             self.views * UVec2::from_array(params.encoded_view_resolution)
         })
+    }
+
+    fn is_ready(&self) -> bool {
+        self.copies.is_some()
+    }
+
+    fn copy_count(&self) -> u64 {
+        self.copies.map_or(0, NonZeroU64::get)
+    }
+
+    /// Marks one decoded picture copied into `target`; returns `true` if this is the first copy.
+    fn record_copy(&mut self) -> bool {
+        let was_unready = self.copies.is_none();
+        let next = self.copy_count().saturating_add(1).max(1);
+        self.copies = NonZeroU64::new(next);
+        was_unready
+    }
+
+    fn rollback_newly_ready(&mut self) {
+        self.copies = None;
     }
 }
 
@@ -235,8 +301,6 @@ struct FrameBlend {
     /// True when the latest picture followed the previous one within `BLEND_MAX_INTERVAL`.
     continuous: bool,
     rate: BlendRate,
-    /// The latest picture fades in from the one before it.
-    fading: bool,
 }
 
 impl FrameBlend {
@@ -291,10 +355,10 @@ impl FrameBlend {
     }
 
     /// The weight of the latest picture against the one before at `now`: 0 as it arrives, 1
-    /// one smoothed interval later, when the next is due. 1 when it does not fade.
+    /// one smoothed interval later, when the next is due. Only used while `PicturePrevious::Fading`.
     fn weight(&self, now: Instant) -> f32 {
         match (self.arrived, &self.rate) {
-            (Some(arrived), BlendRate::Measured { smoothed, .. }) if self.fading => {
+            (Some(arrived), BlendRate::Measured { smoothed, .. }) => {
                 let age = now.saturating_duration_since(arrived).as_secs_f32();
                 (age / *smoothed).clamp(0.0, 1.0)
             }
@@ -2258,10 +2322,9 @@ impl DesktopStreamContext {
                 self.format,
                 mip_count,
             ),
-            previous: None,
+            previous: PicturePrevious::None,
             mip_levels: mip_count,
-            ready: false,
-            copies: 0,
+            copies: None,
             blend: FrameBlend::default(),
         }
     }
@@ -2682,12 +2745,11 @@ impl DesktopStreamContext {
                 picture.blend.arrive(Instant::now());
                 // Judged on every picture, so the hysteresis sees the whole rate.
                 let slow = picture.blend.blending(display_interval);
-                let blends = picture.ready && Some(stream) != looked && slow;
-                let fades = blends && picture.blend.follows();
-                if fades {
+                let blends = picture.is_ready() && Some(stream) != looked && slow;
+                if blends && picture.blend.follows() {
                     // Same size, format and mips, so either one is the picture.
                     let (size, mip_levels) = (picture.size, picture.mip_levels);
-                    let previous = picture.previous.get_or_insert_with(|| {
+                    let previous = picture.previous.activate_or_alloc(|| {
                         DesktopPictureTarget::new(
                             Rc::clone(&self.gfx_context),
                             size,
@@ -2696,8 +2758,9 @@ impl DesktopStreamContext {
                         )
                     });
                     mem::swap(&mut picture.target, previous);
+                } else {
+                    picture.previous.deactivate();
                 }
-                picture.blend.fading = fades;
             }
             // A frame whose center never arrived, as one decoded before the first recorded,
             // takes the stream's starting center. Every view of it was squeezed around it.
@@ -2717,11 +2780,9 @@ impl DesktopStreamContext {
                 foveation,
                 visible,
             });
-            if !picture.ready {
+            if picture.record_copy() {
                 newly_ready.push(stream);
             }
-            picture.ready = true;
-            picture.copies += 1;
         }
         if !overlay_mode {
             for &timestamp in &reported_timestamps {
@@ -2823,7 +2884,7 @@ impl DesktopStreamContext {
         let rollback_newly_ready = |streams: &mut HashMap<u8, DesktopStreamSlot>, ids: &[u8]| {
             for &id in ids {
                 if let Some(pic) = streams.get_mut(&id).and_then(|s| s.picture.shown_mut()) {
-                    pic.ready = false;
+                    pic.rollback_newly_ready();
                 }
             }
         };
@@ -2839,8 +2900,8 @@ impl DesktopStreamContext {
         let mut promoted_panel_ids: Vec<u64> = Vec::new();
         let mut pending_quad_copies: Vec<(u8, u64)> = Vec::new();
         let mut pending_quad_masks: Vec<(u8, u64, UVec2, QuadMaskParams)> = Vec::new();
-        let mut acquired_quad_streams: Vec<u8> = Vec::new();
-        let mut acquired_mask_keys: Vec<(u8, u8)> = Vec::new();
+        let mut acquired_quad_streams: Vec<(u8, u64)> = Vec::new();
+        let mut acquired_mask_keys: Vec<((u8, u8), u64, QuadMaskParams)> = Vec::new();
         let supports_cylinder = self
             .xr_session
             .instance()
@@ -2889,7 +2950,7 @@ impl DesktopStreamContext {
                     self.streams
                         .get(&pic.stream)
                         .and_then(|s| s.picture.shown())
-                        .is_some_and(|s| s.ready)
+                        .is_some_and(StreamPicture::is_ready)
                         && (pic.curve.abs() < 1e-4 || (pic.curve > 1e-4 && supports_cylinder))
                         && pic.opacity >= 0.999
                         && pic.shade >= 0.999
@@ -3021,7 +3082,7 @@ impl DesktopStreamContext {
                     continue;
                 };
                 let size = stream_pic.size;
-                let copies = stream_pic.copies;
+                let copies = stream_pic.copy_count();
                 if piece.planes.is_empty() && piece.cyl.is_none() {
                     let need_new = self
                         .quad_targets
@@ -3054,13 +3115,14 @@ impl DesktopStreamContext {
                         }
                     }
                     if let Some(qt) = self.quad_targets.get_mut(&pic.stream) {
-                        if qt.last_copies != copies {
+                        let already_acquired =
+                            acquired_quad_streams.iter().any(|&(s, _)| s == pic.stream);
+                        if !already_acquired && qt.last_copies != copies {
                             match graphics::acquire_swapchain_image(&mut qt.swapchain) {
                                 Ok(img_idx) => {
                                     let dst_vk = qt.images[img_idx as usize];
-                                    qt.last_copies = copies;
                                     pending_quad_copies.push((pic.stream, dst_vk));
-                                    acquired_quad_streams.push(pic.stream);
+                                    acquired_quad_streams.push((pic.stream, copies));
                                 }
                                 Err(error) => {
                                     error!("Quad fast-path acquire failed: {error:?}");
@@ -3142,15 +3204,13 @@ impl DesktopStreamContext {
                             match graphics::acquire_swapchain_image(&mut mt.swapchain) {
                                 Ok(img_idx) => {
                                     let dst_vk = mt.images[img_idx as usize];
-                                    mt.last_copies = copies;
-                                    mt.last_params = mask_params;
                                     pending_quad_masks.push((
                                         pic.stream,
                                         dst_vk,
                                         size,
                                         mask_params,
                                     ));
-                                    acquired_mask_keys.push(key);
+                                    acquired_mask_keys.push((key, copies, mask_params));
                                 }
                                 Err(error) => {
                                     error!("Quad mask acquire failed: {error:?}");
@@ -3238,11 +3298,14 @@ impl DesktopStreamContext {
         // panel is seen does not depend on the order, only what is shaded for nothing.
         let head = (eye_views[0].pose.position + eye_views[1].pose.position) / 2.0;
         surfaces.sort_by(|a, b| {
-            a.cutout.cmp(&b.cutout).then_with(|| {
-                a.center
-                    .distance_squared(head)
-                    .total_cmp(&b.center.distance_squared(head))
-            })
+            a.compositing
+                .is_cutout()
+                .cmp(&b.compositing.is_cutout())
+                .then_with(|| {
+                    a.center
+                        .distance_squared(head)
+                        .total_cmp(&b.center.distance_squared(head))
+                })
         });
 
         // A stream whose last frame arrived while its panels were out of view (or promoted to
@@ -3261,8 +3324,7 @@ impl DesktopStreamContext {
             }
             let prev_dirty = picture
                 .previous
-                .as_ref()
-                .filter(|_| picture.blend.fading)
+                .fading_target()
                 .is_some_and(DesktopPictureTarget::has_dirty_mipmaps);
             if picture.target.has_dirty_mipmaps() || prev_dirty {
                 extra_dirty_mips.push((stream, prev_dirty));
@@ -3290,7 +3352,7 @@ impl DesktopStreamContext {
                         .streams
                         .get(&p.stream)
                         .and_then(|s| s.picture.shown())
-                        .is_some_and(|s| s.blend.fading)
+                        .is_some_and(|s| s.previous.is_fading())
             });
             let can_cache = !needs_dark_room_pass
                 && pending_crts.is_empty()
@@ -3313,12 +3375,24 @@ impl DesktopStreamContext {
                         v.y.to_bits().hash(&mut h);
                         v.z.to_bits().hash(&mut h);
                     }
-                    s.cutout.hash(&mut h);
-                    s.blend_over.hash(&mut h);
+                    match s.compositing {
+                        PanelCompositing::Opaque => 0u8.hash(&mut h),
+                        PanelCompositing::Translucent { opacity } => {
+                            1u8.hash(&mut h);
+                            opacity.to_bits().hash(&mut h);
+                        }
+                        PanelCompositing::Cutout {
+                            blend_over,
+                            opacity,
+                        } => {
+                            2u8.hash(&mut h);
+                            blend_over.hash(&mut h);
+                            opacity.to_bits().hash(&mut h);
+                        }
+                    }
                     s.curve.to_bits().hash(&mut h);
                     s.shade.to_bits().hash(&mut h);
-                    s.opacity.to_bits().hash(&mut h);
-                    s.blend.to_bits().hash(&mut h);
+                    s.frame_blend.map(|b| b.weight.to_bits()).hash(&mut h);
                     s.color.brightness.to_bits().hash(&mut h);
                     s.color.contrast.to_bits().hash(&mut h);
                     s.color.saturation.to_bits().hash(&mut h);
@@ -3365,10 +3439,32 @@ impl DesktopStreamContext {
             if let Some(cached_views) = cache_hit {
                 (None, PanelSubmit::Cached(cached_views))
             } else {
+                let rollback_acquisitions = |streams: &mut HashMap<u8, DesktopStreamSlot>,
+                                             quad_targets: &mut HashMap<u8, QuadSwapchain>,
+                                             quad_mask_targets: &mut HashMap<
+                    (u8, u8),
+                    QuadMaskSwapchain,
+                >| {
+                    rollback_newly_ready(streams, &newly_ready);
+                    for &(stream, _) in &acquired_quad_streams {
+                        if let Some(qt) = quad_targets.get_mut(&stream) {
+                            let _ = qt.swapchain.release_image();
+                        }
+                    }
+                    for &(key, _, _) in &acquired_mask_keys {
+                        if let Some(mt) = quad_mask_targets.get_mut(&key) {
+                            let _ = mt.swapchain.release_image();
+                        }
+                    }
+                };
                 let left = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[0]) {
                     Ok(index) => index,
                     Err(error) => {
-                        rollback_newly_ready(&mut self.streams, &newly_ready);
+                        rollback_acquisitions(
+                            &mut self.streams,
+                            &mut self.quad_targets,
+                            &mut self.quad_mask_targets,
+                        );
                         return Err(error);
                     }
                 };
@@ -3376,7 +3472,11 @@ impl DesktopStreamContext {
                     Ok(index) => index,
                     Err(error) => {
                         self.panel_swapchains[0].release_image().ok();
-                        rollback_newly_ready(&mut self.streams, &newly_ready);
+                        rollback_acquisitions(
+                            &mut self.streams,
+                            &mut self.quad_targets,
+                            &mut self.quad_mask_targets,
+                        );
                         return Err(error);
                     }
                 };
@@ -3454,7 +3554,7 @@ impl DesktopStreamContext {
                             self.streams.get(&stream).and_then(|s| s.picture.shown())
                         {
                             rec.ensure_mipmaps(&picture.target);
-                            if prev_dirty && let Some(previous) = &picture.previous {
+                            if prev_dirty && let Some(previous) = picture.previous.fading_target() {
                                 rec.ensure_mipmaps(previous);
                             }
                         }
@@ -3471,8 +3571,10 @@ impl DesktopStreamContext {
                                 .and_then(|s| s.picture.shown()),
                         ) {
                             if job.bake_previous
-                                && let (Some(prev_crt), Some(prev_pic)) =
-                                    (bake.previous.fading_target(), &stream.previous)
+                                && let (Some(prev_crt), Some(prev_pic)) = (
+                                    bake.previous.fading_target(),
+                                    stream.previous.fading_target(),
+                                )
                             {
                                 rec.bake_crt(
                                     &self.crt_baker,
@@ -3561,13 +3663,16 @@ impl DesktopStreamContext {
             });
         }
 
-        for stream in acquired_quad_streams {
+        for (stream, copies) in acquired_quad_streams {
             if let Some(qt) = self.quad_targets.get_mut(&stream) {
+                qt.last_copies = copies;
                 let _ = qt.swapchain.release_image();
             }
         }
-        for key in acquired_mask_keys {
+        for (key, copies, params) in acquired_mask_keys {
             if let Some(mt) = self.quad_mask_targets.get_mut(&key) {
+                mt.last_copies = copies;
+                mt.last_params = params;
                 let _ = mt.swapchain.release_image();
             }
         }
@@ -3635,7 +3740,7 @@ impl DesktopStreamContext {
                 .streams
                 .get(&picture.stream)
                 .and_then(|slot| slot.picture.shown())
-                .filter(|stream| stream.ready)
+                .filter(|stream| stream.is_ready())
             else {
                 continue;
             };
@@ -3677,7 +3782,7 @@ impl DesktopStreamContext {
                 let uv = picture.uv[eye];
                 let input = CrtInput {
                     picture: stream.target.sample_view(),
-                    copies: stream.copies,
+                    copies: stream.copy_count(),
                     uv,
                     color: picture.color,
                     crt,
@@ -3687,7 +3792,7 @@ impl DesktopStreamContext {
                 }
                 // A fading stream's panel fades between CRTs of its two pictures. The one
                 // drawn last is the previous picture's when only the picture moved on.
-                let previous_picture = stream.previous.as_ref().filter(|_| stream.blend.fading);
+                let previous_picture = stream.previous.fading_target();
                 let mut bake_previous = false;
                 if previous_picture.is_some() {
                     let follows = bake.drawn.as_ref().is_some_and(|drawn| {
@@ -3771,18 +3876,18 @@ impl DesktopStreamContext {
             texture: [texture; 2],
             texture_size: [picture.size; 2],
             uv: [[0.0, 0.0, 1.0, 1.0]; 2],
-            previous: [texture; 2],
-            blend: 1.0,
+            frame_blend: None,
             center: frame.pose.position + orientation * Vec3::Z * MENU_LAYER_OFFSET_M,
             right: orientation * Vec3::X * (frame.width_m * 0.5),
             up: orientation * Vec3::Y * (frame.height_m * 0.5),
             mipmapped: false,
             color: PanelColor::default(),
-            cutout: true,
-            blend_over: true,
+            compositing: PanelCompositing::Cutout {
+                blend_over: true,
+                opacity: 1.0,
+            },
             curve: 0.0,
             shade: 1.0,
-            opacity: 1.0,
         })
     }
 
@@ -3840,18 +3945,18 @@ impl DesktopStreamContext {
             texture: [texture; 2],
             texture_size: [picture.size; 2],
             uv: [[0.0, 0.0, 1.0, 1.0]; 2],
-            previous: [texture; 2],
-            blend: 1.0,
+            frame_blend: None,
             center: frame.pose.position,
             right: orientation * Vec3::X * (frame.width_m * 0.5),
             up: orientation * Vec3::Y * (frame.height_m * 0.5),
             mipmapped: false,
             color: PanelColor::default(),
-            cutout: true,
-            blend_over: true,
+            compositing: PanelCompositing::Cutout {
+                blend_over: true,
+                opacity: alpha,
+            },
             curve: 0.0,
             shade: 1.0,
-            opacity: alpha,
         })
     }
 
@@ -3909,18 +4014,18 @@ impl DesktopStreamContext {
             texture: [texture; 2],
             texture_size: [picture.size; 2],
             uv: [[0.0, 0.0, 1.0, 1.0]; 2],
-            previous: [texture; 2],
-            blend: 1.0,
+            frame_blend: None,
             center: frame.pose.position,
             right: orientation * Vec3::X * (frame.width_m * 0.5),
             up: orientation * Vec3::Y * (frame.height_m * 0.5),
             mipmapped: false,
             color: PanelColor::default(),
-            cutout: true,
-            blend_over: true,
+            compositing: PanelCompositing::Cutout {
+                blend_over: true,
+                opacity: alpha,
+            },
             curve: 0.0,
             shade: 1.0,
-            opacity: alpha,
         })
     }
 
@@ -3971,18 +4076,18 @@ impl DesktopStreamContext {
             texture: [texture; 2],
             texture_size: [picture.size; 2],
             uv: [[0.0, 0.0, 1.0, 1.0]; 2],
-            previous: [texture; 2],
-            blend: 1.0,
+            frame_blend: None,
             center: keyboard.pose.position,
             right: orientation * Vec3::X * (keyboard.width_m * 0.5),
             up: orientation * Vec3::Y * (keyboard.height_m * 0.5),
             mipmapped: picture.target.mipmapped(),
             color: PanelColor::default(),
-            cutout: true,
-            blend_over: true,
+            compositing: PanelCompositing::Cutout {
+                blend_over: true,
+                opacity: 1.0,
+            },
             curve: 0.0,
             shade: 1.0,
-            opacity: 1.0,
         })
     }
 }
@@ -4027,28 +4132,36 @@ fn panel_surface(
     crt: [Option<&CrtBake>; 2],
     now: Instant,
 ) -> Option<PanelSurface> {
-    if !stream.ready {
+    if !stream.is_ready() {
         return None;
     }
     let weight = stream.blend.weight(now);
-    let (texture, texture_size, previous, blend, uv, mipmapped, color, cutout) =
+    let (texture, texture_size, frame_blend, uv, mipmapped, color, compositing) =
         match picture.effect {
             PanelEffect::None => {
                 let current = stream.target.sample_view();
-                // Fading implies a previous picture; without one the current is never read twice.
-                let (previous, blend) = match &stream.previous {
-                    Some(previous) => (previous.sample_view(), weight),
-                    None => (current, 1.0),
+                let frame_blend = stream
+                    .previous
+                    .fading_target()
+                    .map(|previous| PanelFrameBlend {
+                        previous: [previous.sample_view(); 2],
+                        weight,
+                    });
+                let compositing = if picture.opacity < 0.999 {
+                    PanelCompositing::Translucent {
+                        opacity: picture.opacity,
+                    }
+                } else {
+                    PanelCompositing::Opaque
                 };
                 (
                     [current; 2],
                     [stream.target.size(); 2],
-                    [previous; 2],
-                    blend,
+                    frame_blend,
                     picture.uv,
                     stream.target.mipmapped(),
                     picture.color,
-                    false,
+                    compositing,
                 )
             }
             // The whole CRT picture, with the panel's color correction already drawn into it.
@@ -4059,20 +4172,25 @@ fn panel_surface(
                 let texture_size = [left.target.size(), right.target.size()];
                 let faded_from =
                     |bake: &CrtBake| bake.previous.fading_target().map(CrtTarget::sample_view);
-                let (previous, blend) = match (faded_from(left), faded_from(right)) {
-                    (Some(left), Some(right)) => ([left, right], weight),
-                    _ => (texture, 1.0),
+                let frame_blend = match (faded_from(left), faded_from(right)) {
+                    (Some(left), Some(right)) => Some(PanelFrameBlend {
+                        previous: [left, right],
+                        weight,
+                    }),
+                    _ => None,
                 };
                 let uv = [[0.0, 0.0, 1.0, 1.0]; 2];
                 (
                     texture,
                     texture_size,
-                    previous,
-                    blend,
+                    frame_blend,
                     uv,
                     left.target.mipmapped(),
                     PanelColor::default(),
-                    true,
+                    PanelCompositing::Cutout {
+                        blend_over: false,
+                        opacity: picture.opacity,
+                    },
                 )
             }
         };
@@ -4081,18 +4199,15 @@ fn panel_surface(
         texture,
         texture_size,
         uv,
-        previous,
-        blend,
+        frame_blend,
         center: picture.pose.position,
         right: orientation * Vec3::X * (picture.width_m * 0.5),
         up: orientation * Vec3::Y * (picture.height_m * 0.5),
         mipmapped,
         color,
-        cutout,
-        blend_over: false,
+        compositing,
         curve: picture.curve,
         shade: picture.shade,
-        opacity: picture.opacity,
     })
 }
 
@@ -4997,7 +5112,6 @@ mod tests {
             blend.arrive(at(ms));
         }
         assert!(blend.blending(display));
-        blend.fading = true;
         assert_eq!(blend.weight(at(133)), 0.0);
         let half = blend.weight(at(150));
         assert!((half - 0.5).abs() < 0.05, "{half}");

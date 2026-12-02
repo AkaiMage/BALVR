@@ -82,8 +82,45 @@ struct SharedExportTex {
     uint32_t width = 0;
     uint32_t height = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    uint64_t lastSerial = UINT64_MAX;
+    std::optional<uint64_t> lastSerial;
 };
+
+static std::optional<SharedExportTex> create_shared_export_tex(
+    ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format
+) {
+    D3D11_TEXTURE2D_DESC sharedDesc{};
+    sharedDesc.Width = width;
+    sharedDesc.Height = height;
+    sharedDesc.MipLevels = 1;
+    sharedDesc.ArraySize = 1;
+    sharedDesc.Format = format;
+    sharedDesc.SampleDesc.Count = 1;
+    sharedDesc.Usage = D3D11_USAGE_DEFAULT;
+    sharedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    sharedDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+    ComPtr<ID3D11Texture2D> tex;
+    if (FAILED(device->CreateTexture2D(&sharedDesc, nullptr, &tex)) || !tex) {
+        return std::nullopt;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    if (FAILED(device->CreateRenderTargetView(tex.Get(), nullptr, &rtv)) || !rtv) {
+        return std::nullopt;
+    }
+    ComPtr<IDXGIResource> dxgiRes;
+    HANDLE h = nullptr;
+    if (FAILED(tex.As(&dxgiRes)) || !dxgiRes || FAILED(dxgiRes->GetSharedHandle(&h)) || !h) {
+        return std::nullopt;
+    }
+    SharedExportTex out;
+    out.tex = std::move(tex);
+    out.rtv = std::move(rtv);
+    out.handle = reinterpret_cast<uint64_t>(h);
+    out.width = width;
+    out.height = height;
+    out.format = format;
+    return out;
+}
 
 static std::map<std::pair<uint32_t, uint64_t>, SharedExportTex> g_shared_exports;
 
@@ -1386,44 +1423,24 @@ extern "C" uint32_t balvr_desktop_export_shared(
         // Always export as DXGI_FORMAT_B8G8R8A8_UNORM so legacy KMT shared handles succeed
         // across D3D11 -> Vulkan even when the desktop monitor is 10-bit/HDR/B8G8R8X8.
         constexpr DXGI_FORMAT kExportFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
-        auto& slot = g_shared_exports[{ c.kind, c.id }];
-        if (!slot.tex || slot.width != desc.Width || slot.height != desc.Height) {
-            slot = {};
-            D3D11_TEXTURE2D_DESC sharedDesc{};
-            sharedDesc.Width = desc.Width;
-            sharedDesc.Height = desc.Height;
-            sharedDesc.MipLevels = 1;
-            sharedDesc.ArraySize = 1;
-            sharedDesc.Format = kExportFormat;
-            sharedDesc.SampleDesc.Count = 1;
-            sharedDesc.Usage = D3D11_USAGE_DEFAULT;
-            sharedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-            sharedDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-
-            ComPtr<ID3D11Texture2D> tex;
-            if (FAILED(device->CreateTexture2D(&sharedDesc, nullptr, &tex)) || !tex) {
+        const auto key = std::make_pair(c.kind, c.id);
+        auto it = g_shared_exports.find(key);
+        if (it == g_shared_exports.end()
+            || it->second.width != desc.Width
+            || it->second.height != desc.Height) {
+            auto created = create_shared_export_tex(device, desc.Width, desc.Height, kExportFormat);
+            if (!created) {
+                if (it != g_shared_exports.end()) {
+                    g_shared_exports.erase(it);
+                }
                 continue;
             }
-            ComPtr<ID3D11RenderTargetView> rtv;
-            if (FAILED(device->CreateRenderTargetView(tex.Get(), nullptr, &rtv)) || !rtv) {
-                continue;
-            }
-            ComPtr<IDXGIResource> dxgiRes;
-            HANDLE h = nullptr;
-            if (FAILED(tex.As(&dxgiRes)) || !dxgiRes || FAILED(dxgiRes->GetSharedHandle(&h)) || !h) {
-                continue;
-            }
-            slot.tex = tex;
-            slot.rtv = rtv;
-            slot.handle = reinterpret_cast<uint64_t>(h);
-            slot.width = desc.Width;
-            slot.height = desc.Height;
-            slot.format = kExportFormat;
-            slot.lastSerial = UINT64_MAX;
+            it = g_shared_exports.insert_or_assign(key, std::move(*created)).first;
         }
+        auto& slot = it->second;
 
         const uint64_t serial = c.serial ? *c.serial : 0;
-        if (slot.lastSerial != serial || serial == 0) {
+        if (!slot.lastSerial || *slot.lastSerial != serial || serial == 0) {
             if (desc.Format == kExportFormat) {
                 context->CopySubresourceRegion(slot.tex.Get(), 0, 0, 0, 0, c.texture, 0, nullptr);
             } else {

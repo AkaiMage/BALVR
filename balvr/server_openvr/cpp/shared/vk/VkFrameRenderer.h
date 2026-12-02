@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 struct FfiVrPcOverlayMask;
@@ -123,7 +124,9 @@ public:
     // clean VR game scene (`m_baseVrSceneImg`) independently of the game's render framerate.
     // Returns the new RenderTimeline() value, or 0 if unavailable / no active PC panels.
     uint64_t RecompositePcOverlayFrame(uint64_t targetTimestampNs);
-    bool HasBaseVrScene() const { return m_hasBaseVrScene.load(std::memory_order_acquire); }
+    bool HasBaseVrScene() const {
+        return m_pcOverlay.hasBaseSceneFast.load(std::memory_order_acquire);
+    }
 
     // Converts a slice of the rendered output image (offsetX, dst.width x dst.height) directly
     // into a multi-planar NV12 or P010 VkImage on the async compute queue.
@@ -197,6 +200,9 @@ private:
         VkImageLayout directLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
     );
 #ifdef _WIN32
+    void SyncAndEvictOverlayCache(
+        const FfiVrPcOverlayMask& pcOverlayMask, uint32_t pcOverlayCount
+    );
     void RecordPcOverlayPasses(
         VkCommandBuffer cmd,
         const FfiVrPcOverlayMask& pcOverlayMask,
@@ -205,12 +211,51 @@ private:
     );
 #endif
 
+    // Explicit post-processing topology built once in Startup() so image allocations,
+    // pipeline creation, and dispatch order share a single source of truth.
+    struct PassthroughOutput {};
+    struct UnfusedChain {
+        bool grain = false;
+        bool colorCorrection = false;
+    };
+    struct FusedFfrOutput {
+        bool grain = false;
+        bool colorCorrection = false;
+    };
+    using PostProcessTopology = std::variant<PassthroughOutput, UnfusedChain, FusedFfrOutput>;
+
+    bool HasFfe() const { return std::holds_alternative<FusedFfrOutput>(m_postTopology); }
+    bool HasGrain() const {
+        if (const auto* u = std::get_if<UnfusedChain>(&m_postTopology)) {
+            return u->grain;
+        }
+        if (const auto* f = std::get_if<FusedFfrOutput>(&m_postTopology)) {
+            return f->grain;
+        }
+        return false;
+    }
+    bool HasColorCorrection() const {
+        if (const auto* u = std::get_if<UnfusedChain>(&m_postTopology)) {
+            return u->colorCorrection;
+        }
+        if (const auto* f = std::get_if<FusedFfrOutput>(&m_postTopology)) {
+            return f->colorCorrection;
+        }
+        return false;
+    }
+    bool UsesUnfusedGrain() const {
+        const auto* u = std::get_if<UnfusedChain>(&m_postTopology);
+        return u && u->grain;
+    }
+    bool UsesUnfusedColor() const {
+        const auto* u = std::get_if<UnfusedChain>(&m_postTopology);
+        return u && u->colorCorrection;
+    }
+
     std::shared_ptr<VkContext> m_ctx;
     bool m_initialized = false;
     bool m_enableHdr = false;
-    bool m_enableGrain = false;
-    bool m_enableColorCorrection = false;
-    bool m_enableFfe = false;
+    PostProcessTopology m_postTopology = PassthroughOutput{};
     float m_grainThreshold = 0.0f;
     uint32_t m_renderWidth = 0;
     uint32_t m_renderHeight = 0;
@@ -241,12 +286,6 @@ private:
     VkImageResource m_dummyR16{};
     VkImageResource m_dummyRg16{};
     VkImageResource m_dummyR32f{};
-    // Lazily allocated R32_SFLOAT per-pixel depth buffer for PC-composited VR overlay quads.
-    VkImageResource m_pcOverlayDepthImg{};
-    // Lazily allocated snapshot of the clean pre-panel VR game scene for independent 90 Hz
-    // PC overlay re-compositing when the VR game drops below display refresh rate.
-    VkImageResource m_baseVrSceneImg{};
-    std::atomic<bool> m_hasBaseVrScene{ false };
 
     // Ring of CompositeParams UBO slots (enough for multi-layer + quads across kCmdRingSize).
     static constexpr uint32_t kMaxCompositeSlots = 64;
@@ -263,7 +302,6 @@ private:
 
     // Working images.
     VkImageResource m_composedImg{};
-    VkImageResource m_grainLumaImg{};
     VkImageResource m_grainMaskImg{};
     VkImageResource m_grainOutImg{};
     VkImageResource m_colorOutImg{};
@@ -288,6 +326,8 @@ private:
     mutable std::mutex m_renderedMutex;
     std::optional<RenderedFrameMeta> m_renderedMeta;
 
+    // PC-composited VR overlay state, all mutated and validated under `m_recordMutex`.
+    enum class BaseSceneState : uint8_t { Empty, Valid };
 #ifdef _WIN32
     struct ImportedPcOverlayTex {
         VkImageResource img{};
@@ -295,8 +335,23 @@ private:
         uint32_t height = 0;
         uint32_t dxgiFormat = 0;
     };
-    std::unordered_map<uint64_t, ImportedPcOverlayTex> m_pcOverlayCache;
 #endif
+    struct PcOverlayState {
+        // Lazily allocated R32_SFLOAT per-pixel depth buffer for PC-composited VR overlay quads.
+        VkImageResource depthImg{};
+        // Lazily allocated snapshot of the clean pre-panel VR game scene for independent 90 Hz
+        // PC overlay re-compositing when the VR game drops below display refresh rate.
+        VkImageResource baseVrSceneImg{};
+        BaseSceneState baseSceneState = BaseSceneState::Empty;
+        // Lock-free hint for early-out; RecompositePcOverlayFrame re-checks baseSceneState under
+        // m_recordMutex before touching baseVrSceneImg.
+        std::atomic<bool> hasBaseSceneFast{ false };
+#ifdef _WIN32
+        std::unordered_map<uint64_t, ImportedPcOverlayTex> cache;
+        std::optional<uint64_t> lastFailedHandle;
+#endif
+    };
+    PcOverlayState m_pcOverlay{};
 };
 
 } // namespace balvr::vk

@@ -6,11 +6,14 @@
 
 #include "balvr_server/Settings.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include <vulkan/vulkan.h>
@@ -79,23 +82,22 @@ private:
 
     // Resource for each process
     struct ProcessResource {
-        vr::SharedTextureHandle_t sharedHandles[3];
-        int fds[3];
-        SwapTextureSetDesc_t textDesc;
-        uint32_t pid;
+        vr::SharedTextureHandle_t sharedHandles[3] = { 0, 0, 0 };
+        int fds[3] = { -1, -1, -1 };
+        SwapTextureSetDesc_t textDesc = {};
+        uint32_t pid = 0;
+        uint32_t nextIndex = 0;
     };
-    std::map<vr::SharedTextureHandle_t, std::pair<ProcessResource*, int>> m_handleMap;
-    void CleanupProcessResource(ProcessResource* processResource);
+    std::map<vr::SharedTextureHandle_t, std::pair<std::shared_ptr<ProcessResource>, int>>
+        m_handleMap;
+    void CleanupProcessResource(const std::shared_ptr<ProcessResource>& processResource);
 
     static const int MAX_LAYERS = 10;
-    int m_submitLayer;
-    SubmitLayerPerEye_t m_submitLayers[MAX_LAYERS][2];
-    vr::HmdQuaternion_t m_prevFramePoseRotation;
-    vr::HmdQuaternion_t m_framePoseRotation;
-    uint64_t m_targetTimestampNs;
-    uint64_t m_prevTargetTimestampNs;
-    // Track current texture index for each eye to avoid UB with uninitialized data
-    std::map<ProcessResource*, uint32_t> m_swapchainIndices;
+    int m_submitLayer = 0;
+    SubmitLayerPerEye_t m_submitLayers[MAX_LAYERS][2] = {};
+    vr::HmdQuaternion_t m_framePoseRotation = {};
+    uint64_t m_targetTimestampNs = 0;
+    uint64_t m_prevTargetTimestampNs = 0;
 
     std::array<vr::SharedTextureHandle_t, 6> layer0Texts {};
 
@@ -170,6 +172,5 @@ private:
     // Invalid until the client's projection arrives, and the reprojection
     // stays off until then because it has no FOV to build a ray from.
     std::mutex m_viewParamsMutex;
-    FfiViewParams m_viewParams[2] {};
-    bool m_viewParamsValid = false;
+    std::optional<std::array<FfiViewParams, 2>> m_viewParams;
 };

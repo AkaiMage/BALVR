@@ -139,10 +139,8 @@ static bool BuildWarpParams(
 }
 
 void OvrDirectModeComponent::SetViewParams(const FfiViewParams params[2]) {
-    std::unique_lock<std::mutex> lock(m_viewParamsMutex);
-    m_viewParams[0] = params[0];
-    m_viewParams[1] = params[1];
-    m_viewParamsValid = true;
+    std::lock_guard<std::mutex> lock(m_viewParamsMutex);
+    m_viewParams = std::array<FfiViewParams, 2> { params[0], params[1] };
 }
 
 OvrDirectModeComponent::OvrDirectModeComponent(std::shared_ptr<PoseHistory> poseHistory)
@@ -280,21 +278,18 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
             if (enc.warpCapable()) {
                 auto latest = m_poseHistory->GetLatestPose();
 
-                FfiViewParams viewParams[2];
-                bool viewParamsValid;
+                std::optional<std::array<FfiViewParams, 2>> viewParams;
                 {
-                    std::unique_lock<std::mutex> vpLock(m_viewParamsMutex);
-                    viewParams[0] = m_viewParams[0];
-                    viewParams[1] = m_viewParams[1];
-                    viewParamsValid = m_viewParamsValid;
+                    std::lock_guard<std::mutex> vpLock(m_viewParamsMutex);
+                    viewParams = m_viewParams;
                 }
 
-                if (latest && viewParamsValid
+                if (latest && viewParams
                     && BuildWarpParams(
                         job.renderOrientation,
                         latest->motion.pose.orientation,
-                        viewParams[0].fov,
-                        viewParams[1].fov,
+                        (*viewParams)[0].fov,
+                        (*viewParams)[1].fov,
                         warpParams
                     )) {
                     stampTimestampNs = latest->targetTimestampNs;
@@ -346,10 +341,9 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         pSwapTextureSetDesc->nSampleCount
     );
 
-    ProcessResource* processResource = new ProcessResource();
+    auto processResource = std::make_shared<ProcessResource>();
     processResource->textDesc = *pSwapTextureSetDesc;
     processResource->pid = unPid;
-    m_swapchainIndices[processResource] = 0;
 
     {
         auto pid = getpid();
@@ -362,6 +356,20 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
     );
 
     uint32_t creationFlags = static_cast<uint32_t>(vk::ImageCreateFlagBits::eMutableFormat);
+
+    auto cleanupLocal = [&]() {
+        for (int j = 0; j < 3; j++) {
+            if (processResource->sharedHandles[j]) {
+                vr::VRIPCResourceManager()->UnrefResource(processResource->sharedHandles[j]);
+                processResource->sharedHandles[j] = 0;
+            }
+            if (processResource->fds[j] >= 0) {
+                close(processResource->fds[j]);
+                processResource->fds[j] = -1;
+            }
+            pOutSwapTextureSet->rSharedTextureHandles[j] = 0;
+        }
+    };
 
     for (int i = 0; i < 3; i++) {
         vr::SharedTextureHandle_t myHandle = 0;
@@ -379,32 +387,37 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
             &myHandle
         );
 
-        uint64_t ipcHandle = 0;
-        vr::VRIPCResourceManager()->RefResource(myHandle, &ipcHandle);
-
         if (!success) {
             Error("VRCIPCResourceManager: Failed to create shared texture\n");
-            CleanupProcessResource(processResource);
+            cleanupLocal();
             return;
         }
 
-        int fd = 0;
+        uint64_t ipcHandle = 0;
+        vr::VRIPCResourceManager()->RefResource(myHandle, &ipcHandle);
+
+        int fd = -1;
         auto ret = vr::VRIPCResourceManager()->ReceiveSharedFd(ipcHandle, &fd);
         if (ret == false) {
             Error("Failed to get fd for texture\n");
             vr::VRIPCResourceManager()->UnrefResource(myHandle);
-            CleanupProcessResource(processResource);
+            cleanupLocal();
             return;
         }
 
         processResource->fds[i] = fd;
         processResource->sharedHandles[i] = myHandle;
-
-        m_handleMap.insert(
-            std::make_pair(processResource->sharedHandles[i], std::make_pair(processResource, i))
-        );
         pOutSwapTextureSet->rSharedTextureHandles[i] = myHandle;
         Info("Created Texture %d %p\n", i, processResource->sharedHandles[i]);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_presentMutex);
+        for (int i = 0; i < 3; i++) {
+            m_handleMap.insert(
+                std::make_pair(processResource->sharedHandles[i], std::make_pair(processResource, i))
+            );
+        }
     }
 }
 
@@ -413,35 +426,35 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
 void OvrDirectModeComponent::DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle) {
     Info("DestroySwapTextureSet %p\n", sharedTextureHandle);
 
-    m_presentMutex.lock();
+    std::lock_guard<std::mutex> lock(m_presentMutex);
     auto id = m_handleMap.find(sharedTextureHandle);
     if (id != m_handleMap.end()) {
-        ProcessResource* p = id->second.first;
+        auto p = id->second.first;
         CleanupProcessResource(p);
     } else {
         Debug("Requested to destroy not managing texture. handle:%p\n", sharedTextureHandle);
     }
-    m_presentMutex.unlock();
 }
 
 /** Used to purge all texture sets for a given process. */
 void OvrDirectModeComponent::DestroyAllSwapTextureSets(uint32_t unPid) {
     Info("DestroyAllSwapTextureSets pid=%d\n", unPid);
 
-    m_presentMutex.lock();
-    std::vector<ProcessResource*> resourcesToDestroy;
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+    std::vector<std::shared_ptr<ProcessResource>> resourcesToDestroy;
     for (auto it = m_handleMap.begin(); it != m_handleMap.end(); ++it) {
         if (it->second.first->pid == unPid && it->second.second == 0) {
             resourcesToDestroy.push_back(it->second.first);
         }
     }
-    for (auto* p : resourcesToDestroy) {
+    for (const auto& p : resourcesToDestroy) {
         CleanupProcessResource(p);
     }
-    m_presentMutex.unlock();
 }
 
-void OvrDirectModeComponent::CleanupProcessResource(ProcessResource* processResource) {
+void OvrDirectModeComponent::CleanupProcessResource(
+    const std::shared_ptr<ProcessResource>& processResource
+) {
     for (int i = 0; i < 3; i++) {
         if (processResource->sharedHandles[i]) {
             vr::VRIPCResourceManager()->UnrefResource(processResource->sharedHandles[i]);
@@ -453,8 +466,6 @@ void OvrDirectModeComponent::CleanupProcessResource(ProcessResource* processReso
             processResource->fds[i] = -1;
         }
     }
-    m_swapchainIndices.erase(processResource);
-    delete processResource;
 }
 
 /** After Present returns, calls this to get the next index to use for rendering. */
@@ -463,26 +474,25 @@ void OvrDirectModeComponent::GetNextSwapTextureSetIndex(
 ) {
     Debug("OvrDirectModeComponent::GetNextSwapTextureSetIndex");
 
-    m_presentMutex.lock();
+    std::lock_guard<std::mutex> lock(m_presentMutex);
     for (int eye = 0; eye < 2; eye++) {
         auto it = m_handleMap.find(sharedTextureHandles[eye]);
         if (it == m_handleMap.end()) {
             continue;
         }
-        auto& idx = m_swapchainIndices[it->second.first];
+        auto& idx = it->second.first->nextIndex;
         idx = (idx + 1) % 3;
         if (pIndices) {
             (*pIndices)[eye] = idx;
         }
     }
-    m_presentMutex.unlock();
 }
 
 /** Call once per layer to draw for this frame.  One shared texture handle per eye.  Textures must
  * be created using CreateSwapTextureSet and should be alternated per frame.  Call Present once all
  * layers have been submitted. */
 void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]) {
-    m_presentMutex.lock();
+    std::lock_guard<std::mutex> lock(m_presentMutex);
 
     auto pPose = &perEye[0].mHmdPose; // TODO: are both poses the same? Name HMD suggests yes.
 
@@ -498,7 +508,6 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
             m_prevTargetTimestampNs = m_targetTimestampNs;
             m_targetTimestampNs = pose->targetTimestampNs;
 
-            m_prevFramePoseRotation = m_framePoseRotation;
             m_framePoseRotation.x = pose->motion.pose.orientation.x;
             m_framePoseRotation.y = pose->motion.pose.orientation.y;
             m_framePoseRotation.z = pose->motion.pose.orientation.z;
@@ -515,8 +524,6 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
     } else {
         Warn("Too many layers submitted!\n");
     }
-
-    m_presentMutex.unlock();
 }
 
 /** Submits queued layers for display. */

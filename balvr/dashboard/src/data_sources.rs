@@ -289,10 +289,30 @@ impl DataSources {
             let layout = filesystem_layout.clone();
             move || {
                 use balvr_adb::{WiredConnection, WiredConnectionStatus, WiredOwnership};
-                let mut connection = None;
-                let mut retry_at = Instant::now();
+                enum WiredWaitPhase {
+                    Ready,
+                    PostHotplug,
+                    BackoffUntil(Instant),
+                }
+                struct WiredPrepState {
+                    connection: Option<WiredConnection>,
+                    phase: WiredWaitPhase,
+                }
+                impl WiredPrepState {
+                    fn reset(&mut self) {
+                        self.connection = None;
+                        self.phase = WiredWaitPhase::Ready;
+                    }
+                    fn on_usb_change(&mut self) {
+                        // A USB hotplug cancels any active error backoff so replugging recovers immediately.
+                        self.phase = WiredWaitPhase::PostHotplug;
+                    }
+                }
+                let mut prep = WiredPrepState {
+                    connection: None,
+                    phase: WiredWaitPhase::Ready,
+                };
                 let mut last_gen = crate::remote_launcher::current_usb_generation();
-                let mut follow_up_recheck = false;
                 while running.value() {
                     let publish = |next| set_wired_preparation(&status, next, &waker);
                     enum WiredAction {
@@ -326,121 +346,127 @@ impl DataSources {
                             None
                         }
                         WiredAction::StreamerOwned => {
-                            connection = None;
-                            follow_up_recheck = false;
+                            prep.reset();
                             publish(WiredPreparationStatus::StreamerOwned);
                             None
                         }
                         WiredAction::Disabled => {
-                            connection = None;
-                            retry_at = Instant::now();
-                            follow_up_recheck = false;
+                            prep.reset();
                             publish(WiredPreparationStatus::Disabled);
                             None
                         }
                         WiredAction::Prepare(settings) => {
                             match WiredOwnership::try_dashboard() {
                                 Ok(None) => {
-                                    connection = None;
-                                    retry_at = Instant::now();
-                                    follow_up_recheck = false;
+                                    prep.reset();
                                     publish(WiredPreparationStatus::StreamerOwned);
                                     Some(Duration::from_secs(2))
                                 }
                                 Err(error) => {
-                                    connection = None;
-                                    follow_up_recheck = false;
+                                    prep.reset();
                                     publish(WiredPreparationStatus::Failed(format!("{error:#}")));
                                     Some(Duration::from_secs(5))
                                 }
-                                Ok(Some(_ownership)) if Instant::now() >= retry_at => {
-                                    let result = (|| {
-                                        if connection.is_none() {
-                                            publish(WiredPreparationStatus::Checking);
-                                            connection = Some(WiredConnection::new(
-                                                &layout,
-                                                |done, total| {
-                                                    let phase = total.map_or_else(
-                                                        || "Downloading USB tools".to_owned(),
-                                                        |total| {
-                                                            format!(
-                                                                "Downloading USB tools: {}%",
-                                                                done * 100 / total.max(1)
-                                                            )
-                                                        },
-                                                    );
+                                Ok(Some(_ownership)) => match prep.phase {
+                                    WiredWaitPhase::BackoffUntil(deadline)
+                                        if Instant::now() < deadline =>
+                                    {
+                                        Some(deadline.saturating_duration_since(Instant::now()))
+                                    }
+                                    WiredWaitPhase::Ready
+                                    | WiredWaitPhase::PostHotplug
+                                    | WiredWaitPhase::BackoffUntil(_) => {
+                                        let post_hotplug =
+                                            matches!(prep.phase, WiredWaitPhase::PostHotplug);
+                                        let result = (|| {
+                                            if prep.connection.is_none() {
+                                                publish(WiredPreparationStatus::Checking);
+                                                prep.connection = Some(WiredConnection::new(
+                                                    &layout,
+                                                    |done, total| {
+                                                        let phase = total.map_or_else(
+                                                            || "Downloading USB tools".to_owned(),
+                                                            |total| {
+                                                                format!(
+                                                                    "Downloading USB tools: {}%",
+                                                                    done * 100 / total.max(1)
+                                                                )
+                                                            },
+                                                        );
+                                                        publish(WiredPreparationStatus::Preparing(
+                                                            phase,
+                                                        ));
+                                                    },
+                                                )?);
+                                            }
+                                            prep.connection.as_ref().unwrap().prepare(
+                                                &settings.wired_client_type,
+                                                settings
+                                                    .wired_client_autolaunch
+                                                    .as_option()
+                                                    .cloned(),
+                                                |phase| {
                                                     publish(WiredPreparationStatus::Preparing(
-                                                        phase,
-                                                    ));
+                                                        phase.to_owned(),
+                                                    ))
                                                 },
-                                            )?);
-                                        }
-                                        connection.as_ref().unwrap().prepare(
-                                            &settings.wired_client_type,
-                                            settings.wired_client_autolaunch.as_option().cloned(),
-                                            |phase| {
-                                                publish(WiredPreparationStatus::Preparing(
-                                                    phase.to_owned(),
-                                                ))
-                                            },
-                                        )
-                                    })();
-                                    let (next, wait) = match result {
-                                        Ok(WiredConnectionStatus::Ready) => {
-                                            follow_up_recheck = false;
-                                            (
-                                                WiredPreparationStatus::Ready,
-                                                if cfg!(windows) {
+                                            )
+                                        })();
+                                        let (next, wait) = match result {
+                                            Ok(WiredConnectionStatus::Ready) => {
+                                                prep.phase = WiredWaitPhase::Ready;
+                                                (
+                                                    WiredPreparationStatus::Ready,
+                                                    if cfg!(windows) {
+                                                        None
+                                                    } else {
+                                                        Some(Duration::from_secs(3))
+                                                    },
+                                                )
+                                            }
+                                            Ok(WiredConnectionStatus::NoDevice) => {
+                                                prep.phase = WiredWaitPhase::Ready;
+                                                let wait = if post_hotplug {
+                                                    Some(Duration::from_millis(1500))
+                                                } else if cfg!(windows) {
                                                     None
                                                 } else {
                                                     Some(Duration::from_secs(3))
-                                                },
-                                            )
-                                        }
-                                        Ok(WiredConnectionStatus::NoDevice) => {
-                                            let wait = if follow_up_recheck {
-                                                follow_up_recheck = false;
-                                                Some(Duration::from_millis(1500))
-                                            } else if cfg!(windows) {
-                                                None
-                                            } else {
-                                                Some(Duration::from_secs(3))
-                                            };
-                                            (WiredPreparationStatus::Unplugged, wait)
-                                        }
-                                        Ok(WiredConnectionStatus::AuthorizationNeeded) => {
-                                            follow_up_recheck = false;
-                                            (
-                                                WiredPreparationStatus::AuthorizationNeeded,
-                                                Some(Duration::from_secs(2)),
-                                            )
-                                        }
-                                        Ok(WiredConnectionStatus::NotReady(reason)) => {
-                                            follow_up_recheck = false;
-                                            (
-                                                WiredPreparationStatus::Preparing(reason),
-                                                Some(Duration::from_secs(2)),
-                                            )
-                                        }
-                                        Err(error) => {
-                                            // Slow failures (install, permissions) must not spin or
-                                            // flicker every frame. Reconnect remains safe on retry.
-                                            retry_at = Instant::now() + Duration::from_secs(10);
-                                            follow_up_recheck = false;
-                                            (
-                                                WiredPreparationStatus::Failed(format!(
-                                                    "{error:#}"
-                                                )),
-                                                Some(Duration::from_secs(10)),
-                                            )
-                                        }
-                                    };
-                                    publish(next);
-                                    wait
-                                }
-                                Ok(Some(_)) => {
-                                    Some(retry_at.saturating_duration_since(Instant::now()))
-                                }
+                                                };
+                                                (WiredPreparationStatus::Unplugged, wait)
+                                            }
+                                            Ok(WiredConnectionStatus::AuthorizationNeeded) => {
+                                                prep.phase = WiredWaitPhase::Ready;
+                                                (
+                                                    WiredPreparationStatus::AuthorizationNeeded,
+                                                    Some(Duration::from_secs(2)),
+                                                )
+                                            }
+                                            Ok(WiredConnectionStatus::NotReady(reason)) => {
+                                                prep.phase = WiredWaitPhase::Ready;
+                                                (
+                                                    WiredPreparationStatus::Preparing(reason),
+                                                    Some(Duration::from_secs(2)),
+                                                )
+                                            }
+                                            Err(error) => {
+                                                // Slow failures (install, permissions) must not spin or
+                                                // flicker every frame. Reconnect remains safe on retry.
+                                                prep.phase = WiredWaitPhase::BackoffUntil(
+                                                    Instant::now() + Duration::from_secs(10),
+                                                );
+                                                (
+                                                    WiredPreparationStatus::Failed(format!(
+                                                        "{error:#}"
+                                                    )),
+                                                    Some(Duration::from_secs(10)),
+                                                )
+                                            }
+                                        };
+                                        publish(next);
+                                        wait
+                                    }
+                                },
                             }
                         }
                     };
@@ -454,7 +480,7 @@ impl DataSources {
                         return;
                     }
                     if next_gen != last_gen {
-                        follow_up_recheck = true;
+                        prep.on_usb_change();
                         // Coalesce bursty `WM_DEVICECHANGE` notifications on plug/unplug.
                         thread::sleep(Duration::from_millis(400));
                         last_gen = crate::remote_launcher::current_usb_generation();
@@ -849,6 +875,34 @@ impl DataSources {
                     .build()
                     .into();
 
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum VersionProbe {
+                    Unreachable,
+                    Mismatch,
+                    Matched,
+                }
+                struct PingTransition {
+                    connected_changed: bool,
+                    variant_changed: bool,
+                    newly_connected: bool,
+                    now_connected: bool,
+                    retry_immediately: bool,
+                }
+                let probe_streamer_kind = || {
+                    let is_desktop = request_agent
+                        .get(format!("http://127.0.0.1:{port}/api/streamer"))
+                        .header("X-BALVR", "true")
+                        .call()
+                        .ok()
+                        .and_then(|response| response.into_body().read_to_string().ok())
+                        .is_some_and(|body| body.trim() == "desktop");
+                    if is_desktop {
+                        StreamerKind::Desktop
+                    } else {
+                        StreamerKind::SteamVr
+                    }
+                };
+
                 loop {
                     let maybe_server_version = request_agent
                         .get(&uri)
@@ -859,52 +913,43 @@ impl DataSources {
                             Version::from_str(&r.into_body().read_to_string().ok()?).ok()
                         });
 
-                    let connected_version_match = match maybe_server_version {
-                        Some(version) => {
-                            let matches = version == *balvr_common::BALVR_VERSION;
-                            if !matches {
-                                error!(
-                                    "Server version mismatch: found {version}. Please remove all previous BALVR installations"
-                                );
-                            }
-                            Some(matches)
+                    let probe = match maybe_server_version {
+                        Some(version) if version == *balvr_common::BALVR_VERSION => {
+                            VersionProbe::Matched
                         }
-                        None => None,
+                        Some(version) => {
+                            error!(
+                                "Server version mismatch: found {version}. Please remove all previous BALVR installations"
+                            );
+                            VersionProbe::Mismatch
+                        }
+                        None => VersionProbe::Unreachable,
                     };
 
                     // Query `/api/streamer` outside the lock only on the disconnected -> connected transition.
                     let was_connected = streamer_state.lock().is_connected();
-                    let probed_kind = if connected_version_match == Some(true) && !was_connected {
-                        let is_desktop = request_agent
-                            .get(format!("http://127.0.0.1:{port}/api/streamer"))
-                            .header("X-BALVR", "true")
-                            .call()
-                            .ok()
-                            .and_then(|response| response.into_body().read_to_string().ok())
-                            .is_some_and(|body| body.trim() == "desktop");
-                        Some(if is_desktop {
-                            StreamerKind::Desktop
-                        } else {
-                            StreamerKind::SteamVr
-                        })
-                    } else {
-                        None
-                    };
+                    let probed_kind = (probe == VersionProbe::Matched && !was_connected)
+                        .then(&probe_streamer_kind);
 
-                    let (changed, state_variant_changed, newly_connected, now_connected) = {
+                    let transition = {
                         let mut state = streamer_state.lock();
                         let prev = state.connected_kind();
                         let prev_discriminant = std::mem::discriminant(&*state);
                         let mut newly_connected = false;
-                        match connected_version_match {
-                            Some(true) => {
+                        let mut retry_immediately = false;
+                        match probe {
+                            VersionProbe::Matched => {
                                 if let Some(kind) = probed_kind {
                                     info!("Server connected");
                                     *state = StreamerState::Connected { kind };
                                     newly_connected = true;
+                                } else if !state.is_connected() {
+                                    // `events_thread` disconnected between `was_connected` and
+                                    // re-locking; immediately re-probe `/api/streamer` on next iter.
+                                    retry_immediately = true;
                                 }
                             }
-                            Some(false) => {
+                            VersionProbe::Mismatch => {
                                 if state.is_connected() {
                                     info!("Server disconnected");
                                 }
@@ -913,7 +958,7 @@ impl DataSources {
                                     *state = StreamerState::VersionMismatch { local };
                                 }
                             }
-                            None => {
+                            VersionProbe::Unreachable => {
                                 if state.is_connected() {
                                     info!("Server disconnected");
                                 }
@@ -925,26 +970,30 @@ impl DataSources {
                         }
                         let next = state.connected_kind();
                         let next_discriminant = std::mem::discriminant(&*state);
-                        (
-                            prev != next,
-                            prev_discriminant != next_discriminant,
+                        PingTransition {
+                            connected_changed: prev != next,
+                            variant_changed: prev_discriminant != next_discriminant,
                             newly_connected,
-                            next.is_some(),
-                        )
+                            now_connected: next.is_some(),
+                            retry_immediately,
+                        }
                     };
 
-                    if newly_connected {
+                    if transition.newly_connected {
                         shutdown.1.notify_all();
                     }
-                    if state_variant_changed {
+                    if transition.variant_changed {
                         crate::remote_launcher::notify_usb_change();
                     }
-                    if changed {
+                    if transition.connected_changed {
                         waker();
+                    }
+                    if transition.retry_immediately {
+                        continue;
                     }
 
                     // Don't catch up with a burst of pings after a suspend or a stall.
-                    let interval = if now_connected {
+                    let interval = if transition.now_connected {
                         PING_INTERVAL_CONNECTED
                     } else {
                         PING_INTERVAL_DISCONNECTED

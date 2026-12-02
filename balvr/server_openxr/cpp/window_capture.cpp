@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdio.h>
 #include <vector>
 
@@ -43,26 +44,28 @@ struct CallbackState {
     uint32_t frame_count = 0;
 };
 
+struct CopiedSurface {
+    winrt::com_ptr<ID3D11Texture2D> texture;
+    winrt::com_ptr<ID3D11ShaderResourceView> srv;
+    UINT width = 0;
+    UINT height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+
 struct WindowCapture {
     CaptureItem item{ nullptr };
     FramePool pool{ nullptr };
     CaptureSession session{ nullptr };
-    winrt::event_token arrived{};
-    winrt::event_token closed{};
-    bool have_arrived = false;
-    bool have_closed = false;
-    ID3D11Texture2D* copy = nullptr;
-    ID3D11ShaderResourceView* copy_srv = nullptr;
-    UINT copy_width = 0;
-    UINT copy_height = 0;
-    DXGI_FORMAT copy_format = DXGI_FORMAT_UNKNOWN;
+    std::optional<winrt::event_token> arrived;
+    std::optional<winrt::event_token> closed;
+    std::optional<CopiedSurface> copy;
     // When this window was last asked for. A capture not asked for in a while is closed.
     uint64_t seen_ms = 0;
     // The window was in the foreground the last time it was captured.
     bool was_foreground = false;
     // Comparison of the frame just copied with the one before it, waiting for
-    // window_capture_resolve. -1 when none is pending.
-    int diff_slot = -1;
+    // window_capture_resolve.
+    std::optional<uint32_t> diff_slot;
     int32_t pool_width = 0;
     int32_t pool_height = 0;
     uint64_t opened_ms = 0;
@@ -73,14 +76,18 @@ struct WindowCapture {
     // Shared with free-threaded WinRT callbacks so an in-flight callback cannot UAF `this`.
     std::shared_ptr<CallbackState> cb = std::make_shared<CallbackState>();
 
+    ID3D11Texture2D* copy_texture() const {
+        return copy ? copy->texture.get() : nullptr;
+    }
+
     ~WindowCapture() {
-        if (have_arrived && pool) {
-            pool.FrameArrived(arrived);
-            have_arrived = false;
+        if (arrived && pool) {
+            pool.FrameArrived(*arrived);
+            arrived.reset();
         }
-        if (have_closed && item) {
-            item.Closed(closed);
-            have_closed = false;
+        if (closed && item) {
+            item.Closed(*closed);
+            closed.reset();
         }
         if (cb) {
             std::lock_guard<std::mutex> lock(cb->mu);
@@ -102,14 +109,7 @@ struct WindowCapture {
             pool = nullptr;
         }
         item = nullptr;
-        if (copy_srv) {
-            copy_srv->Release();
-            copy_srv = nullptr;
-        }
-        if (copy) {
-            copy->Release();
-            copy = nullptr;
-        }
+        copy.reset();
     }
 };
 
@@ -229,14 +229,15 @@ FrameDiff g_diff;
 
 // Per-HWND heuristics kept at file scope so they are pruned when a window dies or on shutdown
 // instead of accumulating stale state across recycled HWNDs.
-std::map<uint64_t, uint8_t> g_was_video;
-std::map<uint64_t, uint64_t> g_stall_restarted_at;
-std::map<uint64_t, uint64_t> g_resize_restarted_at;
+struct WindowHeuristics {
+    bool was_video = false;
+    uint64_t stall_restarted_at = 0;
+    uint64_t resize_restarted_at = 0;
+};
+std::map<uint64_t, WindowHeuristics> g_heuristics;
 
 void prune_hwnd_heuristics(uint64_t hwnd_value) {
-    g_was_video.erase(hwnd_value);
-    g_stall_restarted_at.erase(hwnd_value);
-    g_resize_restarted_at.erase(hwnd_value);
+    g_heuristics.erase(hwnd_value);
 }
 
 const char* const DIFF_SHADER = R"(
@@ -308,8 +309,8 @@ bool diff_ready(ID3D11Device* device) {
 }
 
 // Queues a comparison of the top-left width x height of `next` with `held`. Returns its slot, or
-// -1 when it cannot be compared and has to count as changed.
-int queue_diff(
+// std::nullopt when it cannot be compared and has to count as changed.
+std::optional<uint32_t> queue_diff(
     ID3D11Device* device,
     ID3D11DeviceContext* context,
     ID3D11Texture2D* next,
@@ -320,11 +321,11 @@ int queue_diff(
 ) {
     if (!heldView || !(nextDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) || !diff_ready(device)
         || g_diff.queued >= DIFF_SLOTS) {
-        return -1;
+        return std::nullopt;
     }
     winrt::com_ptr<ID3D11ShaderResourceView> nextView;
     if (FAILED(device->CreateShaderResourceView(next, nullptr, nextView.put()))) {
-        return -1;
+        return std::nullopt;
     }
     if (g_diff.queued == 0) {
         const UINT zero[4] = {};
@@ -346,7 +347,7 @@ int queue_diff(
     context->CSSetShaderResources(0, 2, noViews);
     context->CSSetUnorderedAccessViews(0, 1, &noTarget, nullptr);
     context->CSSetShader(nullptr, nullptr, 0);
-    return static_cast<int>(slot);
+    return slot;
 }
 
 bool copy_surface(
@@ -355,7 +356,7 @@ bool copy_surface(
     const CaptureFrame& frame,
     WindowCapture& capture
 ) {
-    capture.diff_slot = -1;
+    capture.diff_slot.reset();
     auto access = frame.Surface().as<SurfaceAccess>();
     winrt::com_ptr<ID3D11Texture2D> src;
     HRESULT hr = access->GetInterface(__uuidof(ID3D11Texture2D), src.put_void());
@@ -375,40 +376,32 @@ bool copy_surface(
         width = static_cast<UINT>(content.Width);
         height = static_cast<UINT>(content.Height);
     }
-    const bool recreate = capture.copy == nullptr
-        || capture.copy_width != width
-        || capture.copy_height != height
-        || capture.copy_format != desc.Format;
+    const bool recreate = !capture.copy
+        || capture.copy->width != width
+        || capture.copy->height != height
+        || capture.copy->format != desc.Format;
     if (recreate) {
-        if (capture.copy_srv) {
-            capture.copy_srv->Release();
-            capture.copy_srv = nullptr;
-        }
-        if (capture.copy) {
-            capture.copy->Release();
-            capture.copy = nullptr;
-        }
-        capture.copy_width = 0;
-        capture.copy_height = 0;
-        capture.copy_format = DXGI_FORMAT_UNKNOWN;
-        D3D11_TEXTURE2D_DESC copy = desc;
-        copy.Width = width;
-        copy.Height = height;
-        copy.MiscFlags = 0;
-        copy.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        copy.CPUAccessFlags = 0;
-        copy.Usage = D3D11_USAGE_DEFAULT;
-        copy.MipLevels = 1;
-        copy.ArraySize = 1;
-        copy.SampleDesc.Count = 1;
-        copy.SampleDesc.Quality = 0;
-        if (FAILED(device->CreateTexture2D(&copy, nullptr, &capture.copy))) {
+        capture.copy.reset();
+        D3D11_TEXTURE2D_DESC copyDesc = desc;
+        copyDesc.Width = width;
+        copyDesc.Height = height;
+        copyDesc.MiscFlags = 0;
+        copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        copyDesc.CPUAccessFlags = 0;
+        copyDesc.Usage = D3D11_USAGE_DEFAULT;
+        copyDesc.MipLevels = 1;
+        copyDesc.ArraySize = 1;
+        copyDesc.SampleDesc.Count = 1;
+        copyDesc.SampleDesc.Quality = 0;
+        CopiedSurface surface;
+        if (FAILED(device->CreateTexture2D(&copyDesc, nullptr, surface.texture.put()))) {
             return false;
         }
-        capture.copy_width = width;
-        capture.copy_height = height;
-        capture.copy_format = desc.Format;
-        device->CreateShaderResourceView(capture.copy, nullptr, &capture.copy_srv);
+        surface.width = width;
+        surface.height = height;
+        surface.format = desc.Format;
+        device->CreateShaderResourceView(surface.texture.get(), nullptr, surface.srv.put());
+        capture.copy = std::move(surface);
     }
     D3D11_BOX box{};
     box.right = width;
@@ -417,10 +410,10 @@ bool copy_surface(
     // The held picture is compared before the copy replaces it. A new texture has nothing to
     // compare with.
     capture.diff_slot = recreate
-        ? -1
-        : queue_diff(device, context, src.get(), desc, capture.copy_srv, width, height);
-    context->CopySubresourceRegion(capture.copy, 0, 0, 0, 0, src.get(), 0, &box);
-    return capture.copy != nullptr;
+        ? std::nullopt
+        : queue_diff(device, context, src.get(), desc, capture.copy->srv.get(), width, height);
+    context->CopySubresourceRegion(capture.copy->texture.get(), 0, 0, 0, 0, src.get(), 0, &box);
+    return capture.copy.has_value();
 }
 
 void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint64_t hwnd_value) {
@@ -475,12 +468,10 @@ void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint6
         } catch (...) {
         }
     });
-    capture.have_arrived = true;
     capture.closed = item.Closed([cb](auto&&, auto&&) {
         std::lock_guard<std::mutex> lock(cb->mu);
         cb->dead = true;
     });
-    capture.have_closed = true;
     session.StartCapture();
     fprintf(
         stderr, "BALVR desktop: capturing window %llu\n", static_cast<unsigned long long>(hwnd_value)
@@ -491,9 +482,7 @@ void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint6
 
 void window_capture_shutdown() {
     g_windows.clear();
-    g_was_video.clear();
-    g_stall_restarted_at.clear();
-    g_resize_restarted_at.clear();
+    g_heuristics.clear();
     g_diff = FrameDiff{};
     g_winrt_device = nullptr;
     g_device_raw = nullptr;
@@ -555,14 +544,14 @@ void window_capture_resolve(ID3D11DeviceContext* context) {
     }
     for (auto& entry : g_windows) {
         WindowCapture& capture = *entry.second;
-        if (capture.diff_slot < 0) {
+        if (!capture.diff_slot) {
             continue;
         }
         // An unreadable result counts as a change: a missed one would freeze the panel.
-        if (!read || changed[capture.diff_slot] != 0) {
+        if (!read || changed[*capture.diff_slot] != 0) {
             capture.serial = next_content_serial();
         }
-        capture.diff_slot = -1;
+        capture.diff_slot.reset();
     }
 }
 
@@ -611,22 +600,23 @@ static ID3D11Texture2D* capture_window_picture(
     capture.seen_ms = g_frame_ms;
     if (!IsWindow(hwnd)) {
         g_windows.erase(found);
+        prune_hwnd_heuristics(hwnd_value);
         return nullptr;
     }
     // A minimized window draws nothing. Keep its last picture rather than restart the session
     // every time it stays silent or copy the title-bar stub. Focus coming back restarts it.
     if (IsIconic(hwnd)) {
-        return capture.copy;
+        return capture.copy_texture();
     }
     bool restart = false;
     {
         std::lock_guard<std::mutex> lock(capture.cb->mu);
         const uint64_t now = g_frame_ms;
         if (capture.cb->fast_interval_ms > 0 && capture.cb->fast_interval_ms < 200) {
-            g_was_video[hwnd_value] = 1;
+            g_heuristics[hwnd_value].was_video = true;
         }
-        const auto video_it = g_was_video.find(hwnd_value);
-        const bool video = video_it != g_was_video.end() && video_it->second != 0;
+        const auto h_it = g_heuristics.find(hwnd_value);
+        const bool video = h_it != g_heuristics.end() && h_it->second.was_video;
         bool foreground = g_foreground == hwnd;
         bool gained = foreground && !capture.was_foreground;
         capture.was_foreground = foreground;
@@ -646,9 +636,10 @@ static ID3D11Texture2D* capture_window_picture(
     }
     if (restart) {
         uint64_t now = GetTickCount64();
-        auto at = g_stall_restarted_at.find(hwnd_value);
-        if (at == g_stall_restarted_at.end() || (now > at->second && now - at->second > 800)) {
-            g_stall_restarted_at[hwnd_value] = now;
+        auto& heuristics = g_heuristics[hwnd_value];
+        if (heuristics.stall_restarted_at == 0
+            || (now > heuristics.stall_restarted_at && now - heuristics.stall_restarted_at > 800)) {
+            heuristics.stall_restarted_at = now;
             g_windows.erase(hwnd_value);
             fprintf(
                 stderr,
@@ -675,15 +666,15 @@ static ID3D11Texture2D* capture_window_picture(
     }
     // No frame since the last copy: the window drew nothing new.
     if (!frame || (capture.copy && frame_count == capture.copied_count)) {
-        return capture.copy;
+        return capture.copy_texture();
     }
     try {
         if (!copy_surface(device, context, frame, capture)) {
-            return capture.copy;
+            return capture.copy_texture();
         }
         capture.copied_count = frame_count;
         // A frame that could not be compared counts as new. The rest wait for the comparison.
-        if (capture.diff_slot < 0) {
+        if (!capture.diff_slot) {
             capture.serial = next_content_serial();
         }
         auto size = frame.ContentSize();
@@ -693,9 +684,10 @@ static ID3D11Texture2D* capture_window_picture(
             && (std::abs(size.Width - capture.pool_width) > 16
                 || std::abs(size.Height - capture.pool_height) > 16)) {
             uint64_t now = GetTickCount64();
-            auto at = g_resize_restarted_at.find(hwnd_value);
-            if (at == g_resize_restarted_at.end() || now - at->second > 1000) {
-                g_resize_restarted_at[hwnd_value] = now;
+            auto& heuristics = g_heuristics[hwnd_value];
+            if (heuristics.resize_restarted_at == 0
+                || now - heuristics.resize_restarted_at > 1000) {
+                heuristics.resize_restarted_at = now;
                 g_windows.erase(hwnd_value);
                 fprintf(
                     stderr,
@@ -708,7 +700,7 @@ static ID3D11Texture2D* capture_window_picture(
     } catch (winrt::hresult_error const& error) {
         log_once(hwnd_value, "frame copy failed", static_cast<int32_t>(error.code()));
     }
-    return capture.copy;
+    return capture.copy_texture();
 }
 
 ID3D11Texture2D* capture_window(
