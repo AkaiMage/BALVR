@@ -204,23 +204,81 @@ fn submit_frame(
     }
 }
 
-/// The running stream: a VR game view or a desktop session.
+/// OpenXR session run/pause lifecycle inside the render loop.
+#[derive(Clone, Copy)]
+enum SessionState {
+    WaitingReady,
+    Running,
+    Paused { stopped_at: Instant },
+    PausedIdle,
+}
+
+impl SessionState {
+    fn is_running(self) -> bool {
+        matches!(self, Self::Running)
+    }
+}
+
+/// Desktop stream events that arrived before a `DesktopStreamContext` (either Desktop mode or the
+/// in-VR desktop overlay) existed to receive them.
+#[derive(Default)]
+struct PendingDesktopEvents {
+    streams: Option<DesktopStreams>,
+    shows: Vec<DesktopShowSource>,
+    player_states: Option<Vec<DesktopPlayerState>>,
+    decoder_configs: Vec<(u8, CodecType, Vec<u8>)>,
+}
+
+impl PendingDesktopEvents {
+    fn clear(&mut self) {
+        self.streams = None;
+        self.shows.clear();
+        self.player_states = None;
+        self.decoder_configs.clear();
+    }
+
+    fn push_decoder_config(&mut self, stream: u8, codec: CodecType, config_nal: Vec<u8>) {
+        self.decoder_configs
+            .retain(|(pending, _, _)| *pending != stream);
+        self.decoder_configs.push((stream, codec, config_nal));
+    }
+
+    fn drain_into(&mut self, desktop: &mut DesktopStreamContext) {
+        if let Some(streams) = self.streams.take() {
+            desktop.set_streams(streams);
+        }
+        for show in self.shows.drain(..) {
+            desktop.show_source(show);
+        }
+        if let Some(states) = self.player_states.take() {
+            desktop.set_player_states(states);
+        }
+        for (stream, codec, config_nal) in self.decoder_configs.drain(..) {
+            desktop.maybe_initialize_decoder(stream, codec, config_nal);
+        }
+    }
+}
+
+/// The running stream: a VR game view (with its optional in-VR desktop overlay) or a desktop session.
 enum ActiveStream {
-    Vr(StreamContext),
+    Vr {
+        stream: StreamContext,
+        overlay: Option<DesktopStreamContext>,
+    },
     Desktop(DesktopStreamContext),
 }
 
 impl ActiveStream {
     fn update_reference_space(&mut self) {
         match self {
-            Self::Vr(stream) => stream.update_reference_space(),
+            Self::Vr { stream, .. } => stream.update_reference_space(),
             Self::Desktop(desktop) => desktop.update_reference_space(),
         }
     }
 
     fn set_refresh_rate(&mut self, refresh_rate: f32) {
         match self {
-            Self::Vr(stream) => stream.set_refresh_rate(refresh_rate),
+            Self::Vr { stream, .. } => stream.set_refresh_rate(refresh_rate),
             Self::Desktop(desktop) => desktop.set_refresh_rate(refresh_rate),
         }
     }
@@ -229,8 +287,22 @@ impl ActiveStream {
     /// (unless Desktop Dark Room is active with both flashlights off).
     fn wants_passthrough_layer(&self) -> bool {
         match self {
-            Self::Vr(stream) => stream.wants_passthrough_layer(),
+            Self::Vr { stream, .. } => stream.wants_passthrough_layer(),
             Self::Desktop(desktop) => desktop.wants_passthrough_layer(),
+        }
+    }
+
+    fn desktop_host(&self) -> Option<&DesktopStreamContext> {
+        match self {
+            Self::Vr { overlay, .. } => overlay.as_ref(),
+            Self::Desktop(desktop) => Some(desktop),
+        }
+    }
+
+    fn desktop_host_mut(&mut self) -> Option<&mut DesktopStreamContext> {
+        match self {
+            Self::Vr { overlay, .. } => overlay.as_mut(),
+            Self::Desktop(desktop) => Some(desktop),
         }
     }
 }
@@ -371,7 +443,10 @@ fn try_start_stream<'a>(
             if !context.uses_passthrough() {
                 passthrough.clear();
             }
-            ActiveStream::Vr(context)
+            ActiveStream::Vr {
+                stream: context,
+                overlay: None,
+            }
         }),
         ClientStreamConfig::Desktop(config) => DesktopStreamContext::new(
             Arc::clone(core_context),
@@ -442,18 +517,25 @@ fn openxr_loss(error: xr::sys::Result) -> Option<bool> {
 
 fn stop_xr_session(
     xr_session: &xr::Session<xr::Vulkan>,
-    session_running: &mut bool,
+    session_state: &mut SessionState,
     passthrough_layer: &mut PassthroughState<'_>,
     core_context: &ClientCoreContext,
     disconnect: bool,
 ) {
-    if !*session_running {
+    if !session_state.is_running() {
         if disconnect {
             core_context.request_idle();
+            *session_state = SessionState::PausedIdle;
         }
         return;
     }
-    *session_running = false;
+    *session_state = if disconnect {
+        SessionState::PausedIdle
+    } else {
+        SessionState::Paused {
+            stopped_at: Instant::now(),
+        }
+    };
     passthrough_layer.clear();
     // xrEndSession is only valid in STOPPING. Instance loss often skips that
     // state; a failed end is followed by destroying the session.
@@ -820,9 +902,8 @@ pub fn entry_point() {
                 .write()
                 .select_sources(&lobby_interaction_sources);
 
-            let mut session_running = false;
+            let mut session_state = SessionState::WaitingReady;
             let mut stream_context = None::<ActiveStream>;
-            let mut vr_overlay = None::<DesktopStreamContext>;
             // Shared across Desktop Mode and VR Overlay Mode so panel positions, sizes, pins,
             // anchors, and look settings persist seamlessly across Desktop <-> VR transitions.
             let shared_desktop_panel = Arc::new(balvr_common::parking_lot::Mutex::new(
@@ -835,22 +916,17 @@ pub fn entry_point() {
             // exists used to be dropped, leaving the stream cleared to black.
             let mut pending_stream_config = None::<Box<ClientStreamConfig>>;
             let mut pending_decoder_config = None::<(CodecType, Vec<u8>)>;
-            let mut pending_desktop_streams = None::<DesktopStreams>;
-            let mut pending_desktop_decoder_configs = Vec::<(u8, CodecType, Vec<u8>)>::new();
-            // Videos the PC opened before the desktop stream existed, applied after its catalog.
-            let mut pending_desktop_shows = Vec::<DesktopShowSource>::new();
-            let mut pending_player_states = None::<Vec<DesktopPlayerState>>;
+            let mut pending_desktop = PendingDesktopEvents::default();
 
             const SESSION_PAUSE_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(60);
             let mut event_storage = xr::EventDataBuffer::new();
             let mut headset_is_worn = true;
             let mut instance_lost = false;
-            let mut session_stopped_at: Option<Instant> = None;
             'render_loop: loop {
                 if APP_QUITTING.load(Ordering::Relaxed) {
                     stop_xr_session(
                         &xr_session,
-                        &mut session_running,
+                        &mut session_state,
                         &mut passthrough_layer,
                         &core_context,
                         true,
@@ -866,7 +942,7 @@ pub fn entry_point() {
                             if let Some(lost_instance) = openxr_loss(error) {
                                 stop_xr_session(
                                     &xr_session,
-                                    &mut session_running,
+                                    &mut session_state,
                                     &mut passthrough_layer,
                                     &core_context,
                                     true,
@@ -887,7 +963,7 @@ pub fn entry_point() {
                             );
                             stop_xr_session(
                                 &xr_session,
-                                &mut session_running,
+                                &mut session_state,
                                 &mut passthrough_layer,
                                 &core_context,
                                 true,
@@ -899,7 +975,6 @@ pub fn entry_point() {
                             xr::SessionState::READY => {
                                 match xr_session.begin(xr::ViewConfigurationType::PRIMARY_STEREO) {
                                     Ok(_) => {
-                                        session_stopped_at = None;
                                         core_context.resume();
                                         core_context.set_video_paused(false);
                                         let want_passthrough = stream_context.as_ref().map_or(
@@ -911,7 +986,7 @@ pub fn entry_point() {
                                             platform,
                                             want_passthrough,
                                         );
-                                        session_running = true;
+                                        session_state = SessionState::Running;
                                     }
                                     Err(error) => {
                                         error!("Begin session failed: {error}");
@@ -928,10 +1003,9 @@ pub fn entry_point() {
                                 // resumes on the next vsync without reconnecting. If the headset
                                 // stays stopped past SESSION_PAUSE_DISCONNECT_TIMEOUT, the loop
                                 // below disconnects cleanly.
-                                session_stopped_at = Some(Instant::now());
                                 stop_xr_session(
                                     &xr_session,
-                                    &mut session_running,
+                                    &mut session_state,
                                     &mut passthrough_layer,
                                     &core_context,
                                     false,
@@ -941,7 +1015,7 @@ pub fn entry_point() {
                                 info!("OpenXR session is exiting");
                                 stop_xr_session(
                                     &xr_session,
-                                    &mut session_running,
+                                    &mut session_state,
                                     &mut passthrough_layer,
                                     &core_context,
                                     true,
@@ -952,7 +1026,7 @@ pub fn entry_point() {
                                 info!("OpenXR session lost; the instance will be recreated");
                                 stop_xr_session(
                                     &xr_session,
-                                    &mut session_running,
+                                    &mut session_state,
                                     &mut passthrough_layer,
                                     &core_context,
                                     true,
@@ -1025,7 +1099,7 @@ pub fn entry_point() {
                                         .cloned(),
                                 );
                             }
-                            if session_running {
+                            if session_state.is_running() {
                                 try_start_stream(
                                     &core_context,
                                     &xr_session,
@@ -1045,13 +1119,9 @@ pub fn entry_point() {
                             }
                         }
                         ClientCoreEvent::StreamingStopped => {
-                            vr_overlay = None;
                             pending_stream_config = None;
                             pending_decoder_config = None;
-                            pending_desktop_streams = None;
-                            pending_desktop_decoder_configs.clear();
-                            pending_desktop_shows.clear();
-                            pending_player_states = None;
+                            pending_desktop.clear();
                             passthrough_layer.sync(&xr_session, platform, true);
 
                             interaction_context
@@ -1066,7 +1136,7 @@ pub fn entry_point() {
                             frequency,
                             amplitude,
                         } => {
-                            if !session_running {
+                            if !session_state.is_running() {
                                 continue;
                             }
                             let idx = if device_id == *HAND_LEFT_ID {
@@ -1093,7 +1163,7 @@ pub fn entry_point() {
                             }
                         }
                         ClientCoreEvent::DecoderConfig { codec, config_nal } => {
-                            if let Some(ActiveStream::Vr(stream)) = &mut stream_context {
+                            if let Some(ActiveStream::Vr { stream, .. }) = &mut stream_context {
                                 pending_decoder_config = None;
                                 stream.maybe_initialize_decoder(codec, config_nal);
                             } else {
@@ -1116,10 +1186,10 @@ pub fn entry_point() {
                         }
                         ClientCoreEvent::RealTimeConfig(config) => {
                             pico_color::set_config(config.pico_color_boost.clone());
-                            if let Some(ActiveStream::Vr(stream)) = &mut stream_context {
+                            if let Some(ActiveStream::Vr { stream, .. }) = &mut stream_context {
                                 stream.update_real_time_config(&config);
                             }
-                            if session_running {
+                            if session_state.is_running() {
                                 let want_layer = stream_context
                                     .as_ref()
                                     .map_or(lobby.wants_passthrough(), |stream| {
@@ -1152,30 +1222,33 @@ pub fn entry_point() {
                             }
                         }
                         ClientCoreEvent::DesktopStreams(streams) => {
-                            if let Some(ActiveStream::Desktop(desktop)) = &mut stream_context {
+                            if let Some(desktop) = stream_context
+                                .as_mut()
+                                .and_then(ActiveStream::desktop_host_mut)
+                            {
                                 desktop.set_streams(streams);
-                            } else if let Some(overlay) = &mut vr_overlay {
-                                overlay.set_streams(streams);
                             } else {
-                                pending_desktop_streams = Some(streams);
+                                pending_desktop.streams = Some(streams);
                             }
                         }
                         ClientCoreEvent::DesktopShowSource(show) => {
-                            if let Some(ActiveStream::Desktop(desktop)) = &mut stream_context {
+                            if let Some(desktop) = stream_context
+                                .as_mut()
+                                .and_then(ActiveStream::desktop_host_mut)
+                            {
                                 desktop.show_source(show);
-                            } else if let Some(overlay) = &mut vr_overlay {
-                                overlay.show_source(show);
                             } else {
-                                pending_desktop_shows.push(show);
+                                pending_desktop.shows.push(show);
                             }
                         }
                         ClientCoreEvent::DesktopPlayerStates(states) => {
-                            if let Some(ActiveStream::Desktop(desktop)) = &mut stream_context {
+                            if let Some(desktop) = stream_context
+                                .as_mut()
+                                .and_then(ActiveStream::desktop_host_mut)
+                            {
                                 desktop.set_player_states(states);
-                            } else if let Some(overlay) = &mut vr_overlay {
-                                overlay.set_player_states(states);
                             } else {
-                                pending_player_states = Some(states);
+                                pending_desktop.player_states = Some(states);
                             }
                         }
                         ClientCoreEvent::DesktopDecoderConfig {
@@ -1183,14 +1256,13 @@ pub fn entry_point() {
                             codec,
                             config_nal,
                         } => {
-                            if let Some(ActiveStream::Desktop(desktop)) = &mut stream_context {
+                            if let Some(desktop) = stream_context
+                                .as_mut()
+                                .and_then(ActiveStream::desktop_host_mut)
+                            {
                                 desktop.maybe_initialize_decoder(stream, codec, config_nal);
-                            } else if let Some(overlay) = &mut vr_overlay {
-                                overlay.maybe_initialize_decoder(stream, codec, config_nal);
                             } else {
-                                pending_desktop_decoder_configs
-                                    .retain(|(pending, _, _)| *pending != stream);
-                                pending_desktop_decoder_configs.push((stream, codec, config_nal));
+                                pending_desktop.push_decoder_config(stream, codec, config_nal);
                             }
                         }
                     }
@@ -1204,9 +1276,8 @@ pub fn entry_point() {
                     &shared_desktop_panel,
                     platform,
                     &mut stream_context,
-                    &mut vr_overlay,
                     &mut passthrough_layer,
-                    session_running,
+                    session_state.is_running(),
                     default_view_resolution,
                     max_view_resolution,
                 );
@@ -1216,16 +1287,15 @@ pub fn entry_point() {
                     platform,
                     &shared_desktop_panel,
                     &mut stream_context,
-                    &mut vr_overlay,
                     &mut passthrough_layer,
                     &lobby.hostname(),
                 );
                 // Eagerly initialize the lightweight VR overlay host once VR is streaming so the
                 // Glanceable Wrist Watch HUD works on your very first wrist glance (does NOT spawn
                 // the PC desktop sidecar until Edit Mode or a pinned panel is activated).
-                if session_running
-                    && vr_overlay.is_none()
-                    && let Some(ActiveStream::Vr(stream)) = stream_context.as_ref()
+                if session_state.is_running()
+                    && let Some(ActiveStream::Vr { stream, overlay }) = &mut stream_context
+                    && overlay.is_none()
                 {
                     match DesktopStreamContext::new_overlay(
                         Arc::clone(&core_context),
@@ -1238,78 +1308,56 @@ pub fn entry_point() {
                         30.0,
                         stream.enable_hdr(),
                     ) {
-                        Ok(ctx) => vr_overlay = Some(ctx),
+                        Ok(ctx) => *overlay = Some(ctx),
                         Err(error) => error!("Failed to initialize VR overlay host: {error:#}"),
                     }
                 }
-                if let Some(overlay) = &mut vr_overlay {
-                    if let Some(streams) = pending_desktop_streams.take() {
-                        overlay.set_streams(streams);
-                    }
-                    for (stream, codec, config_nal) in pending_desktop_decoder_configs.drain(..) {
-                        overlay.maybe_initialize_decoder(stream, codec, config_nal);
-                    }
-                    for show in pending_desktop_shows.drain(..) {
-                        overlay.show_source(show);
-                    }
-                    if let Some(states) = pending_player_states.take() {
-                        overlay.set_player_states(states);
-                    }
-                }
 
-                if session_running && stream_context.is_none() {
-                    if let Some(config) = pending_stream_config.take() {
-                        try_start_stream(
-                            &core_context,
-                            &xr_session,
-                            &graphics_context,
-                            &interaction_context,
-                            &shared_desktop_panel,
-                            config,
-                            &mut stream_context,
-                            &mut passthrough_layer,
-                            platform,
-                            headset_is_worn,
-                            default_view_resolution,
-                            max_view_resolution,
-                        );
-                    }
+                if session_state.is_running()
+                    && stream_context.is_none()
+                    && let Some(config) = pending_stream_config.take()
+                {
+                    try_start_stream(
+                        &core_context,
+                        &xr_session,
+                        &graphics_context,
+                        &interaction_context,
+                        &shared_desktop_panel,
+                        config,
+                        &mut stream_context,
+                        &mut passthrough_layer,
+                        platform,
+                        headset_is_worn,
+                        default_view_resolution,
+                        max_view_resolution,
+                    );
                 }
                 match &mut stream_context {
-                    Some(ActiveStream::Vr(stream)) => {
+                    Some(ActiveStream::Vr { stream, overlay }) => {
                         if let Some((codec, config_nal)) = pending_decoder_config.take() {
                             stream.maybe_initialize_decoder(codec, config_nal);
                         }
+                        if let Some(overlay) = overlay {
+                            pending_desktop.drain_into(overlay);
+                        }
                     }
                     Some(ActiveStream::Desktop(desktop)) => {
-                        if let Some(streams) = pending_desktop_streams.take() {
-                            desktop.set_streams(streams);
-                        }
-                        for show in pending_desktop_shows.drain(..) {
-                            desktop.show_source(show);
-                        }
-                        if let Some(states) = pending_player_states.take() {
-                            desktop.set_player_states(states);
-                        }
-                        for (stream, codec, config_nal) in pending_desktop_decoder_configs.drain(..)
-                        {
-                            desktop.maybe_initialize_decoder(stream, codec, config_nal);
-                        }
+                        pending_desktop.drain_into(desktop);
                     }
                     None => (),
                 }
 
-                if !session_running {
+                if !session_state.is_running() {
                     if APP_QUITTING.load(Ordering::Relaxed) {
                         core_context.request_idle();
                         break 'render_loop;
                     }
-                    if let Some(stopped_at) = session_stopped_at
+                    if let SessionState::Paused { stopped_at } = session_state
                         && stopped_at.elapsed() >= SESSION_PAUSE_DISCONNECT_TIMEOUT
                     {
                         info!("OpenXR session stayed paused for >60s; disconnecting stream");
                         core_context.request_idle();
-                        session_stopped_at = None;
+                        session_state = SessionState::PausedIdle;
                     }
                     thread::sleep(Duration::from_millis(100));
                     continue;
@@ -1329,7 +1377,7 @@ pub fn entry_point() {
                         if let Some(lost_instance) = openxr_loss(error) {
                             stop_xr_session(
                                 &xr_session,
-                                &mut session_running,
+                                &mut session_state,
                                 &mut passthrough_layer,
                                 &core_context,
                                 true,
@@ -1350,7 +1398,7 @@ pub fn entry_point() {
                 // so the runtime's `[xrBeginFrame, xrEndFrame]` CPU frame timer reflects actual
                 // swapchain/Vulkan submission time (~0.5 ms) rather than late-latch sleep (~3.5 ms).
                 let prepared_vr = if frame_state.should_render
-                    && let Some(ActiveStream::Vr(stream)) = &mut stream_context
+                    && let Some(ActiveStream::Vr { stream, .. }) = &mut stream_context
                 {
                     Some(stream.prepare_frame(frame_interval, vsync_time))
                 } else {
@@ -1362,7 +1410,7 @@ pub fn entry_point() {
                     if let Some(lost_instance) = openxr_loss(error) {
                         stop_xr_session(
                             &xr_session,
-                            &mut session_running,
+                            &mut session_state,
                             &mut passthrough_layer,
                             &core_context,
                             true,
@@ -1422,8 +1470,8 @@ pub fn entry_point() {
 
                 // todo: allow rendering lobby and stream layers at the same time and add cross fade
                 let rendered = match &mut stream_context {
-                    Some(ActiveStream::Vr(stream)) => stream
-                        .render_prepared(prepared_vr.unwrap(), vsync_time, vr_overlay.as_mut())
+                    Some(ActiveStream::Vr { stream, overlay }) => stream
+                        .render_prepared(prepared_vr.unwrap(), vsync_time, overlay.as_mut())
                         .map(|(vr_layer, inset_quads, overlay_frame, display_time)| {
                             (
                                 FrameLayers::Projection(vr_layer, inset_quads, overlay_frame),
@@ -1510,7 +1558,7 @@ pub fn entry_point() {
                             &layers,
                             allow_empty_retry,
                         );
-                        if let Some(ActiveStream::Vr(stream)) = &mut stream_context {
+                        if let Some(ActiveStream::Vr { stream, .. }) = &mut stream_context {
                             stream.flush_submit_report();
                         }
                     }
@@ -1600,18 +1648,13 @@ fn apply_capture_actions<'a>(
     shared_desktop_panel: &Arc<balvr_common::parking_lot::Mutex<desktop_panel::DesktopPanel>>,
     platform: Platform,
     stream_context: &mut Option<ActiveStream>,
-    vr_overlay: &mut Option<DesktopStreamContext>,
     passthrough_layer: &mut PassthroughState<'a>,
     session_running: bool,
     default_view_resolution: UVec2,
     max_view_resolution: UVec2,
 ) {
-    let vr_hdr = matches!(
-        stream_context.as_ref(),
-        Some(ActiveStream::Vr(stream)) if stream.enable_hdr()
-    );
-    let ensure_vr_overlay = |vr_overlay: &mut Option<DesktopStreamContext>| {
-        if vr_overlay.is_none() {
+    let ensure_vr_overlay = |overlay: &mut Option<DesktopStreamContext>, vr_hdr: bool| {
+        if overlay.is_none() {
             match DesktopStreamContext::new_overlay(
                 Arc::clone(core_context),
                 xr_session.clone(),
@@ -1624,7 +1667,7 @@ fn apply_capture_actions<'a>(
                 vr_hdr,
             ) {
                 Ok(ctx) => {
-                    *vr_overlay = Some(ctx);
+                    *overlay = Some(ctx);
                 }
                 Err(error) => {
                     error!("Failed to initialize in-VR desktop overlay: {error:#}");
@@ -1641,17 +1684,20 @@ fn apply_capture_actions<'a>(
             continue;
         };
         match (action, active) {
-            (capture_button::CaptureGesture::Recenter, ActiveStream::Vr(_))
+            (capture_button::CaptureGesture::Recenter, ActiveStream::Vr { .. })
             | (capture_button::CaptureGesture::Recenter, ActiveStream::Desktop(_)) => {
                 info!("Capture + A/X: recenter");
                 core_context.request_recenter();
             }
-            (capture_button::CaptureGesture::ToggleEditMode, ActiveStream::Vr(_)) => {
+            (
+                capture_button::CaptureGesture::ToggleEditMode,
+                ActiveStream::Vr { stream, overlay },
+            ) => {
                 if !session_running {
                     continue;
                 }
-                if ensure_vr_overlay(vr_overlay)
-                    && let Some(overlay) = vr_overlay.as_mut()
+                if ensure_vr_overlay(overlay, stream.enable_hdr())
+                    && let Some(overlay) = overlay.as_mut()
                 {
                     let next = !overlay.is_overlay_edit_mode();
                     overlay.set_overlay_edit_mode(next);
@@ -1662,12 +1708,12 @@ fn apply_capture_actions<'a>(
                 }
             }
             (capture_button::CaptureGesture::ToggleEditMode, ActiveStream::Desktop(_)) => {}
-            (capture_button::CaptureGesture::Tap, ActiveStream::Vr(_)) => {
+            (capture_button::CaptureGesture::Tap, ActiveStream::Vr { stream, overlay }) => {
                 if !session_running {
                     continue;
                 }
-                if ensure_vr_overlay(vr_overlay)
-                    && let Some(overlay) = vr_overlay.as_mut()
+                if ensure_vr_overlay(overlay, stream.enable_hdr())
+                    && let Some(overlay) = overlay.as_mut()
                 {
                     overlay.on_overlay_capture_tap();
                 }
@@ -1676,12 +1722,15 @@ fn apply_capture_actions<'a>(
                 desktop.on_capture_tap();
                 info!("Capture button: panel menu");
             }
-            (capture_button::CaptureGesture::ToggleKeyboard, ActiveStream::Vr(_)) => {
+            (
+                capture_button::CaptureGesture::ToggleKeyboard,
+                ActiveStream::Vr { stream, overlay },
+            ) => {
                 if !session_running {
                     continue;
                 }
-                if ensure_vr_overlay(vr_overlay)
-                    && let Some(overlay) = vr_overlay.as_mut()
+                if ensure_vr_overlay(overlay, stream.enable_hdr())
+                    && let Some(overlay) = overlay.as_mut()
                 {
                     if !overlay.is_overlay_edit_mode() {
                         overlay.set_overlay_edit_mode(true);
@@ -1695,7 +1744,7 @@ fn apply_capture_actions<'a>(
             }
             (
                 capture_button::CaptureGesture::ToggleFlashlight { right },
-                ActiveStream::Vr(stream),
+                ActiveStream::Vr { stream, .. },
             ) => {
                 let enable = stream.toggle_flashlight(right);
                 if !session_running {
@@ -1749,50 +1798,49 @@ fn apply_quick_menu_actions<'a>(
     platform: Platform,
     shared_desktop_panel: &Arc<balvr_common::parking_lot::Mutex<desktop_panel::DesktopPanel>>,
     stream_context: &mut Option<ActiveStream>,
-    vr_overlay: &mut Option<DesktopStreamContext>,
     passthrough_layer: &mut PassthroughState<'a>,
     client_hostname: &str,
 ) {
-    let mut actions = Vec::new();
-    if let Some(ActiveStream::Desktop(desktop)) = stream_context.as_ref() {
-        actions.extend(desktop.drain_quick_actions());
-    }
-    if let Some(overlay) = vr_overlay.as_ref() {
-        actions.extend(overlay.drain_quick_actions());
-    }
-    if actions.is_empty() {
+    let Some(actions) = stream_context
+        .as_ref()
+        .and_then(ActiveStream::desktop_host)
+        .map(DesktopStreamContext::drain_quick_actions)
+        .filter(|a| !a.is_empty())
+    else {
         return;
-    }
+    };
 
-    let close_all_quick_menus =
-        |stream_context: &mut Option<ActiveStream>,
-         vr_overlay: &mut Option<DesktopStreamContext>| {
-            if let Some(ActiveStream::Desktop(desktop)) = stream_context.as_mut() {
-                desktop.close_quick_menu();
-            }
-            if let Some(overlay) = vr_overlay.as_mut() {
-                overlay.close_quick_menu();
-            }
-        };
+    let close_quick_menu = |stream_context: &mut Option<ActiveStream>| {
+        if let Some(host) = stream_context
+            .as_mut()
+            .and_then(ActiveStream::desktop_host_mut)
+        {
+            host.close_quick_menu();
+        }
+    };
 
     for action in actions {
         match action {
             quick_menu::QuickMenuAction::ResumeGame => {
-                if let Some(overlay) = vr_overlay.as_mut() {
+                if let Some(ActiveStream::Vr {
+                    overlay: Some(overlay),
+                    ..
+                }) = stream_context.as_mut()
+                {
                     overlay.set_overlay_edit_mode(false);
                 }
             }
             quick_menu::QuickMenuAction::NewPanel => {
                 shared_desktop_panel.lock().spawn_new_panel();
-                close_all_quick_menus(stream_context, vr_overlay);
+                close_quick_menu(stream_context);
             }
             quick_menu::QuickMenuAction::ToggleKeyboard => {
                 shared_desktop_panel.lock().toggle_keyboard();
-                close_all_quick_menus(stream_context, vr_overlay);
+                close_quick_menu(stream_context);
             }
             quick_menu::QuickMenuAction::Recenter => {
                 core_context.request_recenter();
-                close_all_quick_menus(stream_context, vr_overlay);
+                close_quick_menu(stream_context);
             }
             quick_menu::QuickMenuAction::ToggleDarkRoom => {
                 if let Some(ActiveStream::Desktop(desktop)) = stream_context.as_mut() {
@@ -1807,7 +1855,7 @@ fn apply_quick_menu_actions<'a>(
             }
             quick_menu::QuickMenuAction::SwitchToDesktop => {
                 info!("Quick Menu: switching from VR to Desktop mode");
-                close_all_quick_menus(stream_context, vr_overlay);
+                close_quick_menu(stream_context);
                 pc_launcher::send_request_async(
                     client_hostname.to_owned(),
                     balvr_packets::LauncherRequest::LaunchDesktop {
@@ -1817,7 +1865,7 @@ fn apply_quick_menu_actions<'a>(
             }
             quick_menu::QuickMenuAction::SwitchToVr => {
                 info!("Quick Menu: switching from Desktop to VR mode");
-                close_all_quick_menus(stream_context, vr_overlay);
+                close_quick_menu(stream_context);
                 pc_launcher::send_request_async(
                     client_hostname.to_owned(),
                     balvr_packets::LauncherRequest::LaunchVr {
@@ -1827,7 +1875,7 @@ fn apply_quick_menu_actions<'a>(
             }
             quick_menu::QuickMenuAction::ExitToLobby => {
                 info!("Quick Menu: exiting to Lobby");
-                close_all_quick_menus(stream_context, vr_overlay);
+                close_quick_menu(stream_context);
                 pc_launcher::send_request_async(
                     client_hostname.to_owned(),
                     balvr_packets::LauncherRequest::StopAll {
@@ -1836,7 +1884,7 @@ fn apply_quick_menu_actions<'a>(
                 );
             }
             quick_menu::QuickMenuAction::Close => {
-                close_all_quick_menus(stream_context, vr_overlay);
+                close_quick_menu(stream_context);
             }
         }
     }

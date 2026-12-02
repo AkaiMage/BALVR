@@ -142,46 +142,37 @@ fn upright_in_front(head: Pose, distance: f32) -> Pose {
     }
 }
 
-pub struct QuickMenu {
-    open: bool,
+struct OpenQuickMenu {
     pose: Pose,
     hovered: Option<usize>,
-    prev_trigger: [bool; 2],
     markers: [Option<PointerRay>; 2],
 }
 
-impl Default for QuickMenu {
-    fn default() -> Self {
-        Self {
-            open: false,
-            pose: Pose::IDENTITY,
-            hovered: None,
-            prev_trigger: [false; 2],
-            markers: [None; 2],
-        }
-    }
+#[derive(Default)]
+pub struct QuickMenu {
+    state: Option<OpenQuickMenu>,
+    prev_trigger: [bool; 2],
 }
 
 impl QuickMenu {
     pub fn is_open(&self) -> bool {
-        self.open
+        self.state.is_some()
     }
 
     pub fn open(&mut self, head: Pose) {
-        self.pose = upright_in_front(head, MENU_DISTANCE_M);
-        self.open = true;
-        self.hovered = None;
-        self.markers = [None; 2];
+        self.state = Some(OpenQuickMenu {
+            pose: upright_in_front(head, MENU_DISTANCE_M),
+            hovered: None,
+            markers: [None; 2],
+        });
     }
 
     pub fn close(&mut self) {
-        self.open = false;
-        self.hovered = None;
-        self.markers = [None; 2];
+        self.state = None;
     }
 
     pub fn markers(&self) -> [Option<PointerRay>; 2] {
-        self.markers
+        self.state.as_ref().map_or([None; 2], |s| s.markers)
     }
 
     fn card_rows(item_count: usize) -> f32 {
@@ -196,12 +187,10 @@ impl QuickMenu {
     }
 
     pub fn frame(&self, state: QuickMenuState) -> Option<MenuFrame> {
-        if !self.open {
-            return None;
-        }
+        let open = self.state.as_ref()?;
         let count = items_for(state).len();
         Some(MenuFrame {
-            pose: self.pose,
+            pose: open.pose,
             width_m: BUTTON_W_M + BUTTON_H_M * 0.90,
             height_m: (Self::card_rows(count) + 0.45) * BUTTON_H_M,
             button_height_m: BUTTON_H_M,
@@ -218,21 +207,20 @@ impl QuickMenu {
         trigger: [bool; 2],
         emit_miss_rays: bool,
     ) -> (bool, Option<QuickMenuAction>) {
-        if !self.open {
+        let Some(open) = self.state.as_mut() else {
             self.prev_trigger = trigger;
-            self.markers = [None; 2];
             return (false, None);
-        }
+        };
         let items = items_for(state);
         let count = items.len();
         let half_w = BUTTON_W_M * 0.5 + BUTTON_H_M * 0.30;
         let half_h = Self::card_rows(count) * BUTTON_H_M * 0.5 + BUTTON_H_M * 0.10;
-        let inv = self.pose.inverse();
+        let inv = open.pose.inverse();
 
         let mut hovered = None;
         let mut clicked = None;
         let mut hit_any = false;
-        self.markers = [None; 2];
+        open.markers = [None; 2];
 
         for hand in 0..2 {
             let down = trigger[hand];
@@ -242,7 +230,7 @@ impl QuickMenu {
             let Some(aim) = aims[hand] else {
                 continue;
             };
-            let local_origin = inv.orientation * (aim.position - self.pose.position);
+            let local_origin = inv.orientation * (aim.position - open.pose.position);
             let local_dir = inv.orientation * (aim.orientation * Vec3::NEG_Z);
             let mut hit_card = false;
             if local_dir.z.abs() >= 1e-5 {
@@ -252,8 +240,8 @@ impl QuickMenu {
                     if hit.x.abs() <= half_w && hit.y.abs() <= half_h {
                         hit_card = true;
                         hit_any = true;
-                        let world_hit = self.pose.position + self.pose.orientation * hit;
-                        self.markers[hand] = Some(PointerRay {
+                        let world_hit = open.pose.position + open.pose.orientation * hit;
+                        open.markers[hand] = Some(PointerRay {
                             origin: aim.position,
                             end: world_hit,
                             hit: true,
@@ -277,7 +265,7 @@ impl QuickMenu {
             }
             if !hit_card && emit_miss_rays {
                 let world_dir = aim.orientation * Vec3::NEG_Z;
-                self.markers[hand] = Some(PointerRay {
+                open.markers[hand] = Some(PointerRay {
                     origin: aim.position,
                     end: aim.position + world_dir * MENU_DISTANCE_M,
                     hit: false,
@@ -286,12 +274,12 @@ impl QuickMenu {
                 });
             }
         }
-        self.hovered = hovered;
+        open.hovered = hovered;
         (hit_any, clicked)
     }
 
     pub fn labels(&self, state: QuickMenuState) -> Vec<String> {
-        if !self.open {
+        if self.state.is_none() {
             return Vec::new();
         }
         let items = items_for(state);
@@ -313,15 +301,15 @@ impl QuickMenu {
     }
 
     pub fn quads(&self, state: QuickMenuState) -> Vec<MenuQuad> {
-        if !self.open {
+        let Some(open) = self.state.as_ref() else {
             return Vec::new();
-        }
+        };
         let items = items_for(state);
         let count = items.len();
         let total_lines = (count + 2) as f32;
         let line_span = |idx: usize| [idx as f32 / total_lines, (idx + 1) as f32 / total_lines];
 
-        let pose = self.pose;
+        let pose = open.pose;
         let bw = BUTTON_W_M;
         let bh = BUTTON_H_M;
         let card_h = Self::card_rows(count) * bh;
@@ -383,7 +371,7 @@ impl QuickMenu {
         // Buttons
         for (idx, item) in items.iter().enumerate() {
             let cy = Self::button_center_y(count, idx);
-            let hot = self.hovered == Some(idx);
+            let hot = open.hovered == Some(idx);
             let fill = match (item.style, hot) {
                 (ButtonStyle::Primary, true) => BTN_PRIMARY_HOVER,
                 (ButtonStyle::Primary, false) => BTN_PRIMARY,

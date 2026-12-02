@@ -315,7 +315,7 @@ fn worker_loop(rx: mpsc::Receiver<WorkerCmd>, want_resumed: Arc<AtomicBool>) {
                 if changed {
                     state.persist_config();
                 }
-                if boost.is_none() || state.applied_boost.is_none() {
+                if boost.is_none() || !matches!(state.state, ColorBoostState::Active { .. }) {
                     // Turning OFF or enabling from OFF: apply immediately.
                     pending_config_at = None;
                     state.reconcile();
@@ -334,13 +334,18 @@ fn worker_loop(rx: mpsc::Receiver<WorkerCmd>, want_resumed: Arc<AtomicBool>) {
 }
 
 #[cfg(target_os = "android")]
+enum ColorBoostState {
+    Inactive { saved_prev_mode: Option<String> },
+    Active { boost: f32, prev_mode: String },
+    Disabled,
+}
+
+#[cfg(target_os = "android")]
 struct WorkerState {
     want_resumed: Arc<AtomicBool>,
     resumed: bool,
     configured_boost: Option<f32>,
-    applied_boost: Option<f32>,
-    disabled: bool,
-    saved_prev_mode: Option<String>,
+    state: ColorBoostState,
     cache_dir: Option<String>,
     files_dir: Option<String>,
 }
@@ -360,9 +365,9 @@ impl WorkerState {
             want_resumed,
             resumed: false,
             configured_boost,
-            applied_boost: None,
-            disabled: false,
-            saved_prev_mode: None,
+            state: ColorBoostState::Inactive {
+                saved_prev_mode: None,
+            },
             cache_dir,
             files_dir,
         }
@@ -392,7 +397,11 @@ impl WorkerState {
             None
         };
 
-        if desired == self.applied_boost {
+        let applied = match &self.state {
+            ColorBoostState::Active { boost, .. } => Some(*boost),
+            ColorBoostState::Inactive { .. } | ColorBoostState::Disabled => None,
+        };
+        if desired == applied {
             return;
         }
 
@@ -402,41 +411,73 @@ impl WorkerState {
         }
     }
 
+    /// Leaves `Active` (killing any running watchdog), restores `prev_mode` on the display,
+    /// and transitions to either `Inactive` or `Disabled`.
+    fn deactivate(&mut self, prev_mode: String, disable: bool) {
+        if matches!(self.state, ColorBoostState::Active { .. }) {
+            self.kill_watchdog();
+        }
+        if let Err(error) = set_color_mode(&prev_mode) {
+            warn!("Pico color profile: failed to restore mode {prev_mode} ({error})");
+        } else {
+            info!("Pico color profile restored to mode {prev_mode}");
+        }
+        self.state = if disable {
+            ColorBoostState::Disabled
+        } else {
+            ColorBoostState::Inactive {
+                saved_prev_mode: Some(prev_mode),
+            }
+        };
+    }
+
     fn apply(&mut self, boost: f32) {
-        if self.disabled || !self.want_resumed.load(Ordering::Acquire) {
+        if matches!(self.state, ColorBoostState::Disabled)
+            || !self.want_resumed.load(Ordering::Acquire)
+        {
             return;
         }
 
         let target_matrix = saturation_matrix_csv(boost);
 
-        if self.applied_boost.is_none() {
-            let current_mode = match query_config_key("sdk_display_ColorMode") {
-                Ok(Some(mode)) => mode,
-                Ok(None) => {
-                    warn!("Pico color profile: could not parse sdk_display_ColorMode; disabling");
-                    self.disabled = true;
+        let (was_inactive, prev_mode) = match &self.state {
+            ColorBoostState::Active { prev_mode, .. } => (false, prev_mode.clone()),
+            ColorBoostState::Inactive { saved_prev_mode } => {
+                let current_mode = match query_config_key("sdk_display_ColorMode") {
+                    Ok(Some(mode)) => mode,
+                    Ok(None) => {
+                        warn!(
+                            "Pico color profile: could not parse sdk_display_ColorMode; disabling"
+                        );
+                        self.state = ColorBoostState::Disabled;
+                        return;
+                    }
+                    Err(error) => {
+                        warn!(
+                            "Pico color profile: root/ConfigurationService unavailable ({error}); disabling"
+                        );
+                        self.state = ColorBoostState::Disabled;
+                        return;
+                    }
+                };
+
+                let prev = if current_mode != "2" {
+                    current_mode
+                } else {
+                    saved_prev_mode.clone().unwrap_or_else(|| "1024".to_owned())
+                };
+
+                if let Err(error) = set_color_mode("2") {
+                    warn!("Pico color profile: failed to switch to Mode 2 ({error})");
+                    self.state = ColorBoostState::Inactive {
+                        saved_prev_mode: Some(prev),
+                    };
                     return;
                 }
-                Err(error) => {
-                    warn!(
-                        "Pico color profile: root/ConfigurationService unavailable ({error}); disabling"
-                    );
-                    self.disabled = true;
-                    return;
-                }
-            };
-
-            if current_mode != "2" {
-                self.saved_prev_mode = Some(current_mode);
-            } else if self.saved_prev_mode.is_none() {
-                self.saved_prev_mode = Some("1024".to_owned());
+                (true, prev)
             }
-
-            if let Err(error) = set_color_mode("2") {
-                warn!("Pico color profile: failed to switch to Mode 2 ({error})");
-                return;
-            }
-        }
+            ColorBoostState::Disabled => return,
+        };
 
         let active_matrix = query_config_key("color_mode_matrix").ok().flatten();
         if active_matrix.as_deref() != Some(target_matrix.as_str()) {
@@ -448,9 +489,7 @@ impl WorkerState {
                 Ok(()) => {
                     // Re-check whether the user paused while ConfigurationService was restarting.
                     if !self.want_resumed.load(Ordering::Acquire) {
-                        let prev = self.saved_prev_mode.as_deref().unwrap_or("1024");
-                        let _ = set_color_mode(prev);
-                        self.applied_boost = None;
+                        self.deactivate(prev_mode, false);
                         return;
                     }
                     // Bounce 1024 -> 2 so libpxrcompositor reloads the patched Mode 2 matrix.
@@ -460,44 +499,33 @@ impl WorkerState {
                         warn!(
                             "Pico color profile: failed to re-apply Mode 2 after reload ({error})"
                         );
+                        self.deactivate(prev_mode, false);
                         return;
                     }
                 }
                 Err(error) => {
                     warn!("Pico color profile: failed to patch Mode 2 matrix ({error}); restoring");
-                    let prev = self.saved_prev_mode.as_deref().unwrap_or("1024");
-                    let _ = set_color_mode(prev);
-                    self.applied_boost = None;
-                    self.disabled = true;
+                    self.deactivate(prev_mode, true);
                     return;
                 }
             }
         }
 
-        let was_inactive = self.applied_boost.is_none();
-        self.applied_boost = Some(boost);
         if was_inactive {
-            self.spawn_watchdog();
+            self.spawn_watchdog(&prev_mode);
         }
         info!(
             "Pico color profile applied (Mode 2, {:.2}x saturation; saved previous mode={})",
-            boost,
-            self.saved_prev_mode.as_deref().unwrap_or("1024")
+            boost, prev_mode
         );
+        self.state = ColorBoostState::Active { boost, prev_mode };
     }
 
     fn restore(&mut self) {
-        if self.applied_boost.is_none() {
-            return;
+        if let ColorBoostState::Active { prev_mode, .. } = &self.state {
+            let prev = prev_mode.clone();
+            self.deactivate(prev, false);
         }
-        self.kill_watchdog();
-        let prev = self.saved_prev_mode.as_deref().unwrap_or("1024");
-        if let Err(error) = set_color_mode(prev) {
-            warn!("Pico color profile: failed to restore mode {prev} ({error})");
-        } else {
-            info!("Pico color profile restored to mode {prev}");
-        }
-        self.applied_boost = None;
     }
 
     fn patch_mode2_matrix_and_reload(&self, target_matrix: &str) -> Result<(), String> {
@@ -560,13 +588,12 @@ impl WorkerState {
         Err("timed out waiting for ConfigurationService to respawn".to_owned())
     }
 
-    fn spawn_watchdog(&self) {
+    fn spawn_watchdog(&self, prev: &str) {
         let Some(pidfile) = self.watchdog_pidfile() else {
             return;
         };
         self.kill_watchdog();
         let balvr_pid = std::process::id();
-        let prev = self.saved_prev_mode.as_deref().unwrap_or("1024");
         // Detached root watchdog: if BALVR dies unexpectedly (SIGKILL/crash), restore previous mode
         // only if Mode 2 is still active.
         let script = format!(

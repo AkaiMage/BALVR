@@ -739,18 +739,68 @@ impl MenuSubview {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuHover {
+    Button(usize),
+    Source(usize),
+    Row(usize, RowPart),
+    Curve(RowPart),
+}
+
+struct OpenMenu {
+    panel: u64,
+    subview: MenuSubview,
+    hover: Option<MenuHover>,
+    sweep_accum: f32,
+}
+
+impl OpenMenu {
+    fn new(panel: u64) -> Self {
+        Self {
+            panel,
+            subview: MenuSubview::Main,
+            hover: None,
+            sweep_accum: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrimaryPanelState {
+    /// First panel has not been placed in front of the head yet.
+    Unplaced,
+    /// First panel is placed and active.
+    Placed,
+    /// Every panel was deleted; the first panel is hidden until placed again.
+    Emptied,
+}
+
+impl PrimaryPanelState {
+    fn is_placed(self) -> bool {
+        !matches!(self, Self::Unplaced)
+    }
+
+    fn has_primary(self) -> bool {
+        !matches!(self, Self::Emptied)
+    }
+
+    fn is_emptied(self) -> bool {
+        matches!(self, Self::Emptied)
+    }
+}
+
 pub struct DesktopPanel {
     pose: Pose,
     width: f32,
     height: f32,
-    placed: bool,
+    primary_state: PrimaryPanelState,
     /// Grabs may roll the first picture. Otherwise its top edge stays level.
     allow_rotation: bool,
-    grab: Option<Grab>,
+    grab: Option<ActiveGrab>,
     /// Trigger was down last poll, per hand, so a click starts on the press.
     trigger_was_down: [bool; 2],
-    /// Mouse button this hand is holding on the desktop.
-    click: [Option<HeldClick>; 2],
+    /// Per-hand mutually exclusive interaction mode (idle, keyboard, press, drag, or video scrub).
+    hands: [HandInteraction; 2],
     /// Ray from each controller, for the ring drawn where it meets the picture.
     markers: [Option<PointerRay>; 2],
     /// This hand's aim was on the picture last poll.
@@ -759,8 +809,6 @@ pub struct DesktopPanel {
     entered_frame: [Option<u64>; 2],
     /// Poll when this hand last pressed the trigger on the picture.
     clicked_frame: [Option<u64>; 2],
-    /// Set on a press and consumed by the cursor poll in the same tick.
-    click_started: [bool; 2],
     frame: u64,
     /// Last point sent to the desktop cursor, so a still ray does not repeat it.
     last_cursor: Option<(f32, f32, StreamSourceId)>,
@@ -774,22 +822,11 @@ pub struct DesktopPanel {
     gaze: Option<Pose>,
     /// The eyes' combined field of view, about the head. `None` until the first frame is drawn.
     view_fov: Option<Fov>,
-    /// Which picture the menu is covering. `None` when it is closed.
-    menu_panel: Option<u64>,
-    /// Control under a ray, while the menu is open.
-    hovered_button: Option<usize>,
-    hovered_source: Option<usize>,
-    hovered_row: Option<(usize, RowPart)>,
-    /// The Curve row's key under a ray, while the menu is open.
-    hovered_curve: Option<RowPart>,
+    /// Open panel menu state (`None` when closed).
+    menu: Option<OpenMenu>,
     /// Extra pictures of the same desktop. Each one moves on its own.
     copies: Vec<CopyPanel>,
-    /// Every panel was deleted. The first picture is hidden until the capture button places it
-    /// again.
-    emptied: bool,
     next_id: u64,
-    /// Which picture `grab` is holding.
-    grab_panel: u64,
     /// Aim rays from the latest input poll, left then right. A squeeze uses them to pick a picture.
     aims: [Option<Pose>; 2],
     /// What the first picture is showing.
@@ -802,9 +839,6 @@ pub struct DesktopPanel {
     streams: Vec<DesktopStreamInfo>,
     /// `sources` came from the PC rather than the placeholder.
     catalog_received: bool,
-    /// Currently expanded menu subview (mutually exclusive: main, source dropdown, or settings section).
-    menu_subview: MenuSubview,
-    sweep_accum: f32,
     pending_selects: Vec<DesktopSelect>,
     /// Deleted panels the PC has not been told about.
     pending_closes: Vec<u64>,
@@ -823,14 +857,10 @@ pub struct DesktopPanel {
     bar_seen: Option<(u64, Instant)>,
     /// Control under a ray on the shown bar.
     bar_hover: Option<BarPart>,
-    /// Each hand's trigger held on a scrub bar.
-    scrub: [Option<Scrub>; 2],
     /// Seeks owed to a thumbstick held sideways on a video panel, as `sweep_accum`. `None`
     /// while it is not, so the next tilt seeks at once.
     seek_accum: Option<f32>,
     keyboard: VirtualKeyboard,
-    /// This tick, the keyboard has this hand's ray or tip: no cursor, click or scroll from it.
-    keyboard_hands: [bool; 2],
 }
 
 /// The virtual keyboard, drawn as a panel surface: where it is in the room, and its look in its
@@ -954,14 +984,43 @@ enum RowPart {
     Plus,
 }
 
+#[derive(Clone, Copy, Default)]
+enum HandInteraction {
+    #[default]
+    Idle,
+    Keyboard,
+    DesktopPress {
+        x: f32,
+        y: f32,
+        right: bool,
+        panel: u64,
+    },
+    DesktopDrag {
+        x: f32,
+        y: f32,
+        right: bool,
+        panel: u64,
+    },
+    VideoScrub(Scrub),
+}
+
+impl HandInteraction {
+    fn is_panel_busy(self) -> bool {
+        matches!(
+            self,
+            Self::DesktopPress { .. } | Self::DesktopDrag { .. } | Self::VideoScrub(_)
+        )
+    }
+
+    fn is_desktop_click(self) -> bool {
+        matches!(self, Self::DesktopPress { .. } | Self::DesktopDrag { .. })
+    }
+}
+
 #[derive(Clone, Copy)]
-struct HeldClick {
-    x: f32,
-    y: f32,
-    right: bool,
-    /// The ray has moved far enough that later motion drags. Until then the cursor stays put.
-    dragging: bool,
+struct ActiveGrab {
     panel: u64,
+    kind: Grab,
 }
 
 #[derive(Clone, Copy)]
@@ -1006,16 +1065,15 @@ impl DesktopPanel {
             },
             width,
             height: width / aspect,
-            placed: false,
+            primary_state: PrimaryPanelState::Unplaced,
             allow_rotation: false,
             grab: None,
             trigger_was_down: [false; 2],
-            click: [None; 2],
+            hands: [HandInteraction::Idle; 2],
             markers: [None; 2],
             was_on: [false; 2],
             entered_frame: [None; 2],
             clicked_frame: [None; 2],
-            click_started: [false; 2],
             frame: 0,
             last_cursor: None,
             head: Pose {
@@ -1026,15 +1084,9 @@ impl DesktopPanel {
             anchor_offset: None,
             gaze: None,
             view_fov: None,
-            menu_panel: None,
-            hovered_button: None,
-            hovered_source: None,
-            hovered_row: None,
-            hovered_curve: None,
+            menu: None,
             copies: Vec::new(),
-            emptied: false,
             next_id: PANEL_ID + 1,
-            grab_panel: PANEL_ID,
             aims: [None, None],
             source: StreamSourceId::Monitor(0),
             look: PanelLook::default(),
@@ -1046,8 +1098,6 @@ impl DesktopPanel {
             }],
             streams: Vec::new(),
             catalog_received: false,
-            menu_subview: MenuSubview::Main,
-            sweep_accum: 0.0,
             pending_selects: Vec::new(),
             pending_closes: Vec::new(),
             players: Vec::new(),
@@ -1057,10 +1107,8 @@ impl DesktopPanel {
             bar_rays: [None; 2],
             bar_seen: None,
             bar_hover: None,
-            scrub: [None; 2],
             seek_accum: None,
             keyboard: VirtualKeyboard::new(),
-            keyboard_hands: [false; 2],
         }
     }
 
@@ -1104,7 +1152,7 @@ impl DesktopPanel {
     /// surface the rays hit.
     pub fn panel_pictures(&self) -> Vec<PanelPicture> {
         let mut panels = Vec::with_capacity(1 + self.copies.len());
-        if !self.emptied {
+        if self.primary_state.has_primary() {
             panels.push((
                 PANEL_ID,
                 self.source,
@@ -1126,7 +1174,7 @@ impl DesktopPanel {
                 copy.look,
             ));
         }
-        let grabbed = self.grab.is_some().then_some(self.grab_panel);
+        let grabbed = self.grab.map(|g| g.panel);
         panels
             .into_iter()
             .filter_map(|(id, source, pose, width_m, height_m, look)| {
@@ -1172,7 +1220,7 @@ impl DesktopPanel {
                         )
                     }),
                     curve: curve_half_angle(look.curve_deg),
-                    shade: if self.menu_panel == Some(id) {
+                    shade: if self.menu_panel_id() == Some(id) {
                         0.58
                     } else {
                         1.0
@@ -1189,7 +1237,7 @@ impl DesktopPanel {
     /// is currently PC-composited (not streamed to the headset).
     pub fn all_panel_descriptors(&self) -> Vec<VrPanelDescriptor> {
         let mut panels = Vec::with_capacity(1 + self.copies.len());
-        if !self.emptied {
+        if self.primary_state.has_primary() {
             panels.push((
                 PANEL_ID,
                 self.source,
@@ -1210,7 +1258,7 @@ impl DesktopPanel {
                 copy.look,
             ));
         }
-        let grabbed = self.grab.is_some().then_some(self.grab_panel);
+        let grabbed = self.grab.map(|g| g.panel);
         panels
             .into_iter()
             .map(|(id, source, pose, width_m, height_m, look)| {
@@ -1244,9 +1292,8 @@ impl DesktopPanel {
     /// Returns the live pose and dimensions of the currently grabbed panel (if any) for
     /// 270 Hz PC-composited drag updates without allocating a full descriptor list.
     pub fn grabbed_panel_pose(&self) -> Option<(u64, Pose, f32, f32, f32, f32)> {
-        self.grab.as_ref()?;
-        let id = self.grab_panel;
-        if id == PANEL_ID && !self.emptied {
+        let id = self.grab?.panel;
+        if id == PANEL_ID && self.primary_state.has_primary() {
             let pose = Pose {
                 orientation: self.pose.orientation.normalize(),
                 position: self.pose.position,
@@ -1304,10 +1351,10 @@ impl DesktopPanel {
                 self.source
             );
             self.source = fallback;
-            if !self.emptied {
+            if self.primary_state.has_primary() {
                 self.note_source(PANEL_ID);
             }
-        } else if first && !self.emptied {
+        } else if first && self.primary_state.has_primary() {
             self.note_source(PANEL_ID);
         }
         let copy_ids: Vec<(u64, StreamSourceId)> = self
@@ -1325,7 +1372,9 @@ impl DesktopPanel {
             }
         }
         let max_scroll = self.sources.len().saturating_sub(DROPDOWN_ROWS);
-        if let MenuSubview::SourceDropdown { scroll, .. } = &mut self.menu_subview {
+        if let Some(menu) = &mut self.menu
+            && let MenuSubview::SourceDropdown { scroll, .. } = &mut menu.subview
+        {
             *scroll = (*scroll).min(max_scroll);
         }
         self.apply_source_aspect(PANEL_ID);
@@ -1340,7 +1389,7 @@ impl DesktopPanel {
     /// connected desktop streamer or VR overlay sidecar knows all panel sources even when this
     /// workspace was persisted across Desktop <-> VR transitions.
     pub fn resync_panel_selections(&mut self) {
-        if !self.emptied {
+        if self.primary_state.has_primary() {
             self.note_source(PANEL_ID);
         }
         let copy_ids: Vec<u64> = self.copies.iter().map(|c| c.id).collect();
@@ -1393,7 +1442,8 @@ impl DesktopPanel {
     }
 
     pub fn has_pinned_panels(&self) -> bool {
-        (!self.emptied && self.look.pinned) || self.copies.iter().any(|c| c.look.pinned)
+        (self.primary_state.has_primary() && self.look.pinned)
+            || self.copies.iter().any(|c| c.look.pinned)
     }
 
     pub fn head_pose(&self) -> Pose {
@@ -1415,8 +1465,8 @@ impl DesktopPanel {
         let aspect = self.known_source_aspect(source).unwrap_or(16.0 / 9.0);
         let width = (HEIGHT_M * aspect).clamp(MIN_WIDTH_M, MAX_WIDTH_M);
         let height = width / aspect;
-        if self.emptied {
-            self.emptied = false;
+        if self.primary_state.is_emptied() {
+            self.primary_state = PrimaryPanelState::Placed;
             self.pose = base;
             self.width = width;
             self.height = height;
@@ -1461,8 +1511,8 @@ impl DesktopPanel {
     pub fn update_anchors(&mut self, head: Pose, hands: [Option<Pose>; 2]) {
         self.head = head;
         self.last_hands = hands;
-        let grabbed = self.grab.is_some().then_some(self.grab_panel);
-        if !self.emptied
+        let grabbed = self.grab.map(|g| g.panel);
+        if self.primary_state.has_primary()
             && grabbed != Some(PANEL_ID)
             && let Some(anchor) = Self::anchor_pose(self.look.anchor, head, hands)
             && let Some(offset) = self.anchor_offset
@@ -1492,9 +1542,9 @@ impl DesktopPanel {
     ) {
         self.head = head;
         self.last_hands = hands;
-        if !self.placed {
+        if self.primary_state == PrimaryPanelState::Unplaced {
             self.pose = upright_in_front(head, DISTANCE_M);
-            self.placed = true;
+            self.primary_state = PrimaryPanelState::Placed;
             info!(
                 "Desktop panel ready. Squeeze to grab and turn it, thumbstick to move and size it, both hands to scale"
             );
@@ -1508,23 +1558,28 @@ impl DesktopPanel {
             squeeze[1] && hands[1].is_some(),
         ];
         let same_grab = match &self.grab {
-            Some(Grab::One { hand, .. }) => {
-                holding[*hand] && holding.iter().filter(|held| **held).count() == 1
-            }
-            Some(Grab::Two { .. }) => holding == [true, true],
+            Some(ActiveGrab {
+                kind: Grab::One { hand, .. },
+                ..
+            }) => holding[*hand] && holding.iter().filter(|held| **held).count() == 1,
+            Some(ActiveGrab {
+                kind: Grab::Two { .. },
+                ..
+            }) => holding == [true, true],
             None => false,
         };
         if !same_grab {
-            if let Some(id) = self.grab_target(holding) {
-                self.grab_panel = id;
-                self.grab = self.begin_grab(hands, holding);
-            } else {
-                self.grab = None;
-            }
+            self.grab = self.grab_target(holding).and_then(|panel| {
+                self.begin_grab(panel, hands, holding)
+                    .map(|kind| ActiveGrab { panel, kind })
+            });
         }
 
         match self.grab {
-            Some(Grab::One { hand, offset }) => {
+            Some(ActiveGrab {
+                panel,
+                kind: Grab::One { hand, offset },
+            }) => {
                 let Some(hand_pose) = hands[hand] else {
                     return;
                 };
@@ -1532,9 +1587,9 @@ impl DesktopPanel {
                 let stick = stick[hand];
                 let scale_input = stick_curve(stick.x);
                 if scale_input != 0.0 {
-                    let (width, _) = self.panel_size(self.grab_panel);
+                    let (width, _) = self.panel_size(panel);
                     self.scale_panel(
-                        self.grab_panel,
+                        panel,
                         width * (scale_input * STICK_SCALE_PER_SEC * dt).exp(),
                     );
                 }
@@ -1542,19 +1597,26 @@ impl DesktopPanel {
                 if push_input != 0.0 {
                     target.position =
                         self.pushed(target.position, push_input * STICK_PUSH_PER_SEC * dt);
-                    self.grab = Some(Grab::One {
-                        hand,
-                        offset: hand_pose.inverse() * target,
+                    self.grab = Some(ActiveGrab {
+                        panel,
+                        kind: Grab::One {
+                            hand,
+                            offset: hand_pose.inverse() * target,
+                        },
                     });
                 }
-                self.follow(self.grab_panel, target, dt);
+                self.follow(panel, target, dt);
             }
-            Some(Grab::Two {
-                initial_left,
-                initial_right,
-                initial_pose,
-                initial_width,
-                initial_height,
+            Some(ActiveGrab {
+                panel,
+                kind:
+                    Grab::Two {
+                        initial_left,
+                        initial_right,
+                        initial_pose,
+                        initial_width,
+                        initial_height,
+                    },
             }) => {
                 let (Some(left), Some(right)) = (hands[0], hands[1]) else {
                     return;
@@ -1568,8 +1630,8 @@ impl DesktopPanel {
                     initial_width,
                     initial_height,
                 ) {
-                    self.set_panel_size(self.grab_panel, width, height);
-                    self.follow(self.grab_panel, target, dt);
+                    self.set_panel_size(panel, width, height);
+                    self.follow(panel, target, dt);
                 }
             }
             None => {}
@@ -1591,30 +1653,43 @@ impl DesktopPanel {
         self.view_fov = Some(fov);
     }
 
+    fn menu_panel_id(&self) -> Option<u64> {
+        self.menu.as_ref().map(|m| m.panel)
+    }
+
+    fn menu_subview(&self) -> MenuSubview {
+        self.menu.as_ref().map_or(MenuSubview::Main, |m| m.subview)
+    }
+
+    fn menu_hover(&self) -> Option<MenuHover> {
+        self.menu.as_ref().and_then(|m| m.hover)
+    }
+
     /// The capture button. An open menu closes. Otherwise the menu opens on the picture the
     /// eyes are looking at. With every panel deleted, it places a new one in front of the head.
     pub fn toggle_menu(&mut self) {
-        if self.menu_panel.is_some() {
+        if self.menu.is_some() {
             self.close_menu();
             return;
         }
-        if self.emptied {
-            self.emptied = false;
-            self.placed = false;
-            self.note_source(PANEL_ID);
-            return;
-        }
-        if self.placed
-            && let Some(hit) = self.raycast(self.gaze.unwrap_or(self.head))
-        {
-            self.menu_panel = Some(hit.panel);
+        match self.primary_state {
+            PrimaryPanelState::Emptied => {
+                self.primary_state = PrimaryPanelState::Unplaced;
+                self.note_source(PANEL_ID);
+            }
+            PrimaryPanelState::Placed => {
+                if let Some(hit) = self.raycast(self.gaze.unwrap_or(self.head)) {
+                    self.menu = Some(OpenMenu::new(hit.panel));
+                }
+            }
+            PrimaryPanelState::Unplaced => {}
         }
     }
 
     /// The source of the nearest picture under the eye gaze, or under the head direction before
     /// eye tracking has produced a sample.
     pub fn looked_source(&self) -> Option<StreamSourceId> {
-        if !self.placed {
+        if !self.primary_state.is_placed() {
             return None;
         }
         self.raycast(self.gaze.unwrap_or(self.head))
@@ -1637,7 +1712,7 @@ impl DesktopPanel {
     /// or while the sharp fovea still covers that corner) clamps to the nearest edge/corner
     /// instead of dropping to `None` and leaving that corner squeezed at peripheral resolution.
     pub fn gaze_focus(&self) -> Option<DesktopGaze> {
-        if !self.placed {
+        if !self.primary_state.is_placed() {
             return None;
         }
         let gaze = self.gaze?;
@@ -1667,12 +1742,17 @@ impl DesktopPanel {
     /// the first panel is placed.
     pub fn source_needs(&self) -> Vec<SourceNeed> {
         let mut needs: Vec<SourceNeed> = Vec::new();
-        if !self.placed {
+        if !self.primary_state.is_placed() {
             return needs;
         }
         let gaze = self.gaze.unwrap_or(self.head);
-        let first =
-            (!self.emptied).then_some((self.source, self.pose, self.width, self.height, self.look));
+        let first = self.primary_state.has_primary().then_some((
+            self.source,
+            self.pose,
+            self.width,
+            self.height,
+            self.look,
+        ));
         let copies = self
             .copies
             .iter()
@@ -1733,7 +1813,7 @@ impl DesktopPanel {
     }
 
     pub fn menu_open(&self) -> bool {
-        self.menu_panel.is_some()
+        self.menu.is_some()
     }
 
     /// The tight card rectangle for the open menu, or the panel rect for a video's control bar.
@@ -1763,7 +1843,7 @@ impl DesktopPanel {
     /// A trigger press while the menu is open. The desktop does not see it. A press on a
     /// different picture closes the menu.
     pub fn note_panel_click(&mut self, panel: Option<u64>) -> bool {
-        let Some(open) = self.menu_panel else {
+        let Some(open) = self.menu_panel_id() else {
             return false;
         };
         if panel.is_some_and(|id| id != open) {
@@ -1833,11 +1913,13 @@ impl DesktopPanel {
             label.color = MENU_MUTED;
             quads.push(label);
         }
+        let menu_subview = self.menu_subview();
+        let menu_hover = self.menu_hover();
         for index in 0..MENU_BUTTONS {
-            let active = self.hovered_button == Some(index)
-                || (index == SOURCE_BUTTON && self.menu_subview.is_dropdown())
-                || (index == COLOR_BUTTON && self.menu_subview.section() == Some(Section::Picture))
-                || (index == EFFECT_BUTTON && self.menu_subview.section() == Some(Section::Effect));
+            let active = menu_hover == Some(MenuHover::Button(index))
+                || (index == SOURCE_BUTTON && menu_subview.is_dropdown())
+                || (index == COLOR_BUTTON && menu_subview.section() == Some(Section::Picture))
+                || (index == EFFECT_BUTTON && menu_subview.section() == Some(Section::Effect));
             let color = match (index == DELETE_BUTTON, active) {
                 (true, true) => MENU_DANGER_HOVER,
                 (true, false) => MENU_DANGER,
@@ -1883,7 +1965,7 @@ impl DesktopPanel {
                 } else if index == PIN_BUTTON {
                     self.menu_look().pinned
                 } else {
-                    self.menu_panel
+                    self.menu_panel_id()
                         .is_some_and(|id| self.panel_allows_rotation(id))
                 };
                 let mut outer = self.quad(
@@ -1938,14 +2020,14 @@ impl DesktopPanel {
         }
         self.push_curve_row(&mut quads, pose, bw, bh);
         let expanders = [
-            (SOURCE_BUTTON, self.menu_subview.is_dropdown()),
+            (SOURCE_BUTTON, menu_subview.is_dropdown()),
             (
                 COLOR_BUTTON,
-                self.menu_subview.section() == Some(Section::Picture),
+                menu_subview.section() == Some(Section::Picture),
             ),
             (
                 EFFECT_BUTTON,
-                self.menu_subview.section() == Some(Section::Effect),
+                menu_subview.section() == Some(Section::Effect),
             ),
         ];
         for (button, open) in expanders {
@@ -1963,13 +2045,13 @@ impl DesktopPanel {
                 ));
             }
         }
-        if let MenuSubview::SourceDropdown { scroll, .. } = self.menu_subview {
+        if let MenuSubview::SourceDropdown { scroll, .. } = menu_subview {
             for (row, source) in self.visible_sources().iter().enumerate() {
                 let y = self.dropdown_row_y(row);
                 let selected = self
-                    .menu_panel
+                    .menu_panel_id()
                     .is_some_and(|id| self.panel_source(id) == source.id);
-                let hovered = self.hovered_source == Some(row);
+                let hovered = menu_hover == Some(MenuHover::Source(row));
                 let color = match (selected, hovered) {
                     (_, true) => [0.032, 0.065, 0.125, 1.0],
                     (true, false) => [0.020, 0.050, 0.105, 1.0],
@@ -2032,11 +2114,12 @@ impl DesktopPanel {
                 ));
             }
         }
-        if let MenuSubview::Settings(section) = self.menu_subview {
+        if let MenuSubview::Settings(section) = menu_subview {
             let rows = self.section_rows(section);
             for row in 0..rows {
                 let y = self.row_y(row);
-                let hovered = self.hovered_row.is_some_and(|(hovered, _)| hovered == row);
+                let hovered =
+                    matches!(menu_hover, Some(MenuHover::Row(hovered, _)) if hovered == row);
                 let fill = if hovered {
                     [0.032, 0.065, 0.125, 1.0]
                 } else {
@@ -2075,7 +2158,7 @@ impl DesktopPanel {
                 for part in [RowPart::Minus, RowPart::Plus] {
                     let x = self.key_x(part);
                     let half = bh * 0.34;
-                    let hot = self.hovered_row == Some((row, part));
+                    let hot = menu_hover == Some(MenuHover::Row(row, part));
                     let key_fill = if hot {
                         [0.060, 0.110, 0.200, 1.0]
                     } else {
@@ -2132,7 +2215,7 @@ impl DesktopPanel {
             format!("Anchor  {}", self.menu_look().anchor.name()),
             "Panel options".to_string(),
             "SOURCE".to_string(),
-            match self.menu_subview {
+            match self.menu_subview() {
                 MenuSubview::SourceDropdown { scroll, .. }
                     if self.sources.len() > DROPDOWN_ROWS =>
                 {
@@ -2148,7 +2231,7 @@ impl DesktopPanel {
             },
         ]);
         labels.push(self.curve_label());
-        match self.menu_subview {
+        match self.menu_subview() {
             MenuSubview::Settings(section) => {
                 let rows = self.section_rows(section);
                 labels.extend((0..rows).map(|row| self.row_label(section, row)));
@@ -2171,7 +2254,7 @@ impl DesktopPanel {
         };
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        let menu_id = self.menu_panel.unwrap_or(PANEL_ID);
+        let menu_id = self.menu_panel_id().unwrap_or(PANEL_ID);
         let source = self.panel_source(menu_id);
         let allow_rotation = self.panel_allows_rotation(menu_id);
         let mut look = self.panel_look(menu_id);
@@ -2198,7 +2281,7 @@ impl DesktopPanel {
     /// its place. Deleting the last panel leaves the room empty until the capture button places
     /// one again.
     fn delete_open_panel(&mut self) {
-        let Some(id) = self.menu_panel else {
+        let Some(id) = self.menu_panel_id() else {
             return;
         };
         self.close_menu();
@@ -2217,7 +2300,7 @@ impl DesktopPanel {
             self.copies.retain(|copy| copy.id != id);
             self.pending_closes.push(id);
         } else if self.copies.is_empty() {
-            self.emptied = true;
+            self.primary_state = PrimaryPanelState::Emptied;
             self.pending_closes.push(PANEL_ID);
         } else {
             let copy = self.copies.remove(0);
@@ -2238,7 +2321,10 @@ impl DesktopPanel {
     /// Opens a panel for every video in `pending_shows` that the catalog now lists, once the
     /// first panel is placed so `head` is in the room.
     fn apply_pending_shows(&mut self) {
-        if !self.placed || !self.catalog_received || self.pending_shows.is_empty() {
+        if !self.primary_state.is_placed()
+            || !self.catalog_received
+            || self.pending_shows.is_empty()
+        {
             return;
         }
         let mut ready = Vec::new();
@@ -2262,8 +2348,8 @@ impl DesktopPanel {
             let width = (HEIGHT_M * aspect).clamp(MIN_WIDTH_M, MAX_WIDTH_M);
             let height = width / aspect;
             let base = upright_in_front(self.head, DISTANCE_M);
-            if self.emptied {
-                self.emptied = false;
+            if self.primary_state.is_emptied() {
+                self.primary_state = PrimaryPanelState::Placed;
                 self.pose = base;
                 self.width = width;
                 self.height = height;
@@ -2324,14 +2410,16 @@ impl DesktopPanel {
     /// Which video panel's control bar is shown when the menu is closed: a scrubbed one, else one
     /// under a ray, else one a ray just left, else one that is paused or ended.
     fn shown_bar_panel(&self) -> Option<u64> {
-        if self.menu_open() || !self.placed {
+        if self.menu_open() || !self.primary_state.is_placed() {
             return None;
         }
         if let Some(id) = self
-            .scrub
+            .hands
             .iter()
-            .flatten()
-            .map(|scrub| scrub.panel)
+            .filter_map(|hand| match *hand {
+                HandInteraction::VideoScrub(scrub) => Some(scrub.panel),
+                _ => None,
+            })
             .find(|id| self.is_video_panel(*id))
         {
             return Some(id);
@@ -2371,9 +2459,12 @@ impl DesktopPanel {
     fn bar_display_state(&self, id: u64) -> (DesktopPlayerState, f64, bool) {
         let state = self.player_state(self.panel_source(id));
         let shown = self
-            .scrub
+            .hands
             .iter()
-            .flatten()
+            .filter_map(|hand| match *hand {
+                HandInteraction::VideoScrub(scrub) => Some(scrub),
+                _ => None,
+            })
             .find(|scrub| scrub.panel == id)
             .filter(|_| state.duration > 0.0)
             .map_or(state.position, |scrub| {
@@ -2603,7 +2694,10 @@ impl DesktopPanel {
 
         if bar.scrub_right > bar.scrub_left + h * 0.2 {
             let active = self.bar_hover == Some(BarPart::Scrub)
-                || self.scrub.iter().flatten().any(|scrub| scrub.panel == id);
+                || self
+                    .hands
+                    .iter()
+                    .any(|h| matches!(h, HandInteraction::VideoScrub(scrub) if scrub.panel == id));
             let track_hh = if active { h * 0.075 } else { h * 0.05 };
             let track_cx = (bar.scrub_left + bar.scrub_right) * 0.5;
             let track_hw = (bar.scrub_right - bar.scrub_left) * 0.5;
@@ -2622,9 +2716,12 @@ impl DesktopPanel {
             quads.push(track);
 
             let fraction = self
-                .scrub
+                .hands
                 .iter()
-                .flatten()
+                .filter_map(|hand| match *hand {
+                    HandInteraction::VideoScrub(scrub) => Some(scrub),
+                    _ => None,
+                })
                 .find(|scrub| scrub.panel == id)
                 .map(|scrub| scrub.fraction)
                 .unwrap_or_else(|| {
@@ -2694,9 +2791,9 @@ impl DesktopPanel {
         down: bool,
         rising: bool,
     ) {
-        if let Some(mut scrub) = self.scrub[hand] {
+        if let HandInteraction::VideoScrub(mut scrub) = self.hands[hand] {
             if !self.is_video_panel(scrub.panel) {
-                self.scrub[hand] = None;
+                self.hands[hand] = HandInteraction::Idle;
                 return;
             }
             let (width, height) = self.panel_size(scrub.panel);
@@ -2707,7 +2804,7 @@ impl DesktopPanel {
             }
             let duration = self.player_state(scrub.source).duration;
             if !down {
-                self.scrub[hand] = None;
+                self.hands[hand] = HandInteraction::Idle;
                 if duration > 0.0 {
                     let target = f64::from(scrub.fraction) * duration;
                     self.send_player(scrub.source, DesktopPlayerCommand::Seek(target));
@@ -2731,7 +2828,7 @@ impl DesktopPanel {
                 stored.ended = false;
                 scrub.sent = Some((scrub.fraction, self.clock));
             }
-            self.scrub[hand] = Some(scrub);
+            self.hands[hand] = HandInteraction::VideoScrub(scrub);
             return;
         }
 
@@ -2783,7 +2880,7 @@ impl DesktopPanel {
                     stored.ended = false;
                     (fraction, self.clock)
                 });
-                self.scrub[hand] = Some(Scrub {
+                self.hands[hand] = HandInteraction::VideoScrub(Scrub {
                     panel: id,
                     source,
                     fraction,
@@ -2811,18 +2908,12 @@ impl DesktopPanel {
     }
 
     pub fn close_menu(&mut self) {
-        self.menu_panel = None;
-        self.hovered_button = None;
-        self.hovered_source = None;
-        self.hovered_row = None;
-        self.hovered_curve = None;
-        self.menu_subview = MenuSubview::Main;
-        self.sweep_accum = 0.0;
+        self.menu = None;
     }
 
     /// The checkbox on the open menu. Unchecking it levels the panel at once.
     fn toggle_rotation(&mut self) {
-        let Some(id) = self.menu_panel else {
+        let Some(id) = self.menu_panel_id() else {
             return;
         };
         let allow = !self.panel_allows_rotation(id);
@@ -2839,7 +2930,7 @@ impl DesktopPanel {
     }
 
     fn toggle_pin(&mut self) {
-        let Some(id) = self.menu_panel else {
+        let Some(id) = self.menu_panel_id() else {
             return;
         };
         let Some(look) = self.panel_look_mut(id) else {
@@ -2869,7 +2960,7 @@ impl DesktopPanel {
     }
 
     fn cycle_anchor(&mut self) {
-        let Some(id) = self.menu_panel else {
+        let Some(id) = self.menu_panel_id() else {
             return;
         };
         let next = self.panel_look(id).anchor.next();
@@ -2916,7 +3007,7 @@ impl DesktopPanel {
 
     /// The look of the panel the menu is open on.
     fn menu_look(&self) -> PanelLook {
-        self.menu_panel
+        self.menu_panel_id()
             .map(|id| self.panel_look(id))
             .unwrap_or_default()
     }
@@ -2979,7 +3070,7 @@ impl DesktopPanel {
 
     /// Moves setting row `row` of `section` of the menu's panel `steps` steps, within its range.
     fn step_row(&mut self, section: Section, row: usize, steps: i32) {
-        let Some(look) = self.menu_panel.and_then(|id| self.panel_look_mut(id)) else {
+        let Some(look) = self.menu_panel_id().and_then(|id| self.panel_look_mut(id)) else {
             return;
         };
         match (section, row) {
@@ -3018,7 +3109,7 @@ impl DesktopPanel {
 
     /// The menu's panel takes the aspect of its 3D mode after its picture section changed.
     fn apply_menu_aspect(&mut self, section: Section) {
-        if let Some(id) = self.menu_panel.filter(|_| section == Section::Picture) {
+        if let Some(id) = self.menu_panel_id().filter(|_| section == Section::Picture) {
             self.apply_source_aspect(id);
         }
     }
@@ -3026,7 +3117,7 @@ impl DesktopPanel {
     /// Logs the menu's panel's effect after its section changed, so the GPU timings logged
     /// beside it can be matched to the effect's settings.
     fn log_effect_change(&self, section: Section) {
-        let Some(id) = self.menu_panel.filter(|_| section == Section::Effect) else {
+        let Some(id) = self.menu_panel_id().filter(|_| section == Section::Effect) else {
             return;
         };
         match self.panel_look(id).effect() {
@@ -3037,7 +3128,7 @@ impl DesktopPanel {
 
     /// Back to the look of a new panel, for this section's settings only.
     fn reset_section(&mut self, section: Section) {
-        let Some(look) = self.menu_panel.and_then(|id| self.panel_look_mut(id)) else {
+        let Some(look) = self.menu_panel_id().and_then(|id| self.panel_look_mut(id)) else {
             return;
         };
         let new = PanelLook::default();
@@ -3058,7 +3149,7 @@ impl DesktopPanel {
     }
 
     fn press_row(&mut self, row: usize, part: RowPart) {
-        let Some(section) = self.menu_subview.section() else {
+        let Some(section) = self.menu_subview().section() else {
             return;
         };
         match part {
@@ -3071,17 +3162,20 @@ impl DesktopPanel {
 
     /// Opens `section`, or closes it when it is open. Opening it closes the source list.
     fn toggle_section(&mut self, section: Section) {
-        if self.menu_subview == MenuSubview::Settings(section) {
-            self.menu_subview = MenuSubview::Main;
+        let Some(menu) = &mut self.menu else {
+            return;
+        };
+        if menu.subview == MenuSubview::Settings(section) {
+            menu.subview = MenuSubview::Main;
         } else {
-            self.menu_subview = MenuSubview::Settings(section);
+            menu.subview = MenuSubview::Settings(section);
         }
-        self.sweep_accum = 0.0;
+        menu.sweep_accum = 0.0;
     }
 
     /// Rows the open section adds under its button.
     fn open_rows(&self) -> usize {
-        match self.menu_subview {
+        match self.menu_subview() {
             MenuSubview::Settings(section) => self.section_rows(section),
             MenuSubview::SourceDropdown { .. } => self.visible_sources().len(),
             MenuSubview::Main => 0,
@@ -3090,7 +3184,7 @@ impl DesktopPanel {
 
     /// Height of the open settings section, in button rows.
     fn section_height(&self) -> f32 {
-        self.menu_subview
+        self.menu_subview()
             .section()
             .map_or(0.0, |section| self.section_rows(section) as f32 * 1.1)
     }
@@ -3098,7 +3192,7 @@ impl DesktopPanel {
     /// Center of row `row` of the open settings section, under its button.
     fn row_y(&self, row: usize) -> f32 {
         let (_, height) = self.button_size();
-        let button = match self.menu_subview.section() {
+        let button = match self.menu_subview().section() {
             Some(Section::Effect) => EFFECT_BUTTON,
             _ => COLOR_BUTTON,
         };
@@ -3114,7 +3208,7 @@ impl DesktopPanel {
     }
 
     fn row_hit(&self, u: f32, v: f32) -> Option<(usize, RowPart)> {
-        let rows = self.section_rows(self.menu_subview.section()?);
+        let rows = self.section_rows(self.menu_subview().section()?);
         let (_, width, height) = self
             .menu_geom()
             .unwrap_or((self.pose, self.width, self.height));
@@ -3138,7 +3232,7 @@ impl DesktopPanel {
     }
 
     fn menu_height_rows(&self) -> f32 {
-        let dropdown = if self.menu_subview.is_dropdown() {
+        let dropdown = if self.menu_subview().is_dropdown() {
             self.visible_sources().len() as f32 * 1.1
         } else {
             0.0
@@ -3170,7 +3264,7 @@ impl DesktopPanel {
                 ANCHOR_BUTTON => 6.25,
                 KEYBOARD_BUTTON => 7.35,
                 COLOR_BUTTON => 9.55,
-                EFFECT_BUTTON => match self.menu_subview.section() {
+                EFFECT_BUTTON => match self.menu_subview().section() {
                     Some(Section::Picture) => 10.65 + self.section_height(),
                     _ => 10.65,
                 },
@@ -3220,7 +3314,7 @@ impl DesktopPanel {
     }
 
     fn step_curve(&mut self, steps: i32) {
-        let Some(id) = self.menu_panel else {
+        let Some(id) = self.menu_panel_id() else {
             return;
         };
         let Some(look) = self.panel_look_mut(id) else {
@@ -3237,7 +3331,8 @@ impl DesktopPanel {
 
     fn push_curve_row(&self, quads: &mut Vec<MenuQuad>, pose: Pose, bw: f32, bh: f32) {
         let y = self.curve_row_y();
-        let hovered = self.hovered_curve.is_some();
+        let menu_hover = self.menu_hover();
+        let hovered = matches!(menu_hover, Some(MenuHover::Curve(_)));
         let fill = if hovered {
             [0.032, 0.065, 0.125, 1.0]
         } else {
@@ -3262,7 +3357,7 @@ impl DesktopPanel {
         for part in [RowPart::Minus, RowPart::Plus] {
             let x = self.key_x(part);
             let half = bh * 0.34;
-            let hot = self.hovered_curve == Some(part);
+            let hot = menu_hover == Some(MenuHover::Curve(part));
             let key_fill = if hot {
                 [0.060, 0.110, 0.200, 1.0]
             } else {
@@ -3421,7 +3516,7 @@ impl DesktopPanel {
 
     fn menu_source_name(&self) -> String {
         let source = self
-            .menu_panel
+            .menu_panel_id()
             .map(|id| self.panel_source(id))
             .unwrap_or(self.source);
         self.source_name(source)
@@ -3476,7 +3571,7 @@ impl DesktopPanel {
 
     fn visible_sources(&self) -> &[DesktopSourceInfo] {
         let start = self
-            .menu_subview
+            .menu_subview()
             .dropdown_scroll()
             .min(self.sources.len().saturating_sub(DROPDOWN_ROWS));
         &self.sources[start..(start + DROPDOWN_ROWS).min(self.sources.len())]
@@ -3488,7 +3583,7 @@ impl DesktopPanel {
     }
 
     fn dropdown_row(&self, u: f32, v: f32) -> Option<usize> {
-        if !self.menu_subview.is_dropdown() {
+        if !self.menu_subview().is_dropdown() {
             return None;
         }
         let (_, width, height) = self
@@ -3508,7 +3603,7 @@ impl DesktopPanel {
     }
 
     fn choose_source(&mut self, row: usize) {
-        let Some(id) = self.menu_panel else {
+        let Some(id) = self.menu_panel_id() else {
             return;
         };
         let Some(source) = self.visible_sources().get(row).map(|source| source.id) else {
@@ -3517,7 +3612,9 @@ impl DesktopPanel {
         self.set_panel_source(id, source);
         self.apply_source_aspect(id);
         self.note_source(id);
-        self.menu_subview = MenuSubview::Main;
+        if let Some(menu) = &mut self.menu {
+            menu.subview = MenuSubview::Main;
+        }
     }
 
     pub fn poll_pointer(
@@ -3527,16 +3624,20 @@ impl DesktopPanel {
         thumb_on_buttons: [bool; 2],
     ) -> Vec<DesktopPointer> {
         let mut events = Vec::new();
-        let menu_open = self.menu_panel.is_some();
-        if menu_open {
-            self.hovered_button = None;
-            self.hovered_source = None;
+        let menu_open = if let Some(menu) = &mut self.menu {
+            menu.hover = None;
             self.bar_rays = [None; 2];
             self.bar_hover = None;
-            self.scrub = [None; 2];
+            for hand_state in &mut self.hands {
+                if matches!(hand_state, HandInteraction::VideoScrub(_)) {
+                    *hand_state = HandInteraction::Idle;
+                }
+            }
+            true
         } else {
             self.bar_hover = None;
-        }
+            false
+        };
         let near_keys = self.keyboard.poll_touch(aims, self.clock);
         self.keyboard.tick(self.clock);
         for hand in 0..2 {
@@ -3551,10 +3652,10 @@ impl DesktopPanel {
             let keyboard_hit = aims[hand]
                 .and_then(|aim| self.keyboard.ray_hit(aim))
                 .filter(|keys| cast.as_ref().is_none_or(|cast| keys.t < cast.t));
-            let mouse_busy = self.click[hand].is_some() || self.scrub[hand].is_some();
-            self.keyboard_hands[hand] = !mouse_busy
+            let take_keyboard = !self.hands[hand].is_panel_busy()
                 && (near_keys[hand] || keyboard_hit.is_some() || self.keyboard.laser_holding(hand));
-            if self.keyboard_hands[hand] {
+            if take_keyboard {
+                self.hands[hand] = HandInteraction::Keyboard;
                 self.bar_rays[hand] = None;
                 let ray_hit = keyboard_hit.filter(|_| !near_keys[hand]);
                 self.keyboard.laser(
@@ -3590,6 +3691,9 @@ impl DesktopPanel {
                 };
                 continue;
             }
+            if matches!(self.hands[hand], HandInteraction::Keyboard) {
+                self.hands[hand] = HandInteraction::Idle;
+            }
 
             let hit = cast.as_ref().map(|cast| (cast.u, cast.v));
             let live_point = cast.as_ref().map(|cast| cast.point);
@@ -3604,21 +3708,32 @@ impl DesktopPanel {
             }
 
             if menu_open {
-                if let Some(held) = self.click[hand].take() {
-                    let source = self.panel_source(held.panel);
-                    if !matches!(source, StreamSourceId::Video(_)) {
-                        events.push(DesktopPointer {
-                            x: held.x,
-                            y: held.y,
-                            right_button: held.right,
-                            pressed: false,
-                            source,
-                        });
-                    }
-                } else if rising {
+                let had_click =
+                    match std::mem::replace(&mut self.hands[hand], HandInteraction::Idle) {
+                        HandInteraction::DesktopPress {
+                            x, y, right, panel, ..
+                        }
+                        | HandInteraction::DesktopDrag {
+                            x, y, right, panel, ..
+                        } => {
+                            let source = self.panel_source(panel);
+                            if !matches!(source, StreamSourceId::Video(_)) {
+                                events.push(DesktopPointer {
+                                    x,
+                                    y,
+                                    right_button: right,
+                                    pressed: false,
+                                    source,
+                                });
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                if !had_click && rising {
                     let on_menu = cast
                         .as_ref()
-                        .is_some_and(|cast| Some(cast.panel) == self.menu_panel);
+                        .is_some_and(|cast| Some(cast.panel) == self.menu_panel_id());
                     let button = cast
                         .as_ref()
                         .filter(|_| on_menu)
@@ -3652,14 +3767,16 @@ impl DesktopPanel {
                     } else if button == Some(EFFECT_BUTTON) {
                         self.toggle_section(Section::Effect);
                     } else if button == Some(SOURCE_BUTTON) {
-                        self.menu_subview = if self.menu_subview.is_dropdown() {
-                            MenuSubview::Main
-                        } else {
-                            MenuSubview::SourceDropdown {
-                                scroll: 0,
-                                scroll_accum: 0.0,
-                            }
-                        };
+                        if let Some(menu) = &mut self.menu {
+                            menu.subview = if menu.subview.is_dropdown() {
+                                MenuSubview::Main
+                            } else {
+                                MenuSubview::SourceDropdown {
+                                    scroll: 0,
+                                    scroll_accum: 0.0,
+                                }
+                            };
+                        }
                     } else if let Some(part) = cast
                         .as_ref()
                         .filter(|_| on_menu)
@@ -3675,16 +3792,23 @@ impl DesktopPanel {
                         self.note_panel_click(live_panel);
                     }
                 }
-                if self.menu_panel.is_some()
-                    && let Some(cast) = cast.as_ref()
-                    && Some(cast.panel) == self.menu_panel
+                if let Some(cast) = cast.as_ref()
+                    && self.menu_panel_id() == Some(cast.panel)
                 {
-                    self.hovered_button = self.button_index(cast.u, cast.v);
-                    self.hovered_source = self.dropdown_row(cast.u, cast.v);
-                    self.hovered_row = self.row_hit(cast.u, cast.v);
-                    self.hovered_curve = self.curve_hit(cast.u, cast.v);
+                    let hover = self
+                        .button_index(cast.u, cast.v)
+                        .map(MenuHover::Button)
+                        .or_else(|| self.dropdown_row(cast.u, cast.v).map(MenuHover::Source))
+                        .or_else(|| {
+                            self.row_hit(cast.u, cast.v)
+                                .map(|(row, part)| MenuHover::Row(row, part))
+                        })
+                        .or_else(|| self.curve_hit(cast.u, cast.v).map(MenuHover::Curve));
+                    if let Some(menu) = &mut self.menu {
+                        menu.hover = hover;
+                    }
                 }
-            } else if self.scrub[hand].is_some()
+            } else if matches!(self.hands[hand], HandInteraction::VideoScrub(_))
                 || cast
                     .as_ref()
                     .is_some_and(|cast| self.is_video_panel(cast.panel))
@@ -3693,14 +3817,13 @@ impl DesktopPanel {
             } else if rising {
                 if let Some(cast) = cast {
                     let right = thumb_on_buttons[hand];
-                    self.click[hand] = Some(HeldClick {
+                    self.hands[hand] = HandInteraction::DesktopPress {
                         x: cast.u,
                         y: cast.v,
                         right,
-                        dragging: false,
                         panel: cast.panel,
-                    });
-                    self.click_started[hand] = true;
+                    };
+                    self.clicked_frame[hand] = Some(self.frame.wrapping_add(1));
                     let press = self.source_point(cast.panel, cast.u, cast.v);
                     events.push(DesktopPointer {
                         x: press.0,
@@ -3710,45 +3833,83 @@ impl DesktopPanel {
                         source: self.panel_source(cast.panel),
                     });
                 }
-            } else if let Some(held) = self.click[hand] {
-                if !down {
-                    self.click[hand] = None;
-                    // A click releases where it was pressed. Moving first would drag.
-                    let (x, y) = if held.dragging {
-                        hit.unwrap_or((held.x, held.y))
-                    } else {
-                        (held.x, held.y)
-                    };
-                    let release = self.source_point(held.panel, x, y);
-                    events.push(DesktopPointer {
-                        x: release.0,
-                        y: release.1,
-                        right_button: held.right,
-                        pressed: false,
-                        source: self.panel_source(held.panel),
-                    });
-                } else if let Some(cast) = cast {
-                    let (x, y) = (cast.u, cast.v);
-                    let moved = self.past_drag_slop(held.panel, held.x, held.y, x, y);
-                    if held.dragging || moved {
-                        if (x - held.x).abs() >= 0.001 || (y - held.y).abs() >= 0.001 {
-                            self.click[hand] = Some(HeldClick {
-                                x,
-                                y,
-                                right: held.right,
-                                dragging: true,
-                                panel: cast.panel,
+            } else {
+                match self.hands[hand] {
+                    HandInteraction::DesktopPress {
+                        x: hx,
+                        y: hy,
+                        right,
+                        panel,
+                    } => {
+                        if !down {
+                            self.hands[hand] = HandInteraction::Idle;
+                            let release = self.source_point(panel, hx, hy);
+                            events.push(DesktopPointer {
+                                x: release.0,
+                                y: release.1,
+                                right_button: right,
+                                pressed: false,
+                                source: self.panel_source(panel),
                             });
-                            let drag = self.source_point(cast.panel, x, y);
+                        } else if let Some(cast) = cast
+                            && self.past_drag_slop(panel, hx, hy, cast.u, cast.v)
+                            && ((cast.u - hx).abs() >= 0.001 || (cast.v - hy).abs() >= 0.001)
+                        {
+                            self.hands[hand] = HandInteraction::DesktopDrag {
+                                x: cast.u,
+                                y: cast.v,
+                                right,
+                                panel: cast.panel,
+                            };
+                            let drag = self.source_point(cast.panel, cast.u, cast.v);
                             events.push(DesktopPointer {
                                 x: drag.0,
                                 y: drag.1,
-                                right_button: held.right,
+                                right_button: right,
                                 pressed: true,
                                 source: self.panel_source(cast.panel),
                             });
                         }
                     }
+                    HandInteraction::DesktopDrag {
+                        x: hx,
+                        y: hy,
+                        right,
+                        panel,
+                    } => {
+                        if !down {
+                            self.hands[hand] = HandInteraction::Idle;
+                            let (x, y) = hit.unwrap_or((hx, hy));
+                            let release = self.source_point(panel, x, y);
+                            events.push(DesktopPointer {
+                                x: release.0,
+                                y: release.1,
+                                right_button: right,
+                                pressed: false,
+                                source: self.panel_source(panel),
+                            });
+                        } else if let Some(cast) = cast
+                            && ((cast.u - hx).abs() >= 0.001 || (cast.v - hy).abs() >= 0.001)
+                        {
+                            self.hands[hand] = HandInteraction::DesktopDrag {
+                                x: cast.u,
+                                y: cast.v,
+                                right,
+                                panel: cast.panel,
+                            };
+                            let drag = self.source_point(cast.panel, cast.u, cast.v);
+                            events.push(DesktopPointer {
+                                x: drag.0,
+                                y: drag.1,
+                                right_button: right,
+                                pressed: true,
+                                source: self.panel_source(cast.panel),
+                            });
+                        }
+                    }
+                    HandInteraction::Idle
+                    | HandInteraction::Keyboard
+                    | HandInteraction::VideoScrub(_) => {}
                 }
             }
 
@@ -3757,10 +3918,12 @@ impl DesktopPanel {
                     let direction = aim.orientation * Vec3::NEG_Z;
                     let live = live_point;
                     // Until the press becomes a drag, the ring stays on the click.
-                    let pinned = self.click[hand].filter(|held| !held.dragging);
-                    let marked = pinned.as_ref().map(|held| held.panel).or(live_panel);
-                    let pinned_point =
-                        pinned.map(|held| self.point_on_panel(held.panel, held.x, held.y));
+                    let pinned = match self.hands[hand] {
+                        HandInteraction::DesktopPress { x, y, panel, .. } => Some((panel, x, y)),
+                        _ => None,
+                    };
+                    let marked = pinned.map(|(panel, _, _)| panel).or(live_panel);
+                    let pinned_point = pinned.map(|(panel, x, y)| self.point_on_panel(panel, x, y));
                     let point = pinned_point.or(live);
                     // The hand is on the back of the picture. A ray drawn out to that hand
                     // continues past the picture, so the marker stops on the surface.
@@ -3771,16 +3934,19 @@ impl DesktopPanel {
                         aim.position + direction * 0.05
                     };
                     let end = point.unwrap_or(aim.position + direction * 1.2);
+                    let right = match self.hands[hand] {
+                        HandInteraction::DesktopPress { right, .. }
+                        | HandInteraction::DesktopDrag { right, .. } => right,
+                        _ => thumb_on_buttons[hand],
+                    };
                     Some(PointerRay {
                         origin,
                         // On the picture. A gap in front of the panel puts the ring at the wrong
                         // depth, so it no longer sits on the cursor.
                         end,
                         hit: point.is_some(),
-                        pressed: self.click[hand].is_some() || self.scrub[hand].is_some(),
-                        right: self.click[hand]
-                            .map(|held| held.right)
-                            .unwrap_or(thumb_on_buttons[hand]),
+                        pressed: self.hands[hand].is_panel_busy(),
+                        right,
                     })
                 }
                 None => None,
@@ -3792,19 +3958,15 @@ impl DesktopPanel {
     /// Follow the ray that should own the desktop cursor. Nothing while a button is held, so a
     /// click cannot turn into a drag, and nothing when every ray is off the picture.
     pub fn poll_cursor(&mut self, aims: [Option<Pose>; 2]) -> Option<DesktopCursor> {
-        if self.menu_panel.is_some() {
+        if self.menu.is_some() {
             return None;
         }
         self.frame = self.frame.wrapping_add(1);
         let mut hits = [None, None];
         for hand in 0..2 {
-            if self.click_started[hand] {
-                self.clicked_frame[hand] = Some(self.frame);
-                self.click_started[hand] = false;
-            }
             // A hand on the keyboard leaves the cursor where it is.
             hits[hand] = aims[hand]
-                .filter(|_| !self.keyboard_hands[hand])
+                .filter(|_| !matches!(self.hands[hand], HandInteraction::Keyboard))
                 .and_then(|aim| {
                     self.raycast(aim).and_then(|hit| {
                         let source = self.panel_source(hit.panel);
@@ -3820,7 +3982,7 @@ impl DesktopPanel {
             }
             self.was_on[hand] = on;
         }
-        if self.click.iter().any(|held| held.is_some()) {
+        if self.hands.iter().any(|h| h.is_desktop_click()) {
             return None;
         }
         let (x, y, source) = self.tracked_point(hits)?;
@@ -3878,55 +4040,71 @@ impl DesktopPanel {
             0.0
         };
         let tilt = stick_past_deadzone(stick[0]).x + stick_past_deadzone(stick[1]).x;
-        if self.hovered_curve.is_some() {
-            if tilt != 0.0 {
-                self.sweep_accum += tilt * dt * SWEEP_STEPS_PER_SEC;
-                let steps = self.sweep_accum.trunc() as i32;
-                self.sweep_accum -= steps as f32;
+        let max_scroll = self.sources.len().saturating_sub(DROPDOWN_ROWS) as i32;
+        if let Some(menu) = &mut self.menu {
+            if matches!(menu.hover, Some(MenuHover::Curve(_))) {
+                let steps = if tilt != 0.0 {
+                    menu.sweep_accum += tilt * dt * SWEEP_STEPS_PER_SEC;
+                    let steps = menu.sweep_accum.trunc() as i32;
+                    menu.sweep_accum -= steps as f32;
+                    steps
+                } else {
+                    menu.sweep_accum = 0.0;
+                    0
+                };
                 if steps != 0 {
                     self.step_curve(steps);
                 }
-            } else {
-                self.sweep_accum = 0.0;
+                return None;
             }
-            return None;
-        }
-        if let MenuSubview::Settings(section) = self.menu_subview {
-            match self.hovered_row {
-                Some((row, _)) if row + 1 < self.section_rows(section) && tilt != 0.0 => {
-                    self.sweep_accum += tilt * dt * SWEEP_STEPS_PER_SEC;
-                    let steps = self.sweep_accum.trunc() as i32;
-                    self.sweep_accum -= steps as f32;
-                    if steps != 0 {
+            match &mut menu.subview {
+                MenuSubview::Settings(section) => {
+                    let section = *section;
+                    let hovered_row = match menu.hover {
+                        Some(MenuHover::Row(row, _)) => Some(row),
+                        _ => None,
+                    };
+                    let section_rows = self.section_rows(section);
+                    let steps = match hovered_row {
+                        Some(row) if row + 1 < section_rows && tilt != 0.0 => {
+                            let menu = self.menu.as_mut().unwrap();
+                            menu.sweep_accum += tilt * dt * SWEEP_STEPS_PER_SEC;
+                            let steps = menu.sweep_accum.trunc() as i32;
+                            menu.sweep_accum -= steps as f32;
+                            Some((row, steps))
+                        }
+                        _ => {
+                            if let Some(menu) = &mut self.menu {
+                                menu.sweep_accum = 0.0;
+                            }
+                            None
+                        }
+                    };
+                    if let Some((row, steps)) = steps
+                        && steps != 0
+                    {
                         self.step_row(section, row, steps);
                     }
+                    return None;
                 }
-                _ => self.sweep_accum = 0.0,
+                MenuSubview::SourceDropdown {
+                    scroll,
+                    scroll_accum,
+                } => {
+                    *scroll_accum += (stick[0].y + stick[1].y) * dt * 8.0;
+                    let steps = scroll_accum.trunc() as i32;
+                    *scroll_accum -= steps as f32;
+                    *scroll = (*scroll as i32 - steps).clamp(0, max_scroll) as usize;
+                    return None;
+                }
+                MenuSubview::Main => return None,
             }
-            return None;
-        }
-        let max_scroll = self.sources.len().saturating_sub(DROPDOWN_ROWS) as i32;
-        if let MenuSubview::SourceDropdown {
-            scroll,
-            scroll_accum,
-        } = &mut self.menu_subview
-        {
-            let dt = if dt.is_finite() {
-                dt.clamp(0.0, 0.1)
-            } else {
-                0.0
-            };
-            *scroll_accum += (stick[0].y + stick[1].y) * dt * 8.0;
-            let steps = scroll_accum.trunc() as i32;
-            *scroll_accum -= steps as f32;
-            *scroll = (*scroll as i32 - steps).clamp(0, max_scroll) as usize;
-            return None;
-        }
-        if self.menu_panel.is_some() {
-            return None;
         }
         let resizing = match self.grab {
-            Some(Grab::One { hand, .. }) => Some(hand),
+            Some(ActiveGrab {
+                kind: Grab::One { hand, .. },
+                ..
+            }) => Some(hand),
             _ => None,
         };
         let dt = if dt.is_finite() {
@@ -3939,7 +4117,7 @@ impl DesktopPanel {
         let mut seek_tilt = 0.0f32;
         let mut seek_source = None;
         for hand in 0..2 {
-            if resizing == Some(hand) || self.keyboard_hands[hand] {
+            if resizing == Some(hand) || matches!(self.hands[hand], HandInteraction::Keyboard) {
                 continue;
             }
             let deflected = stick_past_deadzone(stick[hand]);
@@ -4061,7 +4239,7 @@ impl DesktopPanel {
                 best = Some((angle, hit));
             }
         };
-        if !self.emptied {
+        if self.primary_state.has_primary() {
             consider(
                 PANEL_ID,
                 self.pose,
@@ -4187,7 +4365,7 @@ impl DesktopPanel {
     /// `raycast`, except that the open menu's panel comes first. The menu is drawn over every
     /// panel, so a copy in front of the menu's panel must not take its clicks.
     fn raycast_input(&self, aim: Pose) -> Option<RayHit> {
-        if let Some(id) = self.menu_panel
+        if let Some(id) = self.menu_panel_id()
             && let Some((pose, width, height)) = self.panel_geom(id)
             && let Some(hit) =
                 self.raycast_rect(id, self.surface_pose(id, pose), width, height, 0.0, aim)
@@ -4210,7 +4388,7 @@ impl DesktopPanel {
                 best = Some(hit);
             }
         };
-        if !self.emptied
+        if self.primary_state.has_primary()
             && let Some(hit) = self.raycast_rect(
                 PANEL_ID,
                 self.pose,
@@ -4386,7 +4564,7 @@ impl DesktopPanel {
     }
 
     fn menu_geom(&self) -> Option<(Pose, f32, f32)> {
-        self.menu_panel.and_then(|id| self.panel_geom(id))
+        self.menu_panel_id().and_then(|id| self.panel_geom(id))
     }
 
     fn panel_geom(&self, id: u64) -> Option<(Pose, f32, f32)> {
@@ -4396,7 +4574,9 @@ impl DesktopPanel {
                 .shown()
                 .then_some((self.keyboard.pose(), width, height))
         } else if id == PANEL_ID {
-            (!self.emptied).then_some((self.pose, self.width, self.height))
+            self.primary_state
+                .has_primary()
+                .then_some((self.pose, self.width, self.height))
         } else {
             self.copies
                 .iter()
@@ -4491,7 +4671,9 @@ impl DesktopPanel {
             (Some(_), Some(_)) => None,
             (Some(_), None) if holding == [true, true] && !self.copies.is_empty() => None,
             (Some(only), None) => Some(*only),
-            (None, _) if self.copies.is_empty() && !self.emptied => Some(PANEL_ID),
+            (None, _) if self.copies.is_empty() && self.primary_state.has_primary() => {
+                Some(PANEL_ID)
+            }
             _ => None,
         }
     }
@@ -4507,9 +4689,14 @@ impl DesktopPanel {
         }
     }
 
-    fn begin_grab(&mut self, hands: [Option<Pose>; 2], holding: [bool; 2]) -> Option<Grab> {
-        let pose = self.panel_pose(self.grab_panel);
-        let (width, height) = self.panel_size(self.grab_panel);
+    fn begin_grab(
+        &mut self,
+        panel: u64,
+        hands: [Option<Pose>; 2],
+        holding: [bool; 2],
+    ) -> Option<Grab> {
+        let pose = self.panel_pose(panel);
+        let (width, height) = self.panel_size(panel);
         match holding {
             [true, false] => Some(Grab::One {
                 hand: 0,
@@ -4843,7 +5030,7 @@ mod tests {
             [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
-        assert!(panel.placed);
+        assert_eq!(panel.primary_state, PrimaryPanelState::Placed);
         assert!((panel.pose.position - Vec3::new(0.0, 1.6, -DISTANCE_M)).length() < 1e-4);
         assert!((panel.width / panel.height - 16.0 / 9.0).abs() < 1e-4);
     }
@@ -5799,11 +5986,15 @@ mod tests {
                     .collect();
                 panel.width = width;
                 panel.height = width / aspect;
-                panel.menu_panel = Some(PANEL_ID);
-                panel.menu_subview = MenuSubview::SourceDropdown {
-                    scroll: 0,
-                    scroll_accum: 0.0,
-                };
+                panel.menu = Some(OpenMenu {
+                    panel: PANEL_ID,
+                    subview: MenuSubview::SourceDropdown {
+                        scroll: 0,
+                        scroll_accum: 0.0,
+                    },
+                    hover: None,
+                    sweep_accum: 0.0,
+                });
                 let (bw, bh) = panel.button_size();
                 assert!(bw < panel.width);
                 for row in 0..DROPDOWN_ROWS {
@@ -5818,8 +6009,7 @@ mod tests {
                             .poll_pointer([Some(aim), None], [false, false], [false, false])
                             .is_empty()
                     );
-                    assert_eq!(panel.hovered_source, Some(row));
-                    assert_eq!(panel.hovered_button, None);
+                    assert_eq!(panel.menu_hover(), Some(MenuHover::Source(row)));
                 }
                 for _ in 0..20 {
                     assert!(
@@ -5839,7 +6029,7 @@ mod tests {
                         .is_empty()
                 );
                 assert_eq!(panel.source, StreamSourceId::Monitor(13));
-                assert!(!panel.menu_subview.is_dropdown());
+                assert!(!panel.menu_subview().is_dropdown());
                 assert!(
                     panel
                         .take_selections()
@@ -5858,7 +6048,7 @@ mod tests {
         panel.copies[0].pose.position.x += 2.0;
         panel.set_gaze(Some(aim_through(panel.head.position, panel.pose.position)));
         panel.toggle_menu();
-        assert_eq!(panel.menu_panel, Some(PANEL_ID));
+        assert_eq!(panel.menu_panel_id(), Some(PANEL_ID));
         let aim = aim_through(panel.head.position, panel.copies[0].pose.position);
         assert!(
             panel
@@ -5877,12 +6067,12 @@ mod tests {
             panel.copies[0].pose.position,
         )));
         panel.toggle_menu();
-        assert_eq!(panel.menu_panel, Some(panel.copies[0].id));
-        let dim = &panel.menu_quads()[0];
+        assert_eq!(panel.menu_panel_id(), Some(panel.copies[0].id));
+        let card = &panel.menu_quads()[0];
         let expected =
-            panel.copies[0].pose.position + panel.copies[0].pose.orientation * Vec3::Z * 0.008;
-        assert!((dim.center - expected).length() < 1e-3);
-        assert!(!dim.label);
+            panel.copies[0].pose.position + panel.copies[0].pose.orientation * Vec3::Z * 0.010;
+        assert!((card.center - expected).length() < 1e-3);
+        assert!(!card.label);
     }
 
     #[test]
@@ -5918,7 +6108,7 @@ mod tests {
             panel.pose.position + panel.pose.orientation * Vec3::Y * y,
         );
         panel.poll_pointer([Some(aim), None], [true, false], [false, false]);
-        assert!(panel.menu_subview.is_dropdown());
+        assert!(panel.menu_subview().is_dropdown());
         panel.poll_pointer([Some(aim), None], [false, false], [false, false]);
         let row_y = panel.dropdown_row_y(1);
         let row_aim = aim_through(
@@ -5926,7 +6116,7 @@ mod tests {
             panel.pose.position + panel.pose.orientation * Vec3::Y * row_y,
         );
         panel.poll_pointer([Some(row_aim), None], [true, false], [false, false]);
-        assert!(!panel.menu_subview.is_dropdown());
+        assert!(!panel.menu_subview().is_dropdown());
         assert_eq!(panel.source, StreamSourceId::Window(4));
         assert!(
             (panel.width / panel.height - 0.5).abs() < 1e-2,
@@ -5996,7 +6186,7 @@ mod tests {
         };
         let y = panel.button_center_y(button);
         click_menu_y(panel, y);
-        assert_eq!(panel.menu_subview.section(), Some(section));
+        assert_eq!(panel.menu_subview().section(), Some(section));
     }
 
     fn press_key(panel: &mut DesktopPanel, row: usize, part: RowPart) {
@@ -6005,7 +6195,7 @@ mod tests {
     }
 
     fn press_reset(panel: &mut DesktopPanel) {
-        let reset = panel.section_rows(panel.menu_subview.section().unwrap()) - 1;
+        let reset = panel.section_rows(panel.menu_subview().section().unwrap()) - 1;
         let y = panel.row_y(reset);
         click_menu_y(panel, y);
     }
@@ -6141,7 +6331,10 @@ mod tests {
         let row = panel.row_y(saturation);
         let aim = menu_aim(&panel, 0.0, row);
         panel.poll_pointer([Some(aim), None], [false, false], [false, false]);
-        assert_eq!(panel.hovered_row, Some((saturation, RowPart::Row)));
+        assert_eq!(
+            panel.menu_hover(),
+            Some(MenuHover::Row(saturation, RowPart::Row))
+        );
 
         // A resting stick drifts a little. That must not creep the value.
         for _ in 0..50 {
@@ -6170,15 +6363,15 @@ mod tests {
         open_section_on(&mut panel, PANEL_ID, Section::Picture);
         let y = panel.button_center_y(SOURCE_BUTTON);
         click_menu_y(&mut panel, y);
-        assert!(panel.menu_subview.is_dropdown());
-        assert_eq!(panel.menu_subview.section(), None);
+        assert!(panel.menu_subview().is_dropdown());
+        assert_eq!(panel.menu_subview().section(), None);
         let y = panel.button_center_y(EFFECT_BUTTON);
         click_menu_y(&mut panel, y);
-        assert_eq!(panel.menu_subview.section(), Some(Section::Effect));
-        assert!(!panel.menu_subview.is_dropdown());
+        assert_eq!(panel.menu_subview().section(), Some(Section::Effect));
+        assert!(!panel.menu_subview().is_dropdown());
         let y = panel.button_center_y(COLOR_BUTTON);
         click_menu_y(&mut panel, y);
-        assert_eq!(panel.menu_subview.section(), Some(Section::Picture));
+        assert_eq!(panel.menu_subview().section(), Some(Section::Picture));
     }
 
     /// Looks at panel `id` and opens the menu on it.
@@ -6190,14 +6383,14 @@ mod tests {
         let (pose, _, _) = panel.panel_geom(id).unwrap();
         panel.set_gaze(Some(aim_through(panel.head.position, pose.position)));
         panel.toggle_menu();
-        assert_eq!(panel.menu_panel, Some(id));
+        assert_eq!(panel.menu_panel_id(), Some(id));
     }
 
     fn select_from_menu(panel: &mut DesktopPanel, id: u64, source: StreamSourceId) {
         open_menu_on(panel, id);
         let y = panel.button_center_y(SOURCE_BUTTON);
         click_menu_y(panel, y);
-        assert!(panel.menu_subview.is_dropdown());
+        assert!(panel.menu_subview().is_dropdown());
         let row = panel
             .visible_sources()
             .iter()
@@ -6205,7 +6398,7 @@ mod tests {
             .unwrap();
         let y = panel.dropdown_row_y(row);
         click_menu_y(panel, y);
-        assert!(!panel.menu_subview.is_dropdown());
+        assert!(!panel.menu_subview().is_dropdown());
         assert_eq!(
             panel.take_selections(),
             vec![DesktopSelect { panel: id, source }]
@@ -6253,7 +6446,7 @@ mod tests {
         let edge = panel.pose.position + panel.pose.orientation * Vec3::X * (panel.width * 0.47);
         panel.set_gaze(Some(aim_through(panel.head.position, edge)));
         panel.toggle_menu();
-        assert_eq!(panel.menu_panel, Some(PANEL_ID));
+        assert_eq!(panel.menu_panel_id(), Some(PANEL_ID));
 
         let y = panel.button_center_y(DELETE_BUTTON);
         click_menu_y(&mut panel, y);
@@ -6480,10 +6673,16 @@ mod tests {
         let copy = panel.copies[0].id;
         assert_eq!(
             panel.take_selections(),
-            vec![DesktopSelect {
-                panel: copy,
-                source: window
-            }]
+            vec![
+                DesktopSelect {
+                    panel: PANEL_ID,
+                    source: window
+                },
+                DesktopSelect {
+                    panel: copy,
+                    source: window
+                },
+            ]
         );
         assert_eq!(panel.source, window);
         assert_eq!(panel.copies[0].source, window);
@@ -6502,10 +6701,16 @@ mod tests {
         let copy = panel.copies[0].id;
         assert_eq!(
             panel.take_selections(),
-            vec![DesktopSelect {
-                panel: copy,
-                source: desktop
-            }]
+            vec![
+                DesktopSelect {
+                    panel: PANEL_ID,
+                    source: desktop
+                },
+                DesktopSelect {
+                    panel: copy,
+                    source: desktop
+                },
+            ]
         );
         assert_picture_sources(&mut panel, &[(desktop, 16.0 / 9.0), (desktop, 16.0 / 9.0)]);
 

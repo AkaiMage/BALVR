@@ -37,13 +37,12 @@ const TEXT_BODY: [f32; 4] = [0.68, 0.76, 0.88, 1.0];
 struct ActiveToast {
     notif: VrNotification,
     started_at: Instant,
+    pose: Pose,
 }
 
 pub struct ToastBanner {
     queue: VecDeque<VrNotification>,
     active: Option<ActiveToast>,
-    pose: Pose,
-    pose_initialized: bool,
     last_update: Instant,
 }
 
@@ -52,8 +51,6 @@ impl Default for ToastBanner {
         Self {
             queue: VecDeque::new(),
             active: None,
-            pose: Pose::IDENTITY,
-            pose_initialized: false,
             last_update: Instant::now(),
         }
     }
@@ -116,23 +113,17 @@ impl ToastBanner {
             self.active = Some(ActiveToast {
                 notif: next,
                 started_at: now,
+                pose: target_pose(head),
             });
-            self.pose = target_pose(head);
-            self.pose_initialized = true;
         }
 
-        let active = self.active.as_ref()?;
+        let active = self.active.as_mut()?;
         let target = target_pose(head);
-        if !self.pose_initialized {
-            self.pose = target;
-            self.pose_initialized = true;
-        } else {
-            let t = 1.0 - (-FOLLOW_RATE * dt).exp();
-            self.pose = Pose {
-                position: self.pose.position.lerp(target.position, t),
-                orientation: self.pose.orientation.slerp(target.orientation, t),
-            };
-        }
+        let t = 1.0 - (-FOLLOW_RATE * dt).exp();
+        active.pose = Pose {
+            position: active.pose.position.lerp(target.position, t),
+            orientation: active.pose.orientation.slerp(target.orientation, t),
+        };
 
         let elapsed = active.started_at.elapsed().as_secs_f32();
         let alpha = if elapsed < FADE_IN_S {
@@ -165,10 +156,10 @@ impl ToastBanner {
     }
 
     pub fn frame(&self, row_count: usize) -> Option<MenuFrame> {
-        self.active.as_ref()?;
+        let active = self.active.as_ref()?;
         let h = Self::card_height(row_count);
         Some(MenuFrame {
-            pose: self.pose,
+            pose: active.pose,
             width_m: TOAST_W_M * 1.04,
             height_m: h * 1.08,
             button_height_m: TOAST_ROW_H_M,

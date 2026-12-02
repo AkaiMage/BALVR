@@ -180,8 +180,7 @@ pub struct HandInteraction {
     pub aim_action: xr::Action<xr::Posef>,
     pub aim_space: xr::Space,
 
-    pub detached_grip_action: Option<xr::Action<xr::Posef>>,
-    pub detached_grip_space: Option<xr::Space>,
+    pub detached_grip: Option<(xr::Action<xr::Posef>, xr::Space)>,
 
     pub vibration_action: xr::Action<xr::Haptic>,
     pub skeleton_tracker: Option<xr::HandTracker>,
@@ -252,6 +251,12 @@ impl InteractionSourcesConfig {
     }
 }
 
+enum MultimodalState {
+    Unavailable,
+    Paused(MultimodalMeta),
+    Active(MultimodalMeta),
+}
+
 pub struct InteractionContext {
     xr_session: xr::Session<xr::Vulkan>,
     xr_system: xr::SystemId,
@@ -260,8 +265,7 @@ pub struct InteractionContext {
     pub action_set: xr::ActionSet,
     pub button_actions: ButtonActions,
     pub hands_interaction: [HandInteraction; 2],
-    multimodal_handle: Option<MultimodalMeta>,
-    pub multimodal_hands_enabled: bool,
+    multimodal: MultimodalState,
     pub face_sources: FaceSources,
     pub body_source: Option<BodyTracker>,
 }
@@ -600,8 +604,7 @@ impl InteractionContext {
                     grip_space: left_grip_space,
                     aim_action: left_aim_action,
                     aim_space: left_aim_space,
-                    detached_grip_action: left_detached_grip_action,
-                    detached_grip_space: left_detached_grip_space,
+                    detached_grip: left_detached_grip_action.zip(left_detached_grip_space),
                     vibration_action: left_vibration_action,
                     skeleton_tracker: left_hand_tracker,
                 },
@@ -613,14 +616,15 @@ impl InteractionContext {
                     grip_space: right_grip_space,
                     aim_action: right_aim_action,
                     aim_space: right_aim_space,
-                    detached_grip_action: right_detached_grip_action,
-                    detached_grip_space: right_detached_grip_space,
+                    detached_grip: right_detached_grip_action.zip(right_detached_grip_space),
                     vibration_action: right_vibration_action,
                     skeleton_tracker: right_hand_tracker,
                 },
             ],
-            multimodal_handle,
-            multimodal_hands_enabled: false,
+            multimodal: match multimodal_handle {
+                Some(handle) => MultimodalState::Paused(handle),
+                None => MultimodalState::Unavailable,
+            },
             face_sources: FaceSources {
                 eyes_combined,
                 eyes_social: None,
@@ -631,13 +635,21 @@ impl InteractionContext {
         }
     }
 
+    pub fn multimodal_hands_enabled(&self) -> bool {
+        matches!(self.multimodal, MultimodalState::Active(_))
+    }
+
     pub fn select_sources(&mut self, config: &InteractionSourcesConfig) {
         // First of all, disable/delete all sources. This ensures there are no conflicts
-        if let Some(handle) = &mut self.multimodal_handle {
-            handle.pause().ok();
-        }
+        self.multimodal =
+            match std::mem::replace(&mut self.multimodal, MultimodalState::Unavailable) {
+                MultimodalState::Unavailable => MultimodalState::Unavailable,
+                MultimodalState::Paused(handle) | MultimodalState::Active(handle) => {
+                    handle.pause().ok();
+                    MultimodalState::Paused(handle)
+                }
+            };
 
-        self.multimodal_hands_enabled = false;
         self.face_sources.eyes_social = None;
         self.face_sources.eye_tracker_pico = None;
 
@@ -686,12 +698,18 @@ impl InteractionContext {
 
         // Note: We cannot enable multimodal if fb body tracking is active. It would result in a
         // ERROR_RUNTIME_FAILURE crash.
-        if config.prefers_multimodal_input
-            && config.body_tracking.is_none()
-            && let Some(handle) = &mut self.multimodal_handle
-            && handle.resume().is_ok()
-        {
-            self.multimodal_hands_enabled = true;
+        if config.prefers_multimodal_input && config.body_tracking.is_none() {
+            self.multimodal =
+                match std::mem::replace(&mut self.multimodal, MultimodalState::Unavailable) {
+                    MultimodalState::Paused(handle) => {
+                        if handle.resume().is_ok() {
+                            MultimodalState::Active(handle)
+                        } else {
+                            MultimodalState::Paused(handle)
+                        }
+                    }
+                    other => other,
+                };
         }
 
         // The permission request at startup does not wait for an answer. Without it the gaze is
@@ -1010,11 +1028,10 @@ pub fn get_hand_data(
     };
 
     let detached_grip_motion = if !skip_skeleton_if_grip
-        && let Some(detached_grip_action) = &hand_source.detached_grip_action
+        && let Some((detached_grip_action, detached_space)) = &hand_source.detached_grip
         && detached_grip_action
             .is_active(xr_session, xr::Path::NULL)
             .unwrap_or(false)
-        && let Some(detached_space) = hand_source.detached_grip_space.as_ref()
         && let Ok((location, velocity)) = detached_space.relate(reference_space, xr_time)
     {
         if location

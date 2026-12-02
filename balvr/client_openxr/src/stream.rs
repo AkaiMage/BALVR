@@ -507,16 +507,11 @@ pub struct StreamContext {
     target_view_resolution: UVec2,
     decoders: [Option<(VideoDecoderConfig, VideoDecoderSource)>; 2],
     frame_wakeup: Arc<FrameWakeup>,
-    foveal_inset_decoder: Option<VideoDecoderSource>,
     use_custom_reprojection: bool,
     // Decoder candidates may differ; only complete pairs reach the persistent GPU staging image.
     frame_gate: StereoFrameGate,
-    foveal_inset_slot: FovealInsetSlot,
-    /// Last dequeue of a decoded inset, or the inset decoder's creation.
-    foveal_inset_last_decoded: Instant,
-    foveal_inset_decodes: Arc<Mutex<FovealInsetDecodes>>,
+    foveal_inset: Option<FovealInsetPipeline>,
     per_eye_report: PerEyeReport,
-    foveal_inset_report: FovealInsetReport,
     jump_diag: JumpDiagState,
     side_by_side_checked: bool,
     eye_tracked_fdm: bool,
@@ -528,16 +523,34 @@ pub struct StreamContext {
     game_fps: u32,
 }
 
+struct FovealInsetPipeline {
+    size: u32,
+    decoder: VideoDecoderSource,
+    slot: FovealInsetSlot,
+    /// Last dequeue of a decoded inset, or the inset decoder's creation.
+    last_decoded: Instant,
+    decodes: Arc<Mutex<FovealInsetDecodes>>,
+    report: FovealInsetReport,
+}
+
+enum PreparedFramePayload {
+    Retained {
+        timestamp: Duration,
+    },
+    Fresh {
+        timestamp: Duration,
+        frames: [Option<balvr_graphics::DecodedFrame>; 2],
+        foveal_inset: Option<FovealInset>,
+    },
+}
+
 /// Decoded stereo frame + matched foveal inset prepared between `xrWaitFrame` and `xrBeginFrame`
 /// so late-latch / decoder-poll sleep is excluded from the runtime's `[xrBeginFrame, xrEndFrame]`
 /// CPU frame-time window.
 pub struct PreparedVrFrame {
-    timestamp: Duration,
+    payload: PreparedFramePayload,
     frame_metadata: VideoFrameMetadata,
     per_eye: bool,
-    has_next_frame: bool,
-    frames: [Option<balvr_graphics::DecodedFrame>; 2],
-    foveal_inset: Option<FovealInset>,
     foveal_inset_outcome: Option<(FovealInsetVerdict, Duration)>,
 }
 
@@ -822,13 +835,9 @@ impl StreamContext {
             renderer,
             decoders: [None, None],
             frame_wakeup: Arc::new(FrameWakeup::default()),
-            foveal_inset_decoder: None,
             frame_gate,
-            foveal_inset_slot: FovealInsetSlot::new(),
-            foveal_inset_last_decoded: Instant::now(),
-            foveal_inset_decodes: Arc::new(Mutex::new(FovealInsetDecodes::default())),
+            foveal_inset: None,
             per_eye_report: PerEyeReport::new(),
-            foveal_inset_report: FovealInsetReport::new(),
             jump_diag: JumpDiagState::default(),
             side_by_side_checked: false,
             eye_tracked_fdm: query_eye_tracked_fdm,
@@ -1007,46 +1016,53 @@ impl StreamContext {
         self.per_eye_report = PerEyeReport::new();
 
         // The inset needs no server config. It lives and dies with the H.264 decoders.
-        let mut foveal_inset_sink = self.config.foveal_inset_size.map(|size| {
-            let inset_config = VideoDecoderConfig {
-                codec: CodecType::Pyrowave,
-                force_software_decoder: false,
-                options: Vec::new(),
-                config_buffer: foveal_inset_decoder_config(size),
-                ..new_config.clone()
-            };
-            let (sink, source) = video_decoder::create_decoder(inset_config, {
-                let ctx = Arc::clone(&core);
-                let decodes = Arc::clone(&self.foveal_inset_decodes);
-                let wakeup = Arc::clone(&self.frame_wakeup);
-                move |maybe_timestamp: Result<Duration>| {
-                    wakeup.notify();
-                    match maybe_timestamp {
-                        Ok(timestamp) => {
-                            ctx.report_frame_decoded(timestamp);
-                            let latency = ctx.report_foveal_inset_decoded(timestamp);
-                            let mut decodes = decodes.lock();
-                            decodes.decoded += 1;
-                            if let Some(latency) = latency {
-                                decodes.latency_sum += latency;
-                                decodes.latency_count += 1;
+        let (mut foveal_inset_sink, foveal_inset_pipeline) = match self.config.foveal_inset_size {
+            Some(size) => {
+                let decodes = Arc::new(Mutex::new(FovealInsetDecodes::default()));
+                let inset_config = VideoDecoderConfig {
+                    codec: CodecType::Pyrowave,
+                    force_software_decoder: false,
+                    options: Vec::new(),
+                    config_buffer: foveal_inset_decoder_config(size),
+                    ..new_config.clone()
+                };
+                let (sink, source) = video_decoder::create_decoder(inset_config, {
+                    let ctx = Arc::clone(&core);
+                    let decodes = Arc::clone(&decodes);
+                    let wakeup = Arc::clone(&self.frame_wakeup);
+                    move |maybe_timestamp: Result<Duration>| {
+                        wakeup.notify();
+                        match maybe_timestamp {
+                            Ok(timestamp) => {
+                                ctx.report_frame_decoded(timestamp);
+                                let latency = ctx.report_foveal_inset_decoded(timestamp);
+                                let mut decodes = decodes.lock();
+                                decodes.decoded += 1;
+                                if let Some(latency) = latency {
+                                    decodes.latency_sum += latency;
+                                    decodes.latency_count += 1;
+                                }
                             }
+                            // The H.264 pair is complete without the inset; keep streaming.
+                            Err(e) => error!("Foveal inset decoder failed: {e}"),
                         }
-                        // The H.264 pair is complete without the inset; keep streaming.
-                        Err(e) => error!("Foveal inset decoder failed: {e}"),
                     }
-                }
-            });
-            self.foveal_inset_decoder = Some(source);
-            sink
-        });
-        if foveal_inset_sink.is_none() {
-            self.foveal_inset_decoder = None;
-        }
-        self.foveal_inset_slot = FovealInsetSlot::new();
-        self.foveal_inset_last_decoded = Instant::now();
-        *self.foveal_inset_decodes.lock() = FovealInsetDecodes::default();
-        self.foveal_inset_report = FovealInsetReport::new();
+                });
+                (
+                    Some(sink),
+                    Some(FovealInsetPipeline {
+                        size,
+                        decoder: source,
+                        slot: FovealInsetSlot::new(),
+                        last_decoded: Instant::now(),
+                        decodes,
+                        report: FovealInsetReport::new(),
+                    }),
+                )
+            }
+            None => (None, None),
+        };
+        self.foveal_inset = foveal_inset_pipeline;
 
         if self.config.per_eye_streams {
             let (mut sink_right, source_right) =
@@ -1143,27 +1159,26 @@ impl StreamContext {
         timestamp: Duration,
         poll_deadline: Instant,
     ) -> Option<(FovealInsetVerdict, Option<FovealInset>, Duration)> {
-        let size = self.config.foveal_inset_size?;
-        let source = self.foveal_inset_decoder.as_mut()?;
+        let pipeline = self.foveal_inset.as_mut()?;
         let mut waited = Duration::ZERO;
         let mut superseded = false;
-        if self.foveal_inset_slot.matching(timestamp).is_none() {
-            let mut frame = source.wait_frame_at(timestamp, Duration::ZERO);
+        if pipeline.slot.matching(timestamp).is_none() {
+            let mut frame = pipeline.decoder.wait_frame_at(timestamp, Duration::ZERO);
             if matches!(frame, FrameAt::Pending)
-                && self.foveal_inset_last_decoded.elapsed() < FOVEAL_INSET_STALL_TIMEOUT
+                && pipeline.last_decoded.elapsed() < FOVEAL_INSET_STALL_TIMEOUT
                 && let Some(timeout) = poll_deadline.checked_duration_since(Instant::now())
             {
                 let wait_start = Instant::now();
-                frame = source.wait_frame_at(timestamp, timeout);
+                frame = pipeline.decoder.wait_frame_at(timestamp, timeout);
                 waited = wait_start.elapsed();
             }
             match frame {
                 FrameAt::Ready(buffer) => {
-                    self.foveal_inset_slot.push(timestamp, buffer);
-                    self.foveal_inset_last_decoded = Instant::now();
+                    pipeline.slot.push(timestamp, buffer);
+                    pipeline.last_decoded = Instant::now();
                 }
                 FrameAt::Superseded => {
-                    // Do not refresh `foveal_inset_last_decoded` here: if the main decoder lags
+                    // Do not refresh `last_decoded` here: if the main decoder lags
                     // the inset decoder by more than `READY_HOLD` frames continuously (e.g.
                     // high-bitrate HEVC saturation), refreshing it would defeat the 500 ms
                     // stall fallback, permanently freezing presentation and starving Adaptive
@@ -1175,20 +1190,20 @@ impl StreamContext {
         }
 
         let origins = self.core_context.foveal_inset_origins(timestamp);
-        let inset =
-            self.foveal_inset_slot
-                .matching(timestamp)
-                .zip(origins)
-                .map(|(frame, origins)| FovealInset {
-                    frame,
-                    origins: origins.map(|[x, y]| UVec2::new(x.into(), y.into())),
-                    size,
-                    edge_fade: self.config.foveal_inset_edge_fade,
-                });
+        let inset = pipeline
+            .slot
+            .matching(timestamp)
+            .zip(origins)
+            .map(|(frame, origins)| FovealInset {
+                frame,
+                origins: origins.map(|[x, y]| UVec2::new(x.into(), y.into())),
+                size: pipeline.size,
+                edge_fade: self.config.foveal_inset_edge_fade,
+            });
         superseded |= origins.is_none() && self.core_context.foveal_inset_received_after(timestamp);
         let verdict = FovealInsetVerdict::new(
             inset.is_some(),
-            self.foveal_inset_last_decoded.elapsed() >= FOVEAL_INSET_STALL_TIMEOUT,
+            pipeline.last_decoded.elapsed() >= FOVEAL_INSET_STALL_TIMEOUT,
             superseded,
         );
         Some((verdict, inset, waited))
@@ -1209,10 +1224,10 @@ impl StreamContext {
                 .and_then(|(_, source)| source.peek_latest_timestamp())
                 .filter(|&ts| ts > current)?
         };
-        if let Some(inset_source) = &self.foveal_inset_decoder {
+        if let Some(pipeline) = &self.foveal_inset {
             // PyroWave decodes in ~1-2 ms while MediaCodec takes ~11 ms, so `peek_latest_timestamp`
             // is often already T_{N+1} > eye_ts while T_N is still ready in `frames.ready`.
-            inset_source.has_frame_at(eye_ts).then_some(eye_ts)
+            pipeline.decoder.has_frame_at(eye_ts).then_some(eye_ts)
         } else {
             Some(eye_ts)
         }
@@ -1234,11 +1249,7 @@ impl StreamContext {
             .iter()
             .flatten()
             .any(|(cfg, _)| cfg.max_buffering_frames <= 0.0);
-        let active_inset_size = self
-            .foveal_inset_decoder
-            .is_some()
-            .then_some(self.config.foveal_inset_size)
-            .flatten();
+        let active_inset_size = self.foveal_inset.as_ref().map(|p| p.size);
         let late_latch_deadline = zero_buffer_mode
             .then(|| late_latch_delay(frame_interval, active_inset_size))
             .flatten()
@@ -1351,35 +1362,34 @@ impl StreamContext {
             foveal_inset_outcome = Some((verdict, waited));
         }
 
-        let timestamp = next_frame
-            .as_ref()
-            .map(|(frame, _)| frame.timestamp)
-            .or(self.frame_gate.presented())
-            .unwrap_or(vsync_time);
-        let frame_metadata =
-            next_frame
-                .as_ref()
-                .map_or(self.last_good_video_frame_metadata, |(_, metadata)| {
-                    VideoFrameMetadata {
-                        foveation_center_shifts: metadata
-                            .foveation_center_shifts
-                            .or(self.last_good_video_frame_metadata.foveation_center_shifts),
-                        ..*metadata
-                    }
-                });
-        let per_eye = next_frame
-            .as_ref()
-            .map_or(self.frame_gate.per_eye(), |(frame, _)| frame.per_eye);
-        let has_next_frame = next_frame.is_some();
-        let frames = next_frame.map_or([None, None], |(frame, _)| frame.frames);
+        let (payload, frame_metadata, per_eye) = match next_frame {
+            Some((frame, metadata)) => (
+                PreparedFramePayload::Fresh {
+                    timestamp: frame.timestamp,
+                    frames: frame.frames,
+                    foveal_inset,
+                },
+                VideoFrameMetadata {
+                    foveation_center_shifts: metadata
+                        .foveation_center_shifts
+                        .or(self.last_good_video_frame_metadata.foveation_center_shifts),
+                    ..metadata
+                },
+                frame.per_eye,
+            ),
+            None => (
+                PreparedFramePayload::Retained {
+                    timestamp: self.frame_gate.presented().unwrap_or(vsync_time),
+                },
+                self.last_good_video_frame_metadata,
+                self.frame_gate.per_eye(),
+            ),
+        };
 
         PreparedVrFrame {
-            timestamp,
+            payload,
             frame_metadata,
             per_eye,
-            has_next_frame,
-            frames,
-            foveal_inset,
             foveal_inset_outcome,
         }
     }
@@ -1403,14 +1413,19 @@ impl StreamContext {
         Duration,
     )> {
         let PreparedVrFrame {
-            timestamp,
+            payload,
             frame_metadata,
             per_eye,
-            has_next_frame,
-            frames,
-            foveal_inset,
             foveal_inset_outcome,
         } = prepared;
+        let (timestamp, has_next_frame, frames, foveal_inset) = match payload {
+            PreparedFramePayload::Fresh {
+                timestamp,
+                frames,
+                foveal_inset,
+            } => (timestamp, true, frames, foveal_inset),
+            PreparedFramePayload::Retained { timestamp } => (timestamp, false, [None, None], None),
+        };
         let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
         let view_params = frame_metadata.view_params;
         let foveation_center_shifts = frame_metadata.foveation_center_shifts;
@@ -1683,7 +1698,9 @@ impl StreamContext {
         }
         if has_next_frame {
             self.frame_gate.commit();
-            self.foveal_inset_slot.discard_through(timestamp);
+            if let Some(pipeline) = &mut self.foveal_inset {
+                pipeline.slot.discard_through(timestamp);
+            }
             self.last_good_video_frame_metadata = frame_metadata;
             self.game_fps_frames = self.game_fps_frames.saturating_add(1);
         }
@@ -1705,9 +1722,10 @@ impl StreamContext {
                 self.frame_gate.has_unpaired_candidate(),
             );
         }
-        if self.foveal_inset_decoder.is_some() {
-            self.foveal_inset_report
-                .record(foveal_inset_outcome, &self.foveal_inset_decodes);
+        if let Some(pipeline) = &mut self.foveal_inset {
+            pipeline
+                .report
+                .record(foveal_inset_outcome, &pipeline.decodes);
         }
 
         let overlay_frame = if let Some(overlay) = overlay
@@ -2013,7 +2031,8 @@ fn stream_input_loop(
 
         device_motions.push((*HEAD_ID, head_motion));
 
-        let skip_skeleton_if_grip = !int_ctx.multimodal_hands_enabled;
+        let multimodal_enabled = int_ctx.multimodal_hands_enabled();
+        let skip_skeleton_if_grip = !multimodal_enabled;
         let left_hand_data = crate::interaction::get_hand_data(
             &xr_session,
             core_ctx.platform(),
@@ -2074,7 +2093,7 @@ fn stream_input_loop(
 
         // Note: When multimodal input is enabled, we are sure that when free hands are used
         // (not holding controllers) the controller data is None.
-        if (int_ctx.multimodal_hands_enabled || left_hand_data.skeleton_joints.is_none())
+        if (multimodal_enabled || left_hand_data.skeleton_joints.is_none())
             && let Some(motion) = left_hand_data.grip_motion
         {
             device_motions.push((*HAND_LEFT_ID, motion));
@@ -2085,7 +2104,7 @@ fn stream_input_loop(
                 device_motions.push((*HAND_LEFT_OPENXR_AIM_ID, raw_aim));
             }
         }
-        if (int_ctx.multimodal_hands_enabled || right_hand_data.skeleton_joints.is_none())
+        if (multimodal_enabled || right_hand_data.skeleton_joints.is_none())
             && let Some(motion) = right_hand_data.grip_motion
         {
             device_motions.push((*HAND_RIGHT_ID, motion));
@@ -2097,12 +2116,11 @@ fn stream_input_loop(
             }
         }
 
-        if int_ctx.multimodal_hands_enabled
-            && let Some(detached_controller) = left_hand_data.detached_grip_motion
+        if multimodal_enabled && let Some(detached_controller) = left_hand_data.detached_grip_motion
         {
             device_motions.push((*DETACHED_CONTROLLER_LEFT_ID, detached_controller));
         }
-        if int_ctx.multimodal_hands_enabled
+        if multimodal_enabled
             && let Some(detached_controller) = right_hand_data.detached_grip_motion
         {
             device_motions.push((*DETACHED_CONTROLLER_RIGHT_ID, detached_controller));
@@ -2294,27 +2312,28 @@ mod input_pacing_tests {
         let at_72 = late_latch_delay(Duration::from_micros(13_889), None).unwrap();
         assert!(at_72 >= Duration::from_micros(5_400) && at_72 <= Duration::from_micros(5_700));
 
-        // Small inset (<= 256 px) uses 7.0 ms headroom (~3.9 ms at 90 Hz); 320 px uses 8.2 ms
-        // headroom (~2.9 ms at 90 Hz, ~0.1 ms at 120 Hz); > 320 px (400 px) disables it.
+        // Small inset (<= 256 px) uses 6.2 ms headroom, 0.40 cap (~4.44 ms at 90 Hz);
+        // medium/large inset (257..=640 px) uses 7.4 ms headroom, 0.35 cap (~3.71 ms at 90 Hz,
+        // ~0.93 ms at 120 Hz, ~4.86 ms at 72 Hz); > 640 px (768 px) disables it.
         let inset_90 = late_latch_delay(Duration::from_micros(11_111), Some(224)).unwrap();
         assert!(
-            inset_90 >= Duration::from_micros(3_800) && inset_90 <= Duration::from_micros(4_000)
+            inset_90 >= Duration::from_micros(4_400) && inset_90 <= Duration::from_micros(4_500)
         );
 
         let inset_320_90 = late_latch_delay(Duration::from_micros(11_111), Some(320)).unwrap();
         assert!(
-            inset_320_90 >= Duration::from_micros(2_850)
-                && inset_320_90 <= Duration::from_micros(3_000)
+            inset_320_90 >= Duration::from_micros(3_650)
+                && inset_320_90 <= Duration::from_micros(3_750)
         );
         let inset_320_120 = late_latch_delay(Duration::from_micros(8_333), Some(320)).unwrap();
         assert!(
-            inset_320_120 >= Duration::from_micros(100)
-                && inset_320_120 <= Duration::from_micros(200)
+            inset_320_120 >= Duration::from_micros(900)
+                && inset_320_120 <= Duration::from_micros(1_000)
         );
         let inset_320_72 = late_latch_delay(Duration::from_micros(13_889), Some(320)).unwrap();
         assert!(
-            inset_320_72 >= Duration::from_micros(4_500)
-                && inset_320_72 <= Duration::from_micros(4_700)
+            inset_320_72 >= Duration::from_micros(4_800)
+                && inset_320_72 <= Duration::from_micros(4_900)
         );
 
         assert!(late_latch_delay(Duration::from_micros(11_111), Some(768)).is_none());

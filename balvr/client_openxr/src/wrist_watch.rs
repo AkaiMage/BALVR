@@ -49,11 +49,20 @@ pub struct WatchTelemetry {
     pub dark_room: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+enum GlanceState {
+    #[default]
+    Idle,
+    Dwelling {
+        since: Instant,
+    },
+    Engaged,
+}
+
 pub struct WristWatch {
     pose: Pose,
     alpha: f32,
-    engaged: bool,
-    dwell_since: Option<Instant>,
+    glance: GlanceState,
     prev_wrist_pos: Option<Vec3>,
 }
 
@@ -62,8 +71,7 @@ impl Default for WristWatch {
         Self {
             pose: Pose::IDENTITY,
             alpha: 0.0,
-            engaged: false,
-            dwell_since: None,
+            glance: GlanceState::Idle,
             prev_wrist_pos: None,
         }
     }
@@ -139,8 +147,7 @@ impl WristWatch {
     /// Updates the wrist pose and glance fade-in/out.
     pub fn update(&mut self, head: Pose, gaze: Option<Pose>, left_grip: Option<Pose>, dt: f32) {
         let Some(grip) = left_grip else {
-            self.engaged = false;
-            self.dwell_since = None;
+            self.glance = GlanceState::Idle;
             self.prev_wrist_pos = None;
             self.alpha = (self.alpha - FADE_SPEED * dt.clamp(0.0, 0.1)).max(0.0);
             return;
@@ -163,25 +170,40 @@ impl WristWatch {
         let gaze_dot = look_fwd.dot(to_watch);
 
         let in_range = (MIN_DIST_M..=MAX_DIST_M).contains(&dist);
-        if self.engaged {
-            if !(in_range && normal_dot > HIDE_NORMAL_DOT && gaze_dot > HIDE_GAZE_DOT) {
-                self.engaged = false;
-                self.dwell_since = None;
+        self.glance = match self.glance {
+            GlanceState::Engaged => {
+                if in_range && normal_dot > HIDE_NORMAL_DOT && gaze_dot > HIDE_GAZE_DOT {
+                    GlanceState::Engaged
+                } else {
+                    GlanceState::Idle
+                }
             }
-        } else if in_range
-            && speed <= MAX_WRIST_SPEED_MPS
-            && normal_dot > SHOW_NORMAL_DOT
-            && gaze_dot > SHOW_GAZE_DOT
-        {
-            let since = *self.dwell_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= GLANCE_DWELL {
-                self.engaged = true;
+            GlanceState::Idle | GlanceState::Dwelling { .. } => {
+                if in_range
+                    && speed <= MAX_WRIST_SPEED_MPS
+                    && normal_dot > SHOW_NORMAL_DOT
+                    && gaze_dot > SHOW_GAZE_DOT
+                {
+                    let since = match self.glance {
+                        GlanceState::Dwelling { since } => since,
+                        _ => Instant::now(),
+                    };
+                    if since.elapsed() >= GLANCE_DWELL {
+                        GlanceState::Engaged
+                    } else {
+                        GlanceState::Dwelling { since }
+                    }
+                } else {
+                    GlanceState::Idle
+                }
             }
-        } else {
-            self.dwell_since = None;
-        }
+        };
 
-        let target_alpha = if self.engaged { 0.96 } else { 0.0 };
+        let target_alpha = if matches!(self.glance, GlanceState::Engaged) {
+            0.96
+        } else {
+            0.0
+        };
         let step = FADE_SPEED * dt.clamp(0.0, 0.1);
         if self.alpha < target_alpha {
             self.alpha = (self.alpha + step).min(target_alpha);

@@ -114,6 +114,29 @@ fn hand_pinched(skeleton: Option<[Pose; 26]>) -> bool {
     joints[5].position.distance(joints[10].position) < HAND_PINCH_DIST_M
 }
 
+enum LobbyCardPlacement {
+    Uninitialized,
+    Settled {
+        anchor: Vec3,
+        yaw: f32,
+    },
+    Following {
+        anchor: Vec3,
+        anchor_vel: Vec3,
+        yaw: f32,
+        yaw_vel: f32,
+    },
+}
+
+impl LobbyCardPlacement {
+    fn anchor_and_yaw(&self) -> (Vec3, f32) {
+        match *self {
+            Self::Uninitialized => (Vec3::new(0.0, 1.5, 0.0), 0.0),
+            Self::Settled { anchor, yaw } | Self::Following { anchor, yaw, .. } => (anchor, yaw),
+        }
+    }
+}
+
 pub struct Lobby {
     xr_session: xr::Session<xr::Vulkan>,
     interaction_ctx: Arc<RwLock<InteractionContext>>,
@@ -127,12 +150,7 @@ pub struct Lobby {
     reference_space_type: xr::ReferenceSpaceType,
     card_state: LobbyCardState,
     last_uploaded_state: LobbyCardState,
-    card_anchor: Vec3,
-    card_anchor_vel: Vec3,
-    card_yaw: f32,
-    card_yaw_vel: f32,
-    card_following: bool,
-    card_initialized: bool,
+    card_placement: LobbyCardPlacement,
     last_frame_time: Instant,
     prev_pressed: [bool; 2],
     discovered_agent: Arc<Mutex<Option<DiscoveredPcAgent>>>,
@@ -251,12 +269,7 @@ impl Lobby {
             reference_space_type,
             last_uploaded_state: card_state.clone(),
             card_state,
-            card_anchor: Vec3::new(0.0, 1.5, 0.0),
-            card_anchor_vel: Vec3::ZERO,
-            card_yaw: 0.0,
-            card_yaw_vel: 0.0,
-            card_following: false,
-            card_initialized: false,
+            card_placement: LobbyCardPlacement::Uninitialized,
             last_frame_time: now,
             prev_pressed: [false; 2],
             discovered_agent,
@@ -280,10 +293,7 @@ impl Lobby {
         match interaction::get_reference_space(&self.xr_session, self.reference_space_type) {
             Ok(space) => {
                 self.reference_space = space;
-                self.card_initialized = false;
-                self.card_following = false;
-                self.card_anchor_vel = Vec3::ZERO;
-                self.card_yaw_vel = 0.0;
+                self.card_placement = LobbyCardPlacement::Uninitialized;
             }
             Err(error) => error!("Failed to update the lobby reference space: {error:?}"),
         }
@@ -297,9 +307,10 @@ impl Lobby {
     }
 
     fn card_transform(&self) -> Mat4 {
-        let rot = Quat::from_rotation_y(self.card_yaw);
+        let (anchor, yaw) = self.card_placement.anchor_and_yaw();
+        let rot = Quat::from_rotation_y(yaw);
         let forward = rot * -Vec3::Z;
-        let pos = self.card_anchor + forward * CARD_DISTANCE + Vec3::new(0.0, CARD_Y_OFFSET, 0.0);
+        let pos = anchor + forward * CARD_DISTANCE + Vec3::new(0.0, CARD_Y_OFFSET, 0.0);
         Mat4::from_rotation_translation(rot, pos)
     }
 
@@ -338,51 +349,70 @@ impl Lobby {
                 + crate::from_xr_pose(views[1].pose).position)
                 * 0.5;
             let head_yaw = yaw_from_quat(crate::from_xr_pose(views[0].pose).orientation);
-            if !self.card_initialized {
-                self.card_anchor = head_pos;
-                self.card_anchor_vel = Vec3::ZERO;
-                self.card_yaw = head_yaw;
-                self.card_yaw_vel = 0.0;
-                self.card_following = false;
-                self.card_initialized = true;
-            } else {
-                let dyaw = wrap_angle(head_yaw - self.card_yaw);
-                let dist = head_pos.distance(self.card_anchor);
-                if !self.card_following
-                    && (dyaw.abs() > FOLLOW_START_YAW_RAD || dist > FOLLOW_START_DIST_M)
-                {
-                    self.card_following = true;
+            self.card_placement = match self.card_placement {
+                LobbyCardPlacement::Uninitialized => LobbyCardPlacement::Settled {
+                    anchor: head_pos,
+                    yaw: head_yaw,
+                },
+                LobbyCardPlacement::Settled { anchor, yaw } => {
+                    let dyaw = wrap_angle(head_yaw - yaw);
+                    let dist = head_pos.distance(anchor);
+                    if dyaw.abs() > FOLLOW_START_YAW_RAD || dist > FOLLOW_START_DIST_M {
+                        let mut anchor_vel = Vec3::ZERO;
+                        let mut yaw_vel = 0.0;
+                        let next_yaw = wrap_angle(spring_step_scalar(
+                            yaw,
+                            yaw + dyaw,
+                            &mut yaw_vel,
+                            SPRING_OMEGA,
+                            dt,
+                        ));
+                        let next_anchor =
+                            spring_step_vec3(anchor, head_pos, &mut anchor_vel, SPRING_OMEGA, dt);
+                        LobbyCardPlacement::Following {
+                            anchor: next_anchor,
+                            anchor_vel,
+                            yaw: next_yaw,
+                            yaw_vel,
+                        }
+                    } else {
+                        LobbyCardPlacement::Settled { anchor, yaw }
+                    }
                 }
-                if self.card_following {
+                LobbyCardPlacement::Following {
+                    mut anchor,
+                    mut anchor_vel,
+                    mut yaw,
+                    mut yaw_vel,
+                } => {
                     // Unwrap target relative to current yaw so the spring takes the shortest arc.
-                    let target_yaw = self.card_yaw + dyaw;
-                    self.card_yaw = wrap_angle(spring_step_scalar(
-                        self.card_yaw,
-                        target_yaw,
-                        &mut self.card_yaw_vel,
+                    let dyaw = wrap_angle(head_yaw - yaw);
+                    yaw = wrap_angle(spring_step_scalar(
+                        yaw,
+                        yaw + dyaw,
+                        &mut yaw_vel,
                         SPRING_OMEGA,
                         dt,
                     ));
-                    self.card_anchor = spring_step_vec3(
-                        self.card_anchor,
-                        head_pos,
-                        &mut self.card_anchor_vel,
-                        SPRING_OMEGA,
-                        dt,
-                    );
-                    let rem_yaw = wrap_angle(head_yaw - self.card_yaw).abs();
-                    let rem_dist = head_pos.distance(self.card_anchor);
+                    anchor = spring_step_vec3(anchor, head_pos, &mut anchor_vel, SPRING_OMEGA, dt);
+                    let rem_yaw = wrap_angle(head_yaw - yaw).abs();
+                    let rem_dist = head_pos.distance(anchor);
                     if rem_yaw < FOLLOW_STOP_YAW_RAD
                         && rem_dist < FOLLOW_STOP_DIST_M
-                        && self.card_yaw_vel.abs() < 0.05
-                        && self.card_anchor_vel.length() < 0.02
+                        && yaw_vel.abs() < 0.05
+                        && anchor_vel.length() < 0.02
                     {
-                        self.card_following = false;
-                        self.card_yaw_vel = 0.0;
-                        self.card_anchor_vel = Vec3::ZERO;
+                        LobbyCardPlacement::Settled { anchor, yaw }
+                    } else {
+                        LobbyCardPlacement::Following {
+                            anchor,
+                            anchor_vel,
+                            yaw,
+                            yaw_vel,
+                        }
                     }
                 }
-            }
+            };
         }
 
         let interaction = self.interaction_ctx.read();

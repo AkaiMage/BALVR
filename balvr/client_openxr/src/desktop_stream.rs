@@ -216,18 +216,25 @@ const BLEND_SMOOTHING: f32 = 0.25;
 /// changes in bursts, a picture and its settling frames, starts and stops several times a second.
 const BLEND_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
+#[derive(Default)]
+enum BlendRate {
+    #[default]
+    Unmeasured,
+    Measured {
+        smoothed: f32,
+        slow: bool,
+    },
+}
+
 /// When a stream's pictures arrive, and whether the one shown fades in from the one before. A
 /// stream streamed slower than the display, such as a panel not looked at, steps in peripheral
 /// vision; fading over the measured interval hides that, a source frame late.
 #[derive(Default)]
 struct FrameBlend {
     arrived: Option<Instant>,
-    /// Seconds between the last two pictures, 0 after a pause or before there are two.
-    last: f32,
-    /// `last` smoothed over several pictures, 0 until measured.
-    smoothed: f32,
-    /// The stream arrives slow enough to blend, with hysteresis.
-    slow: bool,
+    /// True when the latest picture followed the previous one within `BLEND_MAX_INTERVAL`.
+    continuous: bool,
+    rate: BlendRate,
     /// The latest picture fades in from the one before it.
     fading: bool,
 }
@@ -237,13 +244,19 @@ impl FrameBlend {
         if let Some(arrived) = self.arrived {
             let interval = now.saturating_duration_since(arrived).as_secs_f32();
             if interval > BLEND_MAX_INTERVAL {
-                self.last = 0.0;
+                self.continuous = false;
             } else {
-                self.last = interval.max(BLEND_MIN_INTERVAL);
-                self.smoothed = if self.smoothed > 0.0 {
-                    self.smoothed + (self.last - self.smoothed) * BLEND_SMOOTHING
-                } else {
-                    self.last
+                let sample = interval.max(BLEND_MIN_INTERVAL);
+                self.continuous = true;
+                self.rate = match self.rate {
+                    BlendRate::Unmeasured => BlendRate::Measured {
+                        smoothed: sample,
+                        slow: false,
+                    },
+                    BlendRate::Measured { smoothed, slow } => BlendRate::Measured {
+                        smoothed: smoothed + (sample - smoothed) * BLEND_SMOOTHING,
+                        slow,
+                    },
                 };
             }
         }
@@ -254,27 +267,36 @@ impl FrameBlend {
     /// seconds, judged on the smoothed interval: it starts above `BLEND_START_DISPLAY_FRAMES`
     /// and stops below `BLEND_STOP_DISPLAY_FRAMES`.
     fn blending(&mut self, display_interval: f32) -> bool {
-        let frames = if self.slow {
-            BLEND_STOP_DISPLAY_FRAMES
-        } else {
-            BLEND_START_DISPLAY_FRAMES
-        };
-        self.slow = self.smoothed > display_interval * frames;
-        self.slow
+        match &mut self.rate {
+            BlendRate::Unmeasured => false,
+            BlendRate::Measured { smoothed, slow } => {
+                let frames = if *slow {
+                    BLEND_STOP_DISPLAY_FRAMES
+                } else {
+                    BLEND_START_DISPLAY_FRAMES
+                };
+                *slow = *smoothed > display_interval * frames;
+                *slow
+            }
+        }
+    }
+
+    fn is_slow(&self) -> bool {
+        matches!(self.rate, BlendRate::Measured { slow: true, .. })
     }
 
     /// Whether the latest picture has one before it to fade from: not after a pause.
     fn follows(&self) -> bool {
-        self.last > 0.0
+        self.continuous
     }
 
     /// The weight of the latest picture against the one before at `now`: 0 as it arrives, 1
     /// one smoothed interval later, when the next is due. 1 when it does not fade.
     fn weight(&self, now: Instant) -> f32 {
-        match self.arrived {
-            Some(arrived) if self.fading && self.smoothed > 0.0 => {
+        match (self.arrived, &self.rate) {
+            (Some(arrived), BlendRate::Measured { smoothed, .. }) if self.fading => {
                 let age = now.saturating_duration_since(arrived).as_secs_f32();
-                (age / self.smoothed).clamp(0.0, 1.0)
+                (age / *smoothed).clamp(0.0, 1.0)
             }
             _ => 1.0,
         }
@@ -318,16 +340,49 @@ impl FrameCenters {
     }
 }
 
+/// Previous CRT target state: keeps the allocated target warm when fading stops so toggling
+/// fading does not reallocate GPU memory, while making "fading without a target" unrepresentable.
+enum CrtPrevious {
+    None,
+    Idle(CrtTarget),
+    Fading(CrtTarget),
+}
+
+impl CrtPrevious {
+    fn fading_target(&self) -> Option<&CrtTarget> {
+        match self {
+            Self::Fading(target) => Some(target),
+            Self::None | Self::Idle(_) => None,
+        }
+    }
+
+    fn activate_or_alloc(&mut self, alloc: impl FnOnce() -> CrtTarget) -> &mut CrtTarget {
+        let target = match mem::replace(self, Self::None) {
+            Self::None => alloc(),
+            Self::Idle(t) | Self::Fading(t) => t,
+        };
+        *self = Self::Fading(target);
+        match self {
+            Self::Fading(t) => t,
+            _ => unreachable!(),
+        }
+    }
+
+    fn deactivate(&mut self) {
+        if let Self::Fading(t) = mem::replace(self, Self::None) {
+            *self = Self::Idle(t);
+        }
+    }
+}
+
 /// A panel's CRT for one eye, drawn from that eye's part of its stream's picture, and what it
 /// was drawn from.
 struct CrtBake {
     target: CrtTarget,
     /// The CRT drawn from the stream's previous picture, with the same input otherwise, while
-    /// `fades`. Swapped with `target` when the next picture is drawn, as the pictures are.
-    previous: Option<CrtTarget>,
+    /// fading. Swapped with `target` when the next picture is drawn, as the pictures are.
+    previous: CrtPrevious,
     drawn: Option<CrtInput>,
-    /// `previous` holds the stream's previous picture, and the panel fades from it.
-    fades: bool,
 }
 
 struct PendingCrtBake {
@@ -1068,6 +1123,204 @@ enum PanelSubmit {
     Cached([xr::View; 2]),
 }
 
+/// A stream's picture target lifecycle: either unallocated, steady at one layout, or
+/// transitioning to a new layout (`pending`) while `shown` continues displaying.
+#[derive(Default)]
+enum PictureSlot {
+    #[default]
+    None,
+    Steady(StreamPicture),
+    Transitioning {
+        shown: StreamPicture,
+        pending: StreamPicture,
+    },
+}
+
+impl PictureSlot {
+    fn shown(&self) -> Option<&StreamPicture> {
+        match self {
+            Self::None => None,
+            Self::Steady(shown) | Self::Transitioning { shown, .. } => Some(shown),
+        }
+    }
+
+    fn shown_mut(&mut self) -> Option<&mut StreamPicture> {
+        match self {
+            Self::None => None,
+            Self::Steady(shown) | Self::Transitioning { shown, .. } => Some(shown),
+        }
+    }
+
+    fn pending(&self) -> Option<&StreamPicture> {
+        match self {
+            Self::Transitioning { pending, .. } => Some(pending),
+            Self::None | Self::Steady(_) => None,
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        if let Self::Transitioning { shown, .. } = mem::take(self) {
+            *self = Self::Steady(shown);
+        }
+    }
+
+    /// Promotes `pending` to `Steady`, carrying over `shown`'s `FrameBlend` rate.
+    fn promote_pending(&mut self) {
+        if let Self::Transitioning {
+            mut shown,
+            mut pending,
+        } = mem::take(self)
+        {
+            pending.blend = mem::take(&mut shown.blend);
+            *self = Self::Steady(pending);
+        }
+    }
+
+    /// Installs a new layout picture: becomes `Steady` if none was shown yet, or `Transitioning`
+    /// while the previous layout continues displaying. Returns `true` if installed as pending.
+    fn set_or_stage(&mut self, picture: StreamPicture) -> bool {
+        match mem::take(self) {
+            Self::None => {
+                *self = Self::Steady(picture);
+                false
+            }
+            Self::Steady(shown) | Self::Transitioning { shown, .. } => {
+                *self = Self::Transitioning {
+                    shown,
+                    pending: picture,
+                };
+                true
+            }
+        }
+    }
+}
+
+/// Render-thread per-stream state unifying picture layout/transition, wanted decoder config, and
+/// active decoder source.
+#[derive(Default)]
+struct DesktopStreamSlot {
+    picture: PictureSlot,
+    wanted_decoder: Option<VideoDecoderConfig>,
+    decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
+}
+
+/// Receive-callback per-stream state shared across threads under a single lock.
+#[derive(Default)]
+struct RxStreamSlot {
+    sink: Option<(VideoDecoderSink, Feed)>,
+    frame_centers: FrameCenters,
+    /// When a stream's layout changes (`PictureSlot::Transitioning`), records
+    /// `(created_at, first_idr_timestamp)` so `render` promotes the new layout on the exact IDR
+    /// frame even when Android MediaCodec reuses a larger `AHardwareBuffer`.
+    pending_keyframe: Option<(Instant, Option<Duration>)>,
+}
+
+struct DesktopEnvironment {
+    /// Desktop Dark Room mode (opaque dark background instead of passthrough; enables
+    /// `Capture + L/R Trigger` passthrough flashlights in Desktop Mode).
+    dark_room: Arc<std::sync::atomic::AtomicBool>,
+    flashlights: [bool; 2],
+}
+
+struct PcOverlaySync {
+    last_panels: Vec<balvr_packets::VrPcOverlayPanel>,
+    last_sent: Instant,
+    /// Shared mirror of `last_panels` so `desktop_input_loop` can push grabbed panel pose
+    /// updates at 270 Hz (eliminating 90-vs-90 beat-frequency drag microstutter).
+    shared_panels: Arc<Mutex<Vec<balvr_packets::VrPcOverlayPanel>>>,
+}
+
+#[derive(Default)]
+struct VrLayerBudget {
+    quad_count: usize,
+    had_panels_layer: bool,
+    drew_into_vr_proj: bool,
+}
+
+enum HostMode {
+    Desktop(DesktopEnvironment),
+    VrOverlay {
+        /// Whether Overlay Edit Mode is active (shows panels/rays and captures controller input
+        /// from the VR game).
+        edit_mode: Arc<std::sync::atomic::AtomicBool>,
+        /// `load_existing = true` variant used in VR overlay mode only when no OpenXR quads are
+        /// promoted so everything composites directly into `VR_PROJ` in 1 OpenXR layer.
+        vr_panel_geometry: PanelGeometry,
+        pc_overlay: PcOverlaySync,
+        layer_budget: VrLayerBudget,
+    },
+}
+
+impl HostMode {
+    fn is_overlay(&self) -> bool {
+        matches!(self, Self::VrOverlay { .. })
+    }
+
+    fn is_edit_mode(&self) -> bool {
+        match self {
+            Self::Desktop(_) => true,
+            Self::VrOverlay { edit_mode, .. } => edit_mode.load(Ordering::Relaxed),
+        }
+    }
+
+    fn dark_room(&self) -> bool {
+        match self {
+            Self::Desktop(env) => env.dark_room.load(Ordering::Relaxed),
+            Self::VrOverlay { .. } => false,
+        }
+    }
+
+    fn flashlights(&self) -> [bool; 2] {
+        match self {
+            Self::Desktop(env) => env.flashlights,
+            Self::VrOverlay { .. } => [false; 2],
+        }
+    }
+
+    fn input_mode(&self) -> InputHostMode {
+        match self {
+            Self::Desktop(env) => InputHostMode::Desktop {
+                dark_room: Arc::clone(&env.dark_room),
+            },
+            Self::VrOverlay {
+                edit_mode,
+                pc_overlay,
+                ..
+            } => InputHostMode::VrOverlay {
+                edit_mode: Arc::clone(edit_mode),
+                shared_pc_overlay_panels: Arc::clone(&pc_overlay.shared_panels),
+            },
+        }
+    }
+}
+
+enum InputHostMode {
+    Desktop {
+        dark_room: Arc<std::sync::atomic::AtomicBool>,
+    },
+    VrOverlay {
+        edit_mode: Arc<std::sync::atomic::AtomicBool>,
+        shared_pc_overlay_panels: Arc<Mutex<Vec<balvr_packets::VrPcOverlayPanel>>>,
+    },
+}
+
+impl InputHostMode {
+    fn is_overlay(&self) -> bool {
+        matches!(self, Self::VrOverlay { .. })
+    }
+}
+
+enum InputTickMode {
+    /// VR gameplay idle: no Edit Mode, no Quick Menu, no pinned panels. Only locate head + left
+    /// grip at ~25 Hz for the wrist watch.
+    VrIdleWatchOnly,
+    /// VR gameplay with pinned panels (no Edit Mode, no Quick Menu): track grip poses for
+    /// hand-anchored panels without capturing VR inputs.
+    VrPinnedAnchorsOnly,
+    /// Full interactive input (Desktop Mode, VR Edit Mode, or Quick Menu open).
+    Interactive { pinned_only: bool },
+}
+
 pub struct DesktopStreamContext {
     core_context: Arc<ClientCoreContext>,
     xr_session: xr::Session<xr::Vulkan>,
@@ -1082,28 +1335,16 @@ pub struct DesktopStreamContext {
     /// When the streams that blend were last logged, and which they were.
     blend_report: (Instant, Vec<u8>),
     decoder_settings: DecoderSettings,
-    /// Declared before `decoders` so in-flight GPU work finishes and pinned `DecodedFrame` leases
+    /// Declared before `streams` so in-flight GPU work finishes and pinned `DecodedFrame` leases
     /// are released before decoders tear down.
     frame_batcher: DesktopFrameBatcher,
-    /// Declared before `decoder_worker`, so these drop first, then the worker finishes the
-    /// drops queued on it before the context is gone.
-    decoders: HashMap<u8, (VideoDecoderConfig, VideoDecoderSource)>,
-    /// The config each stream's decoder has or is being built with.
-    wanted_decoders: HashMap<u8, VideoDecoderConfig>,
-    /// Shared with the receive callback, which feeds each stream's NALs to its decoder as far as
-    /// the stream's `Feed` lets it.
-    sinks: Arc<Mutex<HashMap<u8, (VideoDecoderSink, Feed)>>>,
-    /// Shared with the receive callback, which records the center of each foveated frame it
-    /// gives a decoder, for the copy of that frame to un-squeeze it.
-    frame_centers: Arc<Mutex<HashMap<u8, FrameCenters>>>,
-    /// Shared with the receive callback: when a stream's layout changes (`pending_pictures`),
-    /// records `(created_at, first_idr_timestamp)` so `render` promotes the new layout on the
-    /// exact IDR frame even when Android MediaCodec reuses a larger `AHardwareBuffer`.
-    pending_keyframes: Arc<Mutex<HashMap<u8, (Instant, Option<Duration>)>>>,
+    /// Declared before `decoder_worker`, so stream decoders drop first, then the worker finishes
+    /// the drops queued on it before the context is gone.
+    streams: HashMap<u8, DesktopStreamSlot>,
+    /// Shared with the receive callback, which feeds each stream's NALs to its decoder, tracks
+    /// foveation centers, and stamps pending layout-change IDR keyframes under a single lock.
+    rx_streams: Arc<Mutex<HashMap<u8, RxStreamSlot>>>,
     decoder_worker: DecoderWorker,
-    pictures: HashMap<u8, StreamPicture>,
-    /// A stream's picture at its new size, waiting for its first frame while the old one shows.
-    pending_pictures: HashMap<u8, StreamPicture>,
     blitter: DesktopPictureBlitter,
     crt_baker: CrtBaker,
     /// Each CRT panel's picture, by panel id and eye. A panel showing both eyes the same part of
@@ -1117,9 +1358,9 @@ pub struct DesktopStreamContext {
     overlay_swapchains: [AppSwapchain; 2],
     /// Declared before `panel_swapchains` so GPU pipelines and image views drop before swapchains.
     panel_geometry: PanelGeometry,
-    /// `load_existing = true` variant used in VR overlay mode only when no OpenXR quads are
-    /// promoted so everything composites directly into `VR_PROJ` in 1 OpenXR layer.
-    vr_panel_geometry: Option<PanelGeometry>,
+    /// Mode-specific state (`Desktop` environment vs `VrOverlay` edit mode, PC overlay sync,
+    /// layer budget, and `load_existing = true` VR panel geometry).
+    host_mode: HostMode,
     panel_images: [Vec<PanelSwapchainImage>; 2],
     /// Eye buffers the panels are drawn into, at the runtime's maximum view size.
     panel_swapchains: [AppSwapchain; 2],
@@ -1136,10 +1377,6 @@ pub struct DesktopStreamContext {
     cached_panel_layer: Option<CachedPanelLayer>,
     /// Incremented whenever menu/watch/toast/keyboard textures are redrawn.
     ui_redraw_gen: u64,
-    /// Last PC-composited VR overlay panels sent to the PC server.
-    last_vr_pc_overlay_panels: Vec<balvr_packets::VrPcOverlayPanel>,
-    /// Timestamp when `last_vr_pc_overlay_panels` was last transmitted.
-    last_vr_pc_overlay_sent: Instant,
     /// GPU time of the picture copies and the panel eye passes, logged every few seconds.
     gpu_timer: GpuPassTimer,
     panel: Arc<Mutex<DesktopPanel>>,
@@ -1157,18 +1394,9 @@ pub struct DesktopStreamContext {
     input_thread_running: Arc<RelaxedAtomic>,
     /// The refresh rate the input thread paces itself by, as `f32` bits.
     refresh_rate: Arc<AtomicU32>,
-    /// True when running as an in-VR overlay host on top of a VR game session.
-    overlay_mode: bool,
-    /// When `overlay_mode` is true, whether Overlay Edit Mode is active (shows panels/rays and
-    /// captures controller input from the VR game).
-    overlay_edit_mode: Arc<std::sync::atomic::AtomicBool>,
     /// Universal BALVR Quick Menu (shared between VR Edit Mode and Desktop Mode).
     quick_menu: Arc<Mutex<QuickMenu>>,
     pending_quick_actions: Arc<Mutex<Vec<QuickMenuAction>>>,
-    /// Desktop Dark Room mode (opaque dark background instead of passthrough; enables
-    /// `Capture + L/R Trigger` passthrough flashlights in Desktop Mode).
-    dark_room: Arc<std::sync::atomic::AtomicBool>,
-    flashlights: [bool; 2],
     hand_grips: Arc<Mutex<[Option<Pose>; 2]>>,
     /// Glanceable Wrist Watch HUD state + background battery/tracker/FPS telemetry.
     wrist_watch: Arc<Mutex<WristWatch>>,
@@ -1177,12 +1405,6 @@ pub struct DesktopStreamContext {
     watch_controllers: Arc<Mutex<[bool; 2]>>,
     live_fps: Arc<AtomicU32>,
     toast_banner: Mutex<ToastBanner>,
-    last_vr_overlay_quad_count: usize,
-    last_vr_overlay_had_panels_layer: bool,
-    last_vr_overlay_drew_into_vr_proj: bool,
-    /// Shared mirror of `last_vr_pc_overlay_panels` so `desktop_input_loop` can push grabbed
-    /// panel pose updates at 270 Hz (eliminating 90-vs-90 beat-frequency drag microstutter).
-    shared_pc_overlay_panels: Arc<Mutex<Vec<balvr_packets::VrPcOverlayPanel>>>,
 }
 
 impl DesktopStreamContext {
@@ -1359,8 +1581,23 @@ impl DesktopStreamContext {
                 .map_err(|error| anyhow!("{error:?}"))?,
         ];
         let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx), format, None, false);
-        let vr_panel_geometry =
-            overlay_mode.then(|| PanelGeometry::new(Rc::clone(&gfx_ctx), format, None, true));
+        let host_mode = if overlay_mode {
+            HostMode::VrOverlay {
+                edit_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                vr_panel_geometry: PanelGeometry::new(Rc::clone(&gfx_ctx), format, None, true),
+                pc_overlay: PcOverlaySync {
+                    last_panels: Vec::new(),
+                    last_sent: Instant::now() - Duration::from_secs(1),
+                    shared_panels: Arc::new(Mutex::new(Vec::new())),
+                },
+                layer_budget: VrLayerBudget::default(),
+            }
+        } else {
+            HostMode::Desktop(DesktopEnvironment {
+                dark_room: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                flashlights: [false; 2],
+            })
+        };
         let quad_plane_masker = QuadPlaneMasker::new(Rc::clone(&gfx_ctx), format);
         let crt_baker = CrtBaker::new(Rc::clone(&gfx_ctx));
         let frame_batcher = DesktopFrameBatcher::new(Rc::clone(&gfx_ctx));
@@ -1398,17 +1635,15 @@ impl DesktopStreamContext {
             );
         }
 
-        let sinks = Arc::new(Mutex::new(HashMap::<u8, (VideoDecoderSink, Feed)>::new()));
-        let frame_centers = Arc::new(Mutex::new(HashMap::<u8, FrameCenters>::new()));
-        let pending_keyframes =
-            Arc::new(Mutex::new(HashMap::<u8, (Instant, Option<Duration>)>::new()));
+        let rx_streams = Arc::new(Mutex::new(HashMap::<u8, RxStreamSlot>::new()));
         core_ctx.set_desktop_decoder_input_callback(Box::new({
-            let sinks = Arc::clone(&sinks);
-            let frame_centers = Arc::clone(&frame_centers);
-            let pending_keyframes = Arc::clone(&pending_keyframes);
+            let rx_streams = Arc::clone(&rx_streams);
             move |stream, timestamp, nal, key_frame, foveation_center| {
-                let mut sinks = sinks.lock();
-                let Some((sink, feed)) = sinks.get_mut(&stream) else {
+                let mut rx = rx_streams.lock();
+                let Some(slot) = rx.get_mut(&stream) else {
+                    return false;
+                };
+                let Some((sink, feed)) = &mut slot.sink else {
                     return false;
                 };
                 // A skipped frame counts as taken: a decoder that needs a key frame asked for
@@ -1418,17 +1653,11 @@ impl DesktopStreamContext {
                 }
                 let submitted = sink.push_nal(timestamp, nal);
                 if submitted {
-                    if key_frame
-                        && let Some((_, kf_ts @ None)) = pending_keyframes.lock().get_mut(&stream)
-                    {
+                    if key_frame && let Some((_, kf_ts @ None)) = &mut slot.pending_keyframe {
                         *kf_ts = Some(timestamp);
                     }
                     if let Some(center) = foveation_center {
-                        frame_centers
-                            .lock()
-                            .entry(stream)
-                            .or_default()
-                            .push(timestamp, Vec2::from_array(center));
+                        slot.frame_centers.push(timestamp, Vec2::from_array(center));
                     }
                 }
                 submitted
@@ -1463,14 +1692,9 @@ impl DesktopStreamContext {
                 options: picture.mediacodec_extra_options.clone(),
             },
             frame_batcher,
-            decoders: HashMap::new(),
-            wanted_decoders: HashMap::new(),
-            sinks,
-            frame_centers,
-            pending_keyframes,
+            streams: HashMap::new(),
+            rx_streams,
             decoder_worker,
-            pictures: HashMap::new(),
-            pending_pictures: HashMap::new(),
             blitter,
             crt_baker,
             crt_bakes: HashMap::new(),
@@ -1486,10 +1710,8 @@ impl DesktopStreamContext {
             last_promoted_quads: 0,
             cached_panel_layer: None,
             ui_redraw_gen: 0,
-            last_vr_pc_overlay_panels: Vec::new(),
-            last_vr_pc_overlay_sent: Instant::now() - Duration::from_secs(1),
             panel_geometry,
-            vr_panel_geometry,
+            host_mode,
             gpu_timer,
             panel,
             menu_picture: None,
@@ -1499,12 +1721,8 @@ impl DesktopStreamContext {
             input_thread: None,
             input_thread_running: Arc::new(RelaxedAtomic::new(false)),
             refresh_rate: Arc::new(AtomicU32::new(negotiated.refresh_rate_hint.to_bits())),
-            overlay_mode,
-            overlay_edit_mode: Arc::new(std::sync::atomic::AtomicBool::new(!overlay_mode)),
             quick_menu: Arc::new(Mutex::new(QuickMenu::default())),
             pending_quick_actions: Arc::new(Mutex::new(Vec::new())),
-            dark_room: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            flashlights: [false; 2],
             hand_grips: Arc::new(Mutex::new([None; 2])),
             wrist_watch: Arc::new(Mutex::new(WristWatch::default())),
             watch_battery: Arc::new(Mutex::new(None)),
@@ -1512,10 +1730,6 @@ impl DesktopStreamContext {
             watch_controllers: Arc::new(Mutex::new([false, false])),
             live_fps: Arc::new(AtomicU32::new(0)),
             toast_banner: Mutex::new(ToastBanner::default()),
-            last_vr_overlay_quad_count: 0,
-            last_vr_overlay_had_panels_layer: false,
-            last_vr_overlay_drew_into_vr_proj: false,
-            shared_pc_overlay_panels: Arc::new(Mutex::new(Vec::new())),
         };
 
         this.update_reference_space();
@@ -1524,10 +1738,10 @@ impl DesktopStreamContext {
     }
 
     pub fn set_overlay_edit_mode(&mut self, active: bool) {
-        if !self.overlay_mode {
+        let HostMode::VrOverlay { edit_mode, .. } = &self.host_mode else {
             return;
-        }
-        self.overlay_edit_mode.store(active, Ordering::Relaxed);
+        };
+        edit_mode.store(active, Ordering::Relaxed);
         if !active {
             self.close_quick_menu();
             self.panel.lock().close_menu();
@@ -1535,13 +1749,14 @@ impl DesktopStreamContext {
         self.sync_overlay_input_captured();
         let stream_active = active || self.panel.lock().has_pinned_panels();
         self.core_context.send_desktop_overlay_active(stream_active);
-        if !stream_active {
-            if !self.last_vr_pc_overlay_panels.is_empty() {
-                self.last_vr_pc_overlay_panels.clear();
-                self.shared_pc_overlay_panels.lock().clear();
-                self.last_vr_pc_overlay_sent = Instant::now();
-                self.core_context.send_vr_pc_overlay_panels(Vec::new());
-            }
+        if !stream_active
+            && let HostMode::VrOverlay { pc_overlay, .. } = &mut self.host_mode
+            && !pc_overlay.last_panels.is_empty()
+        {
+            pc_overlay.last_panels.clear();
+            pc_overlay.shared_panels.lock().clear();
+            pc_overlay.last_sent = Instant::now();
+            self.core_context.send_vr_pc_overlay_panels(Vec::new());
         }
         info!(
             "VR overlay edit mode: {} (stream active: {})",
@@ -1559,6 +1774,10 @@ impl DesktopStreamContext {
         pinned_only: bool,
     ) -> Vec<u64> {
         const MAX_PC_OVERLAY_PANELS: usize = 8;
+
+        let HostMode::VrOverlay { pc_overlay, .. } = &mut self.host_mode else {
+            return Vec::new();
+        };
 
         let now = Instant::now();
         let visible: Vec<&crate::desktop_panel::VrPanelDescriptor> = all_panels
@@ -1590,10 +1809,10 @@ impl DesktopStreamContext {
             pc_owned_ids.push(p.id);
         }
 
-        let membership_changed = pc_panels.len() != self.last_vr_pc_overlay_panels.len()
+        let membership_changed = pc_panels.len() != pc_overlay.last_panels.len()
             || pc_panels
                 .iter()
-                .zip(self.last_vr_pc_overlay_panels.iter())
+                .zip(pc_overlay.last_panels.iter())
                 .any(|(a, b)| a.panel_id != b.panel_id || a.source != b.source);
         let pose_threshold = if any_pc_grabbed {
             0.0005 * 0.0005
@@ -1603,7 +1822,7 @@ impl DesktopStreamContext {
         let pose_changed = !membership_changed
             && pc_panels
                 .iter()
-                .zip(self.last_vr_pc_overlay_panels.iter())
+                .zip(pc_overlay.last_panels.iter())
                 .any(|(a, b)| {
                     let dp =
                         Vec3::from_array(a.position).distance_squared(Vec3::from_array(b.position));
@@ -1623,14 +1842,14 @@ impl DesktopStreamContext {
         let should_send = membership_changed
             || (pose_changed
                 && !any_pc_grabbed
-                && self.last_vr_pc_overlay_sent.elapsed() >= Duration::from_millis(33));
+                && pc_overlay.last_sent.elapsed() >= Duration::from_millis(33));
         if should_send {
             if membership_changed {
                 info!("VR overlay: {} PC-composited panel(s)", pc_panels.len());
             }
-            self.last_vr_pc_overlay_panels = pc_panels.clone();
-            *self.shared_pc_overlay_panels.lock() = pc_panels.clone();
-            self.last_vr_pc_overlay_sent = now;
+            pc_overlay.last_panels = pc_panels.clone();
+            *pc_overlay.shared_panels.lock() = pc_panels.clone();
+            pc_overlay.last_sent = now;
             self.core_context.send_vr_pc_overlay_panels(pc_panels);
         }
 
@@ -1638,11 +1857,11 @@ impl DesktopStreamContext {
     }
 
     pub fn is_overlay_edit_mode(&self) -> bool {
-        self.overlay_edit_mode.load(Ordering::Relaxed)
+        self.host_mode.is_edit_mode()
     }
 
     fn sync_overlay_input_captured(&self) {
-        if self.overlay_mode {
+        if self.host_mode.is_overlay() {
             let captured = self.is_overlay_edit_mode() || self.quick_menu.lock().is_open();
             crate::capture_button::set_overlay_input_captured(captured);
         }
@@ -1669,6 +1888,9 @@ impl DesktopStreamContext {
     /// `VR_PROJ` and its OpenXR layer count leaves room for the 2 per-eye foveal inset quads
     /// within Pico 4's 4-layer budget (`VR_PROJ + 2 inset quads + <=1 panel`).
     pub fn allows_standalone_foveal_inset_quads(&self) -> bool {
+        let HostMode::VrOverlay { layer_budget, .. } = &self.host_mode else {
+            return true;
+        };
         if !self.should_render_overlay() {
             return true;
         }
@@ -1676,9 +1898,9 @@ impl DesktopStreamContext {
             && !self.quick_menu.lock().is_open()
             && !self.wrist_watch.lock().is_visible()
             && !self.toast_banner.lock().is_visible()
-            && !self.last_vr_overlay_had_panels_layer
-            && !self.last_vr_overlay_drew_into_vr_proj
-            && self.last_vr_overlay_quad_count <= 1
+            && !layer_budget.had_panels_layer
+            && !layer_budget.drew_into_vr_proj
+            && layer_budget.quad_count <= 1
     }
 
     pub fn set_live_fps(&self, fps: u32) {
@@ -1686,14 +1908,17 @@ impl DesktopStreamContext {
     }
 
     pub fn dark_room(&self) -> bool {
-        self.dark_room.load(Ordering::Relaxed)
+        self.host_mode.dark_room()
     }
 
     pub fn toggle_dark_room(&mut self) -> bool {
-        let next = !self.dark_room();
-        self.dark_room.store(next, Ordering::Relaxed);
+        let HostMode::Desktop(env) = &mut self.host_mode else {
+            return false;
+        };
+        let next = !env.dark_room.load(Ordering::Relaxed);
+        env.dark_room.store(next, Ordering::Relaxed);
         if !next {
-            self.flashlights = [false; 2];
+            env.flashlights = [false; 2];
         }
         info!(
             "Desktop environment: {}",
@@ -1703,17 +1928,23 @@ impl DesktopStreamContext {
     }
 
     pub fn toggle_flashlight(&mut self, right: bool) -> bool {
+        let HostMode::Desktop(env) = &mut self.host_mode else {
+            return false;
+        };
         let idx = usize::from(right);
-        self.flashlights[idx] = !self.flashlights[idx];
-        self.flashlights[idx]
+        env.flashlights[idx] = !env.flashlights[idx];
+        env.flashlights[idx]
     }
 
     pub fn set_flashlight(&mut self, right: bool, enabled: bool) {
-        self.flashlights[usize::from(right)] = enabled;
+        if let HostMode::Desktop(env) = &mut self.host_mode {
+            env.flashlights[usize::from(right)] = enabled;
+        }
     }
 
     pub fn wants_passthrough_layer(&self) -> bool {
-        !self.dark_room() || self.flashlights[0] || self.flashlights[1]
+        let flashlights = self.host_mode.flashlights();
+        !self.dark_room() || flashlights[0] || flashlights[1]
     }
 
     /// Live HMD pose in STAGE space (falling back to the last cached `panel.head_pose()`).
@@ -1742,6 +1973,30 @@ impl DesktopStreamContext {
         std::mem::take(&mut *self.pending_quick_actions.lock())
     }
 
+    fn toggle_panel_or_quick_menu(&mut self) {
+        let (menu_open, aimed_at_panel) = {
+            let panel = self.panel.lock();
+            (
+                panel.menu_open(),
+                panel.aim_markers().iter().flatten().any(|ray| ray.hit),
+            )
+        };
+        if menu_open {
+            self.panel.lock().close_menu();
+        } else if aimed_at_panel {
+            self.quick_menu.lock().close();
+            self.panel.lock().toggle_menu();
+        } else {
+            let head = self.current_head_pose();
+            let mut qm = self.quick_menu.lock();
+            if qm.is_open() {
+                qm.close();
+            } else {
+                qm.open(head);
+            }
+        }
+    }
+
     /// Context-sensitive Capture tap in VR:
     /// - Outside Edit Mode: toggles the Quick Menu independently (never opens Edit Mode).
     /// - In Edit Mode: closes an open panel menu, opens the aimed panel's menu, or toggles the
@@ -1760,27 +2015,7 @@ impl DesktopStreamContext {
             self.sync_overlay_input_captured();
             return;
         }
-        let (menu_open, aimed_at_panel) = {
-            let panel = self.panel.lock();
-            (
-                panel.menu_open(),
-                panel.aim_markers().iter().flatten().any(|ray| ray.hit),
-            )
-        };
-        if menu_open {
-            self.panel.lock().close_menu();
-        } else if aimed_at_panel {
-            self.quick_menu.lock().close();
-            self.panel.lock().toggle_menu();
-        } else {
-            let head = self.current_head_pose();
-            let mut qm = self.quick_menu.lock();
-            if qm.is_open() {
-                qm.close();
-            } else {
-                qm.open(head);
-            }
-        }
+        self.toggle_panel_or_quick_menu();
         self.sync_overlay_input_captured();
     }
 
@@ -1789,27 +2024,7 @@ impl DesktopStreamContext {
     /// - If aimed at a panel, close Quick Menu and open that panel's menu;
     /// - Otherwise toggle the Universal BALVR Quick Menu.
     pub fn on_capture_tap(&mut self) {
-        let (menu_open, aimed_at_panel) = {
-            let panel = self.panel.lock();
-            (
-                panel.menu_open(),
-                panel.aim_markers().iter().flatten().any(|ray| ray.hit),
-            )
-        };
-        if menu_open {
-            self.panel.lock().close_menu();
-        } else if aimed_at_panel {
-            self.quick_menu.lock().close();
-            self.panel.lock().toggle_menu();
-        } else {
-            let head = self.current_head_pose();
-            let mut qm = self.quick_menu.lock();
-            if qm.is_open() {
-                qm.close();
-            } else {
-                qm.open(head);
-            }
-        }
+        self.toggle_panel_or_quick_menu();
     }
 
     /// Capture button held with the right trigger: shows or hides the virtual keyboard.
@@ -1854,21 +2069,18 @@ impl DesktopStreamContext {
             let refresh_rate = Arc::clone(&self.refresh_rate);
             let running = Arc::clone(&self.input_thread_running);
             let panel = Arc::clone(&self.panel);
-            let overlay_mode = self.overlay_mode;
-            let overlay_edit_mode = Arc::clone(&self.overlay_edit_mode);
+            let input_mode = self.host_mode.input_mode();
             let quick_menu = Arc::clone(&self.quick_menu);
             let pending_quick_actions = Arc::clone(&self.pending_quick_actions);
-            let dark_room = Arc::clone(&self.dark_room);
             let hand_grips = Arc::clone(&self.hand_grips);
             let wrist_watch = Arc::clone(&self.wrist_watch);
             let watch_battery = Arc::clone(&self.watch_battery);
             let watch_trackers = Arc::clone(&self.watch_trackers);
             let watch_controllers = Arc::clone(&self.watch_controllers);
-            let shared_pc_overlay_panels = Arc::clone(&self.shared_pc_overlay_panels);
             move || {
                 // Only elevate thread priority in standalone Desktop Mode; in VR overlay mode,
                 // never contend with the VR stream's 270-360 Hz tracking thread.
-                if !overlay_mode {
+                if !input_mode.is_overlay() {
                     balvr_client_core::raise_input_thread_priority();
                 }
                 desktop_input_loop(
@@ -1880,17 +2092,14 @@ impl DesktopStreamContext {
                     refresh_rate,
                     running,
                     panel,
-                    overlay_mode,
-                    overlay_edit_mode,
+                    input_mode,
                     quick_menu,
                     pending_quick_actions,
-                    dark_room,
                     hand_grips,
                     wrist_watch,
                     watch_battery,
                     watch_trackers,
                     watch_controllers,
-                    shared_pc_overlay_panels,
                 )
             }
         }));
@@ -1951,46 +2160,46 @@ impl DesktopStreamContext {
             picture.size == size && picture.foveation == foveation && picture.views == views
         };
 
-        self.pictures.retain(|stream, _| sizes.contains_key(stream));
-        self.pending_pictures.retain(|stream, picture| {
-            sizes
-                .get(stream)
-                .is_some_and(|layout| is_layout(picture, layout))
-        });
-        self.wanted_decoders
-            .retain(|stream, _| sizes.contains_key(stream));
         let gone = self
-            .decoders
+            .streams
             .keys()
             .filter(|stream| !sizes.contains_key(stream))
             .copied()
             .collect::<Vec<_>>();
         for stream in gone {
-            if let Some((_, source)) = self.decoders.remove(&stream) {
+            if let Some(slot) = self.streams.remove(&stream)
+                && let Some((_, source)) = slot.decoder
+            {
                 self.decoder_worker.retire(source);
             }
         }
-        self.sinks
-            .lock()
-            .retain(|stream, _| sizes.contains_key(stream));
-        self.frame_centers
-            .lock()
-            .retain(|stream, _| sizes.contains_key(stream));
-        self.pending_keyframes
-            .lock()
-            .retain(|stream, _| self.pending_pictures.contains_key(stream));
+        let mut rx = self.rx_streams.lock();
+        rx.retain(|stream, _| sizes.contains_key(stream));
 
         for (&stream, layout) in &sizes {
-            if self
-                .pictures
-                .get(&stream)
+            let slot = self.streams.entry(stream).or_default();
+            if slot
+                .picture
+                .pending()
+                .is_some_and(|pending| !is_layout(pending, layout))
+            {
+                slot.picture.clear_pending();
+                if let Some(rx_slot) = rx.get_mut(&stream) {
+                    rx_slot.pending_keyframe = None;
+                }
+            }
+            if slot
+                .picture
+                .shown()
                 .is_some_and(|shown| is_layout(shown, layout))
             {
-                self.pending_pictures.remove(&stream);
-                self.pending_keyframes.lock().remove(&stream);
+                slot.picture.clear_pending();
+                if let Some(rx_slot) = rx.get_mut(&stream) {
+                    rx_slot.pending_keyframe = None;
+                }
                 continue;
             }
-            if self.pending_pictures.contains_key(&stream) {
+            if slot.picture.pending().is_some() {
                 continue;
             }
             let &(size, foveation, views) = layout;
@@ -2007,15 +2216,12 @@ impl DesktopStreamContext {
                 None => info!("Desktop stream {stream} is {}x{}", size.x, size.y),
             }
             let picture = self.create_picture(size, foveation, views);
-            if self.pictures.contains_key(&stream) {
-                self.pending_pictures.insert(stream, picture);
-                self.pending_keyframes
-                    .lock()
-                    .insert(stream, (Instant::now(), None));
-            } else {
-                self.pictures.insert(stream, picture);
+            let slot = self.streams.entry(stream).or_default();
+            if slot.picture.set_or_stage(picture) {
+                rx.entry(stream).or_default().pending_keyframe = Some((Instant::now(), None));
             }
         }
+        drop(rx);
 
         self.panel.lock().set_streams(streams);
     }
@@ -2067,8 +2273,9 @@ impl DesktopStreamContext {
     pub fn maybe_initialize_decoder(&mut self, stream: u8, codec: CodecType, config_nal: Vec<u8>) {
         // The decoder settings are fixed for the session, so the codec is all that can differ.
         if self
-            .wanted_decoders
+            .streams
             .get(&stream)
+            .and_then(|slot| slot.wanted_decoder.as_ref())
             .is_some_and(|wanted| wanted.codec == codec)
         {
             return;
@@ -2082,10 +2289,12 @@ impl DesktopStreamContext {
             config_buffer: config_nal,
         };
         // A decoder of another codec must not be given the new encoder's frames.
-        if let Some((_, feed)) = self.sinks.lock().get_mut(&stream) {
+        if let Some(rx_slot) = self.rx_streams.lock().get_mut(&stream)
+            && let Some((_, feed)) = &mut rx_slot.sink
+        {
             *feed = Feed::Parked;
         }
-        self.wanted_decoders.insert(stream, config.clone());
+        self.streams.entry(stream).or_default().wanted_decoder = Some(config.clone());
         self.decoder_worker.build(stream, config);
     }
 
@@ -2093,17 +2302,17 @@ impl DesktopStreamContext {
     /// config a newer one replaced while it was built, goes back to be dropped.
     fn install_built_decoders(&mut self) {
         while let Ok(built) = self.decoder_worker.built.try_recv() {
-            if self.wanted_decoders.get(&built.stream) != Some(&built.config) {
+            let Some(slot) = self.streams.get_mut(&built.stream) else {
+                self.decoder_worker.retire(built.source);
+                continue;
+            };
+            if slot.wanted_decoder.as_ref() != Some(&built.config) {
                 self.decoder_worker.retire(built.source);
                 continue;
             }
-            self.sinks
-                .lock()
-                .insert(built.stream, (built.sink, Feed::AwaitingKeyFrame));
-            if let Some((_, replaced)) = self
-                .decoders
-                .insert(built.stream, (built.config, built.source))
-            {
+            self.rx_streams.lock().entry(built.stream).or_default().sink =
+                Some((built.sink, Feed::AwaitingKeyFrame));
+            if let Some((_, replaced)) = slot.decoder.replace((built.config, built.source)) {
                 self.decoder_worker.retire(replaced);
             }
             // The stream's key frame may have reached the decoder this one replaces: its config
@@ -2137,8 +2346,10 @@ impl DesktopStreamContext {
             Some((vr_targets, vr_resolution)),
             Some(vsync_time),
         )?;
-        self.last_vr_overlay_quad_count = promoted_quads.len();
-        self.last_vr_overlay_had_panels_layer = !matches!(panel_submit, PanelSubmit::None);
+        if let HostMode::VrOverlay { layer_budget, .. } = &mut self.host_mode {
+            layer_budget.quad_count = promoted_quads.len();
+            layer_budget.had_panels_layer = !matches!(panel_submit, PanelSubmit::None);
+        }
         self.build_desktop_frame(panel_submit, xr_views, promoted_quads)
     }
 
@@ -2280,8 +2491,10 @@ impl DesktopStreamContext {
             None,
             Some(vsync_time),
         )?;
-        self.last_vr_overlay_quad_count = promoted_quads.len();
-        self.last_vr_overlay_had_panels_layer = !matches!(panel_submit, PanelSubmit::None);
+        if let HostMode::VrOverlay { layer_budget, .. } = &mut self.host_mode {
+            layer_budget.quad_count = promoted_quads.len();
+            layer_budget.had_panels_layer = !matches!(panel_submit, PanelSubmit::None);
+        }
         self.build_desktop_frame(panel_submit, xr_views, promoted_quads)
     }
 
@@ -2301,8 +2514,10 @@ impl DesktopStreamContext {
             .keyboard_picture
             .as_ref()
             .and_then(|picture| picture.painted_generation);
-        let pinned_only = self.overlay_mode && !self.is_overlay_edit_mode();
-        let dark_room = !self.overlay_mode && self.dark_room();
+        let overlay_mode = self.host_mode.is_overlay();
+        let pinned_only = overlay_mode && !self.is_overlay_edit_mode();
+        let dark_room = self.dark_room();
+        let flashlights = self.host_mode.flashlights();
         let (
             looked,
             mut pictures,
@@ -2326,7 +2541,7 @@ impl DesktopStreamContext {
                 });
             }
             let qm_state = QuickMenuState {
-                overlay_mode: self.overlay_mode,
+                overlay_mode,
                 edit_mode: !pinned_only,
                 dark_room,
                 keyboard_shown: panel.keyboard_shown(),
@@ -2358,7 +2573,7 @@ impl DesktopStreamContext {
             if pinned_only {
                 pictures.retain(|p| p.pinned);
             }
-            let all_vr_panels = if self.overlay_mode {
+            let all_vr_panels = if overlay_mode {
                 panel.all_panel_descriptors()
             } else {
                 Vec::new()
@@ -2392,7 +2607,7 @@ impl DesktopStreamContext {
             )
         };
 
-        if self.overlay_mode && views_valid {
+        if overlay_mode && views_valid {
             let pc_owned_ids = self.sync_vr_pc_overlay_panels(&all_vr_panels, pinned_only);
             if !pc_owned_ids.is_empty() {
                 pictures.retain(|p| !pc_owned_ids.contains(&p.id));
@@ -2414,7 +2629,10 @@ impl DesktopStreamContext {
         let mut newly_ready: Vec<u8> = Vec::new();
         // The picture being watched shows each frame as it arrives, however slow its content.
         let mut reported_timestamps: Vec<Duration> = Vec::new();
-        for (stream, (_, source)) in &mut self.decoders {
+        for (&stream, slot) in &mut self.streams {
+            let Some((_, source)) = &mut slot.decoder else {
+                continue;
+            };
             let Some((timestamp, frame)) = source.get_frame() else {
                 continue;
             };
@@ -2425,15 +2643,19 @@ impl DesktopStreamContext {
             if !reported_timestamps.contains(&timestamp) {
                 reported_timestamps.push(timestamp);
             }
-            let center = self
-                .frame_centers
-                .lock()
-                .get_mut(stream)
-                .and_then(|centers| centers.take(timestamp));
+            let (center, pending_kf) = {
+                let mut rx = self.rx_streams.lock();
+                match rx.get_mut(&stream) {
+                    Some(rx_slot) => (
+                        rx_slot.frame_centers.take(timestamp),
+                        rx_slot.pending_keyframe,
+                    ),
+                    None => (None, None),
+                }
+            };
             // Decoded sizes: a foveated stream's buffers hold its encoded resolution.
-            let shown = self.pictures.get(stream).map(StreamPicture::decoded_size);
-            let pending_kf = self.pending_keyframes.lock().get(stream).copied();
-            let takes_pending = self.pending_pictures.get(stream).is_some_and(|pending| {
+            let shown = slot.picture.shown().map(StreamPicture::decoded_size);
+            let takes_pending = slot.picture.pending().is_some_and(|pending| {
                 let by_keyframe = pending_kf.is_some_and(|(created_at, kf_ts)| {
                     kf_ts.is_some_and(|ts| timestamp >= ts)
                         || created_at.elapsed() >= Duration::from_millis(150)
@@ -2445,23 +2667,22 @@ impl DesktopStreamContext {
                         holds_pending(size, shown, pending.decoded_size())
                     })
             });
-            if takes_pending && let Some(mut pending) = self.pending_pictures.remove(stream) {
-                self.pending_keyframes.lock().remove(stream);
+            if takes_pending {
+                if let Some(rx_slot) = self.rx_streams.lock().get_mut(&stream) {
+                    rx_slot.pending_keyframe = None;
+                }
                 // The stream's rate carries over. The new picture has nothing to fade from
                 // until its first frame is in, so that one shows at once.
-                if let Some(shown) = self.pictures.get_mut(stream) {
-                    pending.blend = mem::take(&mut shown.blend);
-                }
-                self.pictures.insert(*stream, pending);
+                slot.picture.promote_pending();
             }
-            let Some(picture) = self.pictures.get_mut(stream) else {
+            let Some(picture) = slot.picture.shown_mut() else {
                 continue;
             };
             if self.frame_blending {
                 picture.blend.arrive(Instant::now());
                 // Judged on every picture, so the hysteresis sees the whole rate.
                 let slow = picture.blend.blending(display_interval);
-                let blends = picture.ready && Some(*stream) != looked && slow;
+                let blends = picture.ready && Some(stream) != looked && slow;
                 let fades = blends && picture.blend.follows();
                 if fades {
                     // Same size, format and mips, so either one is the picture.
@@ -2487,31 +2708,31 @@ impl DesktopStreamContext {
                     center.unwrap_or(Vec2::from_array(params.center_shifts[0])),
                 )
             });
-            let visible = stream_in_view(*stream);
+            let visible = stream_in_view(stream);
             let frame_idx = pinned_frames.len();
             pinned_frames.push(frame);
             pending_blits.push(PendingBlit {
-                stream: *stream,
+                stream,
                 frame_idx,
                 foveation,
                 visible,
             });
             if !picture.ready {
-                newly_ready.push(*stream);
+                newly_ready.push(stream);
             }
             picture.ready = true;
             picture.copies += 1;
         }
-        if !self.overlay_mode {
+        if !overlay_mode {
             for &timestamp in &reported_timestamps {
                 self.core_context.report_compositor_start(timestamp);
             }
         }
         if self.frame_blending && self.blend_report.0.elapsed() >= BLEND_REPORT_INTERVAL {
             let mut blending: Vec<u8> = self
-                .pictures
+                .streams
                 .iter()
-                .filter(|(_, picture)| picture.blend.slow)
+                .filter(|(_, slot)| slot.picture.shown().is_some_and(|p| p.blend.is_slow()))
                 .map(|(stream, _)| *stream)
                 .collect();
             blending.sort_unstable();
@@ -2540,7 +2761,7 @@ impl DesktopStreamContext {
                     battery: *self.watch_battery.lock(),
                     controllers_active: *self.watch_controllers.lock(),
                     trackers: self.watch_trackers.lock().clone(),
-                    overlay_mode: self.overlay_mode,
+                    overlay_mode,
                     dark_room,
                 };
                 let labels = watch.labels(&telemetry);
@@ -2599,9 +2820,9 @@ impl DesktopStreamContext {
         // they stay locked to the panels with zero lag and the in-pass rays cover all of them.
         let panel_pointers: &[PointerRay] = &pointers;
 
-        let rollback_newly_ready = |pictures: &mut HashMap<u8, StreamPicture>, ids: &[u8]| {
+        let rollback_newly_ready = |streams: &mut HashMap<u8, DesktopStreamSlot>, ids: &[u8]| {
             for &id in ids {
-                if let Some(pic) = pictures.get_mut(&id) {
+                if let Some(pic) = streams.get_mut(&id).and_then(|s| s.picture.shown_mut()) {
                     pic.ready = false;
                 }
             }
@@ -2626,15 +2847,15 @@ impl DesktopStreamContext {
             .exts()
             .khr_composition_layer_cylinder
             .is_some();
-        let allow_fast_path = if self.overlay_mode {
+        let allow_fast_path = if overlay_mode {
             // Promote up to `MAX_VR_PROMOTED_QUADS` opaque panels in BOTH pinned mode and Edit
             // Mode so Edit Mode doesn't fall back to 3.5 ms `PanelGeometry` eye passes (rays/menus/
             // keyboard render into the cached `panel_swapchains` layer on top instead).
             views_valid
         } else {
-            (!dark_room || (!self.flashlights[0] && !self.flashlights[1])) && views_valid
+            (!dark_room || (!flashlights[0] && !flashlights[1])) && views_valid
         };
-        let max_promoted_quads = if self.overlay_mode {
+        let max_promoted_quads = if overlay_mode {
             MAX_VR_PROMOTED_QUADS
         } else {
             MAX_PROMOTED_QUADS
@@ -2665,7 +2886,10 @@ impl DesktopStreamContext {
             let mut can_promote: Vec<bool> = visible_pics
                 .iter()
                 .map(|pic| {
-                    self.pictures.get(&pic.stream).is_some_and(|s| s.ready)
+                    self.streams
+                        .get(&pic.stream)
+                        .and_then(|s| s.picture.shown())
+                        .is_some_and(|s| s.ready)
                         && (pic.curve.abs() < 1e-4 || (pic.curve > 1e-4 && supports_cylinder))
                         && pic.opacity >= 0.999
                         && pic.shade >= 0.999
@@ -2789,7 +3013,11 @@ impl DesktopStreamContext {
             let mut mask_slot_counts: HashMap<u8, u8> = HashMap::new();
             for piece in bsp_pieces {
                 let pic = visible_pics[piece.panel_idx];
-                let Some(stream_pic) = self.pictures.get(&pic.stream) else {
+                let Some(stream_pic) = self
+                    .streams
+                    .get(&pic.stream)
+                    .and_then(|s| s.picture.shown())
+                else {
                     continue;
                 };
                 let size = stream_pic.size;
@@ -2946,13 +3174,20 @@ impl DesktopStreamContext {
                 }
             }
         }
-        self.quad_targets
-            .retain(|stream, _| self.pictures.contains_key(stream));
+        self.quad_targets.retain(|stream, _| {
+            self.streams
+                .get(stream)
+                .is_some_and(|s| s.picture.shown().is_some())
+        });
         let dead_masks: Vec<(u8, u8)> = self
             .quad_mask_targets
             .keys()
             .copied()
-            .filter(|&(stream, _)| !self.pictures.contains_key(&stream))
+            .filter(|&(stream, _)| {
+                self.streams
+                    .get(&stream)
+                    .is_none_or(|s| s.picture.shown().is_none())
+            })
             .collect();
         for key in dead_masks {
             if let Some(old) = self.quad_mask_targets.remove(&key) {
@@ -2962,7 +3197,7 @@ impl DesktopStreamContext {
         if promoted_quads.len() != self.last_promoted_quads {
             info!(
                 "{} quad fast-path: {} panel(s) promoted to OpenXR quads",
-                if self.overlay_mode {
+                if overlay_mode {
                     "VR overlay"
                 } else {
                     "Desktop"
@@ -2976,7 +3211,7 @@ impl DesktopStreamContext {
             .iter()
             .filter(|picture| picture.in_view && !promoted_panel_ids.contains(&picture.id))
             .filter_map(|picture| {
-                let stream = self.pictures.get(&picture.stream)?;
+                let stream = self.streams.get(&picture.stream)?.picture.shown()?;
                 // Eye 1 has its own CRT only where it shows another part of the stream.
                 let crt =
                     [0, 1].map(|eye| self.crt_bakes.get(&(picture.id, crt_eye(picture, eye))));
@@ -3014,7 +3249,10 @@ impl DesktopStreamContext {
         // OpenXR quads, which only copy mip 0) only builds mipmaps when at least one demoted
         // `PanelGeometry` surface actually needs mipmaps for that stream.
         let mut extra_dirty_mips: Vec<(u8, bool)> = Vec::new();
-        for (&stream, picture) in &self.pictures {
+        for (&stream, slot) in &self.streams {
+            let Some(picture) = slot.picture.shown() else {
+                continue;
+            };
             let needs_mips = pictures
                 .iter()
                 .any(|p| p.in_view && p.stream == stream && !promoted_panel_ids.contains(&p.id));
@@ -3031,10 +3269,12 @@ impl DesktopStreamContext {
             }
         }
 
-        let needs_dark_room_pass = dark_room && (self.flashlights[0] || self.flashlights[1]);
+        let needs_dark_room_pass = dark_room && (flashlights[0] || flashlights[1]);
         let has_panels = needs_dark_room_pass || !surfaces.is_empty() || !panel_pointers.is_empty();
         let draw_into_vr_eyes = vr_targets.is_some() && promoted_quads.is_empty();
-        self.last_vr_overlay_drew_into_vr_proj = has_panels && draw_into_vr_eyes;
+        if let HostMode::VrOverlay { layer_budget, .. } = &mut self.host_mode {
+            layer_budget.drew_into_vr_proj = has_panels && draw_into_vr_eyes;
+        }
         let (draw_targets, panel_submit) = if !has_panels {
             self.cached_panel_layer = None;
             (None, PanelSubmit::None)
@@ -3046,7 +3286,11 @@ impl DesktopStreamContext {
             let any_demoted_fading = pictures.iter().any(|p| {
                 p.in_view
                     && !promoted_panel_ids.contains(&p.id)
-                    && self.pictures.get(&p.stream).is_some_and(|s| s.blend.fading)
+                    && self
+                        .streams
+                        .get(&p.stream)
+                        .and_then(|s| s.picture.shown())
+                        .is_some_and(|s| s.blend.fading)
             });
             let can_cache = !needs_dark_room_pass
                 && pending_crts.is_empty()
@@ -3083,7 +3327,8 @@ impl DesktopStreamContext {
                 }
                 for p in &pictures {
                     if p.in_view && !promoted_panel_ids.contains(&p.id) {
-                        if let Some(s) = self.pictures.get(&p.stream) {
+                        if let Some(s) = self.streams.get(&p.stream).and_then(|s| s.picture.shown())
+                        {
                             p.id.hash(&mut h);
                             s.copies.hash(&mut h);
                         }
@@ -3123,7 +3368,7 @@ impl DesktopStreamContext {
                 let left = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[0]) {
                     Ok(index) => index,
                     Err(error) => {
-                        rollback_newly_ready(&mut self.pictures, &newly_ready);
+                        rollback_newly_ready(&mut self.streams, &newly_ready);
                         return Err(error);
                     }
                 };
@@ -3131,7 +3376,7 @@ impl DesktopStreamContext {
                     Ok(index) => index,
                     Err(error) => {
                         self.panel_swapchains[0].release_image().ok();
-                        rollback_newly_ready(&mut self.pictures, &newly_ready);
+                        rollback_newly_ready(&mut self.streams, &newly_ready);
                         return Err(error);
                     }
                 };
@@ -3171,7 +3416,11 @@ impl DesktopStreamContext {
                 if !pending_blits.is_empty() || !extra_dirty_mips.is_empty() {
                     rec.timer_begin(&mut self.gpu_timer, TIMED_COPY_PASS);
                     for job in &pending_blits {
-                        if let Some(picture) = self.pictures.get(&job.stream) {
+                        if let Some(picture) = self
+                            .streams
+                            .get(&job.stream)
+                            .and_then(|s| s.picture.shown())
+                        {
                             let fov = job.foveation.as_ref().map(|(params, views, center)| {
                                 FoveatedFrame {
                                     params,
@@ -3201,7 +3450,9 @@ impl DesktopStreamContext {
                         }
                     }
                     for &(stream, prev_dirty) in &extra_dirty_mips {
-                        if let Some(picture) = self.pictures.get(&stream) {
+                        if let Some(picture) =
+                            self.streams.get(&stream).and_then(|s| s.picture.shown())
+                        {
                             rec.ensure_mipmaps(&picture.target);
                             if prev_dirty && let Some(previous) = &picture.previous {
                                 rec.ensure_mipmaps(previous);
@@ -3213,12 +3464,15 @@ impl DesktopStreamContext {
                 if !pending_crts.is_empty() {
                     rec.timer_begin(&mut self.gpu_timer, TIMED_CRT_PASS);
                     for job in &pending_crts {
-                        if let (Some(bake), Some(stream)) =
-                            (self.crt_bakes.get(&job.key), self.pictures.get(&job.stream))
-                        {
+                        if let (Some(bake), Some(stream)) = (
+                            self.crt_bakes.get(&job.key),
+                            self.streams
+                                .get(&job.stream)
+                                .and_then(|s| s.picture.shown()),
+                        ) {
                             if job.bake_previous
                                 && let (Some(prev_crt), Some(prev_pic)) =
-                                    (&bake.previous, &stream.previous)
+                                    (bake.previous.fading_target(), &stream.previous)
                             {
                                 rec.bake_crt(
                                     &self.crt_baker,
@@ -3242,12 +3496,14 @@ impl DesktopStreamContext {
                     rec.timer_end(&mut self.gpu_timer, TIMED_CRT_PASS);
                 }
                 for &(stream, dst_vk) in &pending_quad_copies {
-                    if let Some(picture) = self.pictures.get(&stream) {
+                    if let Some(picture) = self.streams.get(&stream).and_then(|s| s.picture.shown())
+                    {
                         rec.copy_to_quad_swapchain(&picture.target, dst_vk);
                     }
                 }
                 for &(stream, dst_vk, size, params) in &pending_quad_masks {
-                    if let Some(picture) = self.pictures.get(&stream) {
+                    if let Some(picture) = self.streams.get(&stream).and_then(|s| s.picture.shown())
+                    {
                         rec.mask_quad_swapchain(
                             &self.quad_plane_masker,
                             &picture.target,
@@ -3258,34 +3514,35 @@ impl DesktopStreamContext {
                     }
                 }
                 if let Some((targets, target_res)) = draw_targets {
-                    let flashlight_holes =
-                        if dark_room && (self.flashlights[0] || self.flashlights[1]) {
-                            let grips = *self.hand_grips.lock();
-                            std::array::from_fn(|eye_idx| {
-                                std::array::from_fn(|hand_idx| {
-                                    if self.flashlights[hand_idx] {
-                                        grips[hand_idx].and_then(|pose| {
-                                            crate::stream::user_facing_circle(
-                                                eye_views[eye_idx],
-                                                pose.position,
-                                                target_res,
-                                            )
-                                        })
-                                    } else {
-                                        None
-                                    }
-                                })
+                    let flashlight_holes = if dark_room && (flashlights[0] || flashlights[1]) {
+                        let grips = *self.hand_grips.lock();
+                        std::array::from_fn(|eye_idx| {
+                            std::array::from_fn(|hand_idx| {
+                                if flashlights[hand_idx] {
+                                    grips[hand_idx].and_then(|pose| {
+                                        crate::stream::user_facing_circle(
+                                            eye_views[eye_idx],
+                                            pose.position,
+                                            target_res,
+                                        )
+                                    })
+                                } else {
+                                    None
+                                }
                             })
-                        } else {
-                            [[None, None], [None, None]]
-                        };
-                    rec.timer_begin(&mut self.gpu_timer, TIMED_PANELS_PASS);
-                    let panel_geom = if draw_into_vr_eyes {
-                        self.vr_panel_geometry
-                            .as_ref()
-                            .unwrap_or(&self.panel_geometry)
+                        })
                     } else {
-                        &self.panel_geometry
+                        [[None, None], [None, None]]
+                    };
+                    rec.timer_begin(&mut self.gpu_timer, TIMED_PANELS_PASS);
+                    let panel_geom = match (draw_into_vr_eyes, &self.host_mode) {
+                        (
+                            true,
+                            HostMode::VrOverlay {
+                                vr_panel_geometry, ..
+                            },
+                        ) => vr_panel_geometry,
+                        _ => &self.panel_geometry,
                     };
                     rec.draw_panel_eyes(
                         panel_geom,
@@ -3315,7 +3572,7 @@ impl DesktopStreamContext {
             }
         }
 
-        if !self.overlay_mode
+        if !overlay_mode
             && let Some(vsync_time) = vsync_time
             && !reported_timestamps.is_empty()
             && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
@@ -3375,8 +3632,9 @@ impl DesktopStreamContext {
                 continue;
             };
             let Some(stream) = self
-                .pictures
+                .streams
                 .get(&picture.stream)
+                .and_then(|slot| slot.picture.shown())
                 .filter(|stream| stream.ready)
             else {
                 continue;
@@ -3408,9 +3666,8 @@ impl DesktopStreamContext {
                         key,
                         CrtBake {
                             target,
-                            previous: None,
+                            previous: CrtPrevious::None,
                             drawn: None,
-                            fades: false,
                         },
                     );
                 }
@@ -3432,14 +3689,14 @@ impl DesktopStreamContext {
                 // drawn last is the previous picture's when only the picture moved on.
                 let previous_picture = stream.previous.as_ref().filter(|_| stream.blend.fading);
                 let mut bake_previous = false;
-                bake.fades = if previous_picture.is_some() {
+                if previous_picture.is_some() {
                     let follows = bake.drawn.as_ref().is_some_and(|drawn| {
                         drawn.copies + 1 == input.copies
                             && drawn.uv == input.uv
                             && drawn.color == input.color
                             && drawn.crt == input.crt
                     });
-                    let previous = bake.previous.get_or_insert_with(|| {
+                    let previous = bake.previous.activate_or_alloc(|| {
                         CrtTarget::new(Rc::clone(&self.gfx_context), size, self.format, crt_mips)
                     });
                     if follows {
@@ -3447,10 +3704,9 @@ impl DesktopStreamContext {
                     } else {
                         bake_previous = true;
                     }
-                    true
                 } else {
-                    false
-                };
+                    bake.previous.deactivate();
+                }
                 bake.drawn = Some(input);
                 jobs.push(PendingCrtBake {
                     key,
@@ -3733,15 +3989,15 @@ impl DesktopStreamContext {
 
 impl Drop for DesktopStreamContext {
     fn drop(&mut self) {
-        if self.overlay_mode {
+        if let HostMode::VrOverlay { pc_overlay, .. } = &self.host_mode {
             crate::capture_button::set_overlay_input_captured(false);
-            if !self.last_vr_pc_overlay_panels.is_empty() {
+            if !pc_overlay.last_panels.is_empty() {
                 self.core_context.send_vr_pc_overlay_panels(Vec::new());
             }
             self.core_context.send_desktop_overlay_active(false);
         }
         self.stop_input_thread();
-        self.sinks.lock().clear();
+        self.rx_streams.lock().clear();
     }
 }
 
@@ -3801,12 +4057,8 @@ fn panel_surface(
                 let (left, right) = (left?, right?);
                 let texture = [left.target.sample_view(), right.target.sample_view()];
                 let texture_size = [left.target.size(), right.target.size()];
-                let faded_from = |bake: &CrtBake| {
-                    bake.previous
-                        .as_ref()
-                        .filter(|_| bake.fades)
-                        .map(CrtTarget::sample_view)
-                };
+                let faded_from =
+                    |bake: &CrtBake| bake.previous.fading_target().map(CrtTarget::sample_view);
                 let (previous, blend) = match (faded_from(left), faded_from(right)) {
                     (Some(left), Some(right)) => ([left, right], weight),
                     _ => (texture, 1.0),
@@ -3868,19 +4120,17 @@ fn desktop_input_loop(
     refresh_rate: Arc<AtomicU32>,
     running: Arc<RelaxedAtomic>,
     panel: Arc<Mutex<DesktopPanel>>,
-    overlay_mode: bool,
-    overlay_edit_mode: Arc<std::sync::atomic::AtomicBool>,
+    input_mode: InputHostMode,
     quick_menu: Arc<Mutex<QuickMenu>>,
     pending_quick_actions: Arc<Mutex<Vec<QuickMenuAction>>>,
-    dark_room: Arc<std::sync::atomic::AtomicBool>,
     hand_grips: Arc<Mutex<[Option<Pose>; 2]>>,
     wrist_watch: Arc<Mutex<WristWatch>>,
     watch_battery: Arc<Mutex<Option<(u8, bool)>>>,
     watch_trackers: Arc<Mutex<Vec<(&'static str, Option<u8>)>>>,
     watch_controllers: Arc<Mutex<[bool; 2]>>,
-    shared_pc_overlay_panels: Arc<Mutex<Vec<balvr_packets::VrPcOverlayPanel>>>,
 ) {
     let platform = core_ctx.platform();
+    let overlay_mode = input_mode.is_overlay();
     let mut last_controller_poses = [Pose::IDENTITY; 2];
     let mut last_palm_poses = [Pose::IDENTITY; 2];
     let mut gestures = [crate::desktop_hands::HandGestures::default(); 2];
@@ -3909,13 +4159,21 @@ fn desktop_input_loop(
     let mut deadline = Instant::now();
     let mut last_iteration = Instant::now();
     while running.value() {
-        let pinned_only = overlay_mode && !overlay_edit_mode.load(Ordering::Relaxed);
-        let qm_open_now = quick_menu.lock().is_open();
-        let has_pinned = if pinned_only {
-            qm_open_now || panel.lock().has_pinned_panels()
-        } else {
-            true
+        let tick_mode = match &input_mode {
+            InputHostMode::Desktop { .. } => InputTickMode::Interactive { pinned_only: false },
+            InputHostMode::VrOverlay { edit_mode, .. } => {
+                if edit_mode.load(Ordering::Relaxed) {
+                    InputTickMode::Interactive { pinned_only: false }
+                } else if quick_menu.lock().is_open() {
+                    InputTickMode::Interactive { pinned_only: true }
+                } else if panel.lock().has_pinned_panels() {
+                    InputTickMode::VrPinnedAnchorsOnly
+                } else {
+                    InputTickMode::VrIdleWatchOnly
+                }
+            }
         };
+        let pinned_only = !matches!(tick_mode, InputTickMode::Interactive { pinned_only: false });
         if last_battery_poll.is_none_or(|at| at.elapsed() >= BATTERY_POLL_INTERVAL)
             && (!pinned_only || wrist_watch.lock().is_visible())
         {
@@ -3949,10 +4207,10 @@ fn desktop_input_loop(
                 let _ = (&watch_battery, &watch_trackers);
             }
         }
-        // Ultra-light idle path during VR gameplay (no Edit Mode, no pinned panels):
-        // only locate head + left grip at ~25 Hz (no hand skeletons, no eye gaze, no JNI)
+        // Ultra-light idle path during VR gameplay (no Edit Mode, no Quick Menu, no pinned
+        // panels): only locate head + left grip at ~25 Hz (no hand skeletons, no eye gaze, no JNI)
         // so Beat Saber and fast VR games have zero tracking/CPU/GPU interference.
-        if pinned_only && !has_pinned {
+        if matches!(tick_mode, InputTickMode::VrIdleWatchOnly) {
             let iteration = Instant::now();
             let dt = iteration
                 .saturating_duration_since(last_iteration)
@@ -4045,7 +4303,7 @@ fn desktop_input_loop(
             .min(0.1);
         last_iteration = iteration;
         let mut right_trigger_raw = false;
-        if pinned_only && !qm_open_now {
+        if matches!(tick_mode, InputTickMode::VrPinnedAnchorsOnly) {
             // Track grip poses for hand-anchored pinned panels without capturing VR inputs.
             for hand in 0..2 {
                 let data = interaction::get_hand_data(
@@ -4162,18 +4420,6 @@ fn desktop_input_loop(
         *watch_controllers.lock() = [grips[0].is_some(), grips[1].is_some()];
         // Update Glanceable Wrist Watch HUD (works in both VR gameplay and Desktop Mode).
         wrist_watch.lock().update(head, gaze, grips[0], dt);
-        if pinned_only && !has_pinned {
-            // No Edit Mode and no pinned panels: skip panel/sidecar updates and sleep ~20 ms
-            // (or frame_interval while the watch is visible for smooth 90 Hz wrist tracking).
-            let sleep_for = if wrist_watch.lock().is_visible() {
-                frame_interval
-            } else {
-                Duration::from_millis(20)
-            };
-            thread::sleep(sleep_for);
-            deadline = Instant::now();
-            continue;
-        }
         let now_instant = Instant::now();
         let should_check_needs =
             last_needs_check.is_none_or(|at| at.elapsed() >= SOURCE_NEEDS_INTERVAL);
@@ -4196,11 +4442,15 @@ fn desktop_input_loop(
             let mut panel = panel.lock();
             panel.set_clock(now_instant);
             panel.set_gaze(gaze);
-            let qm_hit = if !pinned_only || qm_open_now {
+            let qm_hit = if matches!(tick_mode, InputTickMode::Interactive { .. }) {
+                let dark_room_on = match &input_mode {
+                    InputHostMode::Desktop { dark_room } => dark_room.load(Ordering::Relaxed),
+                    InputHostMode::VrOverlay { .. } => false,
+                };
                 let qm_state = QuickMenuState {
                     overlay_mode,
                     edit_mode: !pinned_only,
-                    dark_room: !overlay_mode && dark_room.load(Ordering::Relaxed),
+                    dark_room: dark_room_on,
                     keyboard_shown: panel.keyboard_shown(),
                 };
                 let (hit, action) = quick_menu.lock().poll(qm_state, aims, trigger, pinned_only);
@@ -4286,7 +4536,12 @@ fn desktop_input_loop(
             )
         };
 
-        if let Some((grab_id, pose, w, h, curve, opacity)) = grabbed_pc_pose {
+        if let Some((grab_id, pose, w, h, curve, opacity)) = grabbed_pc_pose
+            && let InputHostMode::VrOverlay {
+                shared_pc_overlay_panels,
+                ..
+            } = &input_mode
+        {
             let updated = {
                 let mut list = shared_pc_overlay_panels.lock();
                 if let Some(entry) = list.iter_mut().find(|p| p.panel_id == grab_id) {
@@ -4474,50 +4729,98 @@ fn gaze_moved(from: Option<DesktopGaze>, gaze: Option<DesktopGaze>, fraction: f3
 /// region's edge, as each move encodes the whole picture again.
 #[derive(Default)]
 struct GazeFollow {
+    active: Option<ActiveGazeFollow>,
+}
+
+struct ActiveGazeFollow {
     /// The point last sent, and when.
-    sent: Option<(Option<DesktopGaze>, Instant)>,
-    /// Where the eyes have stayed, within a quarter of the sharp radius, and since when.
-    resting: Option<(Option<DesktopGaze>, Instant)>,
-    /// Since when the eyes have not rested, while they move.
-    moving: Option<Instant>,
+    sent: Option<DesktopGaze>,
+    sent_at: Instant,
+    motion: GazeMotion,
+}
+
+enum GazeMotion {
+    /// Eyes have stayed within a quarter of the sharp radius of `resting` since `since`.
+    Fixated {
+        resting: Option<DesktopGaze>,
+        since: Instant,
+    },
+    /// Eyes left their previous fixation at `moving_since` and are currently near `resting`.
+    Moving {
+        resting: Option<DesktopGaze>,
+        resting_since: Instant,
+        moving_since: Instant,
+    },
 }
 
 impl GazeFollow {
     /// The point to send now, if any. The sent one is repeated every `LOOK_RESEND`, so a
     /// streamer that reconnected or dropped a packet still learns it.
     fn update(&mut self, gaze: Option<DesktopGaze>, now: Instant) -> Option<Option<DesktopGaze>> {
-        let Some((sent, sent_at)) = self.sent else {
-            self.sent = Some((gaze, now));
-            self.resting = Some((gaze, now));
+        let Some(active) = &mut self.active else {
+            self.active = Some(ActiveGazeFollow {
+                sent: gaze,
+                sent_at: now,
+                motion: GazeMotion::Fixated {
+                    resting: gaze,
+                    since: now,
+                },
+            });
             return Some(gaze);
         };
-        let (rested, left) = match self.resting {
-            Some((resting, since)) if !gaze_moved(resting, gaze, 0.25) => {
-                (now.duration_since(since) >= GAZE_DWELL, false)
+        let (rested, left) = match &mut active.motion {
+            GazeMotion::Fixated { resting, since } => {
+                if !gaze_moved(*resting, gaze, 0.25) {
+                    (now.duration_since(*since) >= GAZE_DWELL, false)
+                } else {
+                    active.motion = GazeMotion::Moving {
+                        resting: gaze,
+                        resting_since: now,
+                        moving_since: now,
+                    };
+                    (false, true)
+                }
             }
-            _ => {
-                self.resting = Some((gaze, now));
-                self.moving.get_or_insert(now);
-                (false, true)
+            GazeMotion::Moving {
+                resting,
+                resting_since,
+                ..
+            } => {
+                if !gaze_moved(*resting, gaze, 0.25) {
+                    if now.duration_since(*resting_since) >= GAZE_DWELL {
+                        let settled = *resting;
+                        let since = *resting_since;
+                        active.motion = GazeMotion::Fixated {
+                            resting: settled,
+                            since,
+                        };
+                        (true, false)
+                    } else {
+                        (false, false)
+                    }
+                } else {
+                    *resting = gaze;
+                    *resting_since = now;
+                    (false, true)
+                }
             }
         };
-        if rested {
-            self.moving = None;
-        }
         // Still leaving where it was, longer than a saccade takes to land.
-        let sweeping = left
-            && self
-                .moving
-                .is_some_and(|since| now.duration_since(since) >= SACCADE_TIME)
-            && now.duration_since(sent_at) >= SWEEP_INTERVAL
-            && gaze_moved(sent, gaze, 0.25);
-        if sweeping || rested && gaze_moved(sent, gaze, 0.5) {
-            self.sent = Some((gaze, now));
+        let sweeping =
+            left && matches!(
+                active.motion,
+                GazeMotion::Moving { moving_since, .. }
+                    if now.duration_since(moving_since) >= SACCADE_TIME
+            ) && now.duration_since(active.sent_at) >= SWEEP_INTERVAL
+                && gaze_moved(active.sent, gaze, 0.25);
+        if sweeping || rested && gaze_moved(active.sent, gaze, 0.5) {
+            active.sent = gaze;
+            active.sent_at = now;
             return Some(gaze);
         }
-        if now.duration_since(sent_at) >= LOOK_RESEND {
-            self.sent = Some((sent, now));
-            return Some(sent);
+        if now.duration_since(active.sent_at) >= LOOK_RESEND {
+            active.sent_at = now;
+            return Some(active.sent);
         }
         None
     }

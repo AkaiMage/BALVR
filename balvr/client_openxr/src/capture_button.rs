@@ -30,54 +30,57 @@ pub enum CaptureGesture {
     ToggleFlashlight { right: bool },
 }
 
+const CHORD_FLASHLIGHT_LEFT: u8 = 1 << 0;
+const CHORD_FLASHLIGHT_RIGHT: u8 = 1 << 1;
+const CHORD_RECENTER: u8 = 1 << 2;
+const CHORD_KEYBOARD: u8 = 1 << 3;
+const CHORD_EDIT_MODE: u8 = 1 << 4;
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Default)]
+enum CapturePressState {
+    #[default]
+    Idle,
+    Held {
+        down_at: Instant,
+        fired_mask: u8,
+    },
+}
+
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub struct CaptureButton {
-    down_at: Option<Instant>,
-    flashlight_fired: [bool; 2],
-    recenter_fired: bool,
-    keyboard_fired: bool,
-    edit_mode_fired: bool,
+    state: CapturePressState,
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 impl CaptureButton {
     pub fn new() -> Self {
         Self {
-            down_at: None,
-            flashlight_fired: [false; 2],
-            recenter_fired: false,
-            keyboard_fired: false,
-            edit_mode_fired: false,
+            state: CapturePressState::Idle,
         }
     }
 
     pub fn on_down(&mut self, now: Instant, repeat: bool) {
-        if repeat || self.down_at.is_some() {
+        if repeat || !matches!(self.state, CapturePressState::Idle) {
             return;
         }
-        self.down_at = Some(now);
-        self.flashlight_fired = [false; 2];
-        self.recenter_fired = false;
-        self.keyboard_fired = false;
-        self.edit_mode_fired = false;
+        self.state = CapturePressState::Held {
+            down_at: now,
+            fired_mask: 0,
+        };
         CAPTURE_HELD.store(true, Ordering::Relaxed);
     }
 
     pub fn on_up(&mut self, now: Instant) -> Option<CaptureGesture> {
-        let Some(down) = self.down_at.take() else {
+        let CapturePressState::Held {
+            down_at,
+            fired_mask,
+        } = std::mem::replace(&mut self.state, CapturePressState::Idle)
+        else {
             return None;
         };
         CAPTURE_HELD.store(false, Ordering::Relaxed);
-        let consumed = self.flashlight_fired[0]
-            || self.flashlight_fired[1]
-            || self.recenter_fired
-            || self.keyboard_fired
-            || self.edit_mode_fired
-            || now.saturating_duration_since(down) >= HOLD;
-        self.flashlight_fired = [false; 2];
-        self.recenter_fired = false;
-        self.keyboard_fired = false;
-        self.edit_mode_fired = false;
+        let consumed = fired_mask != 0 || now.saturating_duration_since(down_at) >= HOLD;
         if consumed {
             None
         } else {
@@ -98,27 +101,27 @@ impl CaptureButton {
         secondary_down: bool,
         grip_down: bool,
     ) -> Option<CaptureGesture> {
-        if self.down_at.is_none() {
+        let CapturePressState::Held { fired_mask, .. } = &mut self.state else {
             return None;
-        }
-        if left_trigger_down && !self.flashlight_fired[0] {
-            self.flashlight_fired[0] = true;
+        };
+        if left_trigger_down && (*fired_mask & CHORD_FLASHLIGHT_LEFT) == 0 {
+            *fired_mask |= CHORD_FLASHLIGHT_LEFT;
             return Some(CaptureGesture::ToggleFlashlight { right: false });
         }
-        if right_trigger_down && !self.flashlight_fired[1] {
-            self.flashlight_fired[1] = true;
+        if right_trigger_down && (*fired_mask & CHORD_FLASHLIGHT_RIGHT) == 0 {
+            *fired_mask |= CHORD_FLASHLIGHT_RIGHT;
             return Some(CaptureGesture::ToggleFlashlight { right: true });
         }
-        if primary_down && !self.recenter_fired {
-            self.recenter_fired = true;
+        if primary_down && (*fired_mask & CHORD_RECENTER) == 0 {
+            *fired_mask |= CHORD_RECENTER;
             return Some(CaptureGesture::Recenter);
         }
-        if secondary_down && !self.keyboard_fired {
-            self.keyboard_fired = true;
+        if secondary_down && (*fired_mask & CHORD_KEYBOARD) == 0 {
+            *fired_mask |= CHORD_KEYBOARD;
             return Some(CaptureGesture::ToggleKeyboard);
         }
-        if grip_down && !self.edit_mode_fired {
-            self.edit_mode_fired = true;
+        if grip_down && (*fired_mask & CHORD_EDIT_MODE) == 0 {
+            *fired_mask |= CHORD_EDIT_MODE;
             return Some(CaptureGesture::ToggleEditMode);
         }
         None
