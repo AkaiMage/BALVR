@@ -655,7 +655,7 @@ impl GraphicsContext {
             supports_fdm && avail_fdm_feat.fragment_density_map == vk::TRUE;
         let supports_fdm_non_subsampled = supports_fragment_density_map
             && avail_fdm_feat.fragment_density_map_non_subsampled_images == vk::TRUE;
-        let (supports_app_fdm, fdm_texel_size) = if supports_fdm_non_subsampled {
+        let app_fdm_texel_size = if supports_fdm_non_subsampled {
             let fmt_props = unsafe {
                 vk_instance
                     .get_physical_device_format_properties(physical_device, vk::Format::R8G8_UNORM)
@@ -675,28 +675,23 @@ impl GraphicsContext {
                 )
             }
             .is_ok();
-            let mut fdm_props = vk::PhysicalDeviceFragmentDensityMapPropertiesEXT::default();
-            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut fdm_props);
-            unsafe {
-                vk_instance.get_physical_device_properties2(physical_device, &mut props2);
-            }
-            let min_w = fdm_props.min_fragment_density_texel_size.width.max(1);
-            let max_w = fdm_props.max_fragment_density_texel_size.width.max(min_w);
-            let min_h = fdm_props.min_fragment_density_texel_size.height.max(1);
-            let max_h = fdm_props.max_fragment_density_texel_size.height.max(min_h);
-            let texel = vk::Extent2D {
-                width: 32u32.clamp(min_w, max_w),
-                height: 32u32.clamp(min_h, max_h),
-            };
-            (optimal_ok, texel)
-        } else {
-            (
-                false,
+            optimal_ok.then(|| {
+                let mut fdm_props = vk::PhysicalDeviceFragmentDensityMapPropertiesEXT::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut fdm_props);
+                unsafe {
+                    vk_instance.get_physical_device_properties2(physical_device, &mut props2);
+                }
+                let min_w = fdm_props.min_fragment_density_texel_size.width.max(1);
+                let max_w = fdm_props.max_fragment_density_texel_size.width.max(min_w);
+                let min_h = fdm_props.min_fragment_density_texel_size.height.max(1);
+                let max_h = fdm_props.max_fragment_density_texel_size.height.max(min_h);
                 vk::Extent2D {
-                    width: 32,
-                    height: 32,
-                },
-            )
+                    width: 32u32.clamp(min_w, max_w),
+                    height: 32u32.clamp(min_h, max_h),
+                }
+            })
+        } else {
+            None
         };
         let max_anisotropy = if supports_anisotropy {
             phys_props.limits.max_sampler_anisotropy.clamp(1.0, 16.0)
@@ -960,7 +955,7 @@ impl GraphicsContext {
         let pipeline_cache = unsafe {
             vk_device
                 .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-                .unwrap_or(vk::PipelineCache::null())
+                .ok()
         };
         let core = Arc::new(VulkanCore {
             entry,
@@ -977,8 +972,7 @@ impl GraphicsContext {
             supports_ahb,
             supports_ycbcr_conversion,
             supports_fragment_density_map,
-            supports_app_fdm,
-            fdm_texel_size,
+            app_fdm_texel_size,
             supports_sync_fd_semaphore,
             #[cfg(unix)]
             sem_fd_fn,
@@ -993,6 +987,9 @@ impl GraphicsContext {
         let dev_name = unsafe { CStr::from_ptr(phys_props.device_name.as_ptr()) }
             .to_string_lossy()
             .into_owned();
+        let (app_fdm_w, app_fdm_h) = app_fdm_texel_size
+            .map(|e| (e.width, e.height))
+            .unwrap_or((0, 0));
         balvr_common::info!(
             "Vulkan initialized: {} (API {}.{}.{}, AHB={}, YCbCr={}, FDM={}, appFDM={} ({}x{}), SyncFD={}, pyroQueue={}, maxAniso={:.1})",
             dev_name,
@@ -1002,9 +999,9 @@ impl GraphicsContext {
             supports_ahb,
             supports_ycbcr_conversion,
             supports_fragment_density_map,
-            supports_app_fdm,
-            fdm_texel_size.width,
-            fdm_texel_size.height,
+            app_fdm_texel_size.is_some(),
+            app_fdm_w,
+            app_fdm_h,
             supports_sync_fd_semaphore,
             pyro_queue.is_some(),
             max_anisotropy,
@@ -1045,7 +1042,7 @@ impl GraphicsContext {
     }
 
     pub fn supports_app_fdm(&self) -> bool {
-        self.core.supports_app_fdm
+        self.core.app_fdm_texel_size.is_some()
     }
 
     /// Returns shared Vulkan handles for PyroWave when the device exposes a dedicated 2nd queue

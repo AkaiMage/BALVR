@@ -39,9 +39,9 @@ static BODY_TRACKER_OSC_PATH_MAP: LazyLock<HashMap<u64, &'static str>> = LazyLoc
     ])
 });
 
-pub struct BodyTrackingSink {
-    config: BodyTrackingSinkConfig,
-    socket: Option<UdpSocket>,
+pub enum BodyTrackingSink {
+    VrchatBodyOsc(UdpSocket),
+    FakeViveTracker,
 }
 
 impl BodyTrackingSink {
@@ -54,55 +54,34 @@ impl BodyTrackingSink {
                     .or_else(|_| UdpSocket::bind("127.0.0.1:0"))?;
                 socket.connect(format!("127.0.0.1:{port}"))?;
 
-                Ok(Self {
-                    config,
-                    socket: Some(socket),
-                })
+                Ok(Self::VrchatBodyOsc(socket))
             }
-            BodyTrackingSinkConfig::FakeViveTracker => Ok(Self {
-                config,
-                socket: None,
-            }),
-        }
-    }
-
-    fn send_osc_message(&self, path: &str, args: Vec<OscType>) {
-        if let Some(socket) = &self.socket {
-            socket
-                .send(
-                    &rosc::encoder::encode(&OscPacket::Message(OscMessage {
-                        addr: path.into(),
-                        args,
-                    }))
-                    .unwrap(),
-                )
-                .ok();
+            BodyTrackingSinkConfig::FakeViveTracker => Ok(Self::FakeViveTracker),
         }
     }
 
     pub fn needs_motions(&self) -> bool {
-        !matches!(self.config, BodyTrackingSinkConfig::FakeViveTracker)
+        !matches!(self, Self::FakeViveTracker)
     }
 
     pub fn send_tracking(&self, device_motions: &[(u64, DeviceMotion)]) {
-        match self.config {
-            BodyTrackingSinkConfig::VrchatBodyOsc { .. } => {
-                for (id, motion) in device_motions {
-                    if let Some(&path) = BODY_TRACKER_OSC_PATH_MAP.get(id) {
-                        // Only do position because rotation isn't quite right
-                        let position = motion.pose.position;
-                        self.send_osc_message(
-                            path,
-                            vec![
-                                OscType::Float(position.x),
-                                OscType::Float(position.y),
-                                OscType::Float(-position.z),
-                            ],
-                        );
-                    }
+        if let Self::VrchatBodyOsc(socket) = self {
+            for (id, motion) in device_motions {
+                if let Some(&path) = BODY_TRACKER_OSC_PATH_MAP.get(id) {
+                    // Only do position because rotation isn't quite right
+                    let position = motion.pose.position;
+                    let packet = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+                        addr: path.into(),
+                        args: vec![
+                            OscType::Float(position.x),
+                            OscType::Float(position.y),
+                            OscType::Float(-position.z),
+                        ],
+                    }))
+                    .unwrap();
+                    socket.send(&packet).ok();
                 }
             }
-            BodyTrackingSinkConfig::FakeViveTracker => {}
         }
     }
 }

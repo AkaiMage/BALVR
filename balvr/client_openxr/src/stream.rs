@@ -111,6 +111,16 @@ fn late_latch_delay(frame_interval: Duration, foveal_inset_size: Option<u32>) ->
 /// inset instead of waiting.
 const FOVEAL_INSET_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 
+struct EyeSkewStats {
+    frames: u32,
+    received_sum: f32,
+    received_max: f32,
+    decoded_sum: f32,
+    decoded_max: f32,
+    bytes_sum: [usize; 2],
+    bytes_max: [usize; 2],
+}
+
 /// Counts complete stereo updates, repeats, and candidates withheld from presentation.
 /// Network/decode skew is measured on committed pairs, never on independently displayed eyes.
 struct PerEyeReport {
@@ -121,13 +131,7 @@ struct PerEyeReport {
     waiting: u32,
     withheld: u32,
     last_skew_timestamp: Option<Duration>,
-    skew_frames: u32,
-    received_sum: f32,
-    received_max: f32,
-    decoded_sum: f32,
-    decoded_max: f32,
-    bytes_sum: [usize; 2],
-    bytes_max: [usize; 2],
+    skew: Option<EyeSkewStats>,
 }
 
 impl PerEyeReport {
@@ -140,13 +144,7 @@ impl PerEyeReport {
             waiting: 0,
             withheld: 0,
             last_skew_timestamp: None,
-            skew_frames: 0,
-            received_sum: 0.0,
-            received_max: f32::MIN,
-            decoded_sum: 0.0,
-            decoded_max: f32::MIN,
-            bytes_sum: [0; 2],
-            bytes_max: [0; 2],
+            skew: None,
         }
     }
 
@@ -172,14 +170,29 @@ impl PerEyeReport {
             && let Some(skew) = core.eye_skew(timestamp)
         {
             self.last_skew_timestamp = Some(timestamp);
-            self.skew_frames += 1;
-            self.received_sum += skew.received;
-            self.received_max = self.received_max.max(skew.received);
-            self.decoded_sum += skew.decoded;
-            self.decoded_max = self.decoded_max.max(skew.decoded);
-            for eye in 0..2 {
-                self.bytes_sum[eye] += skew.bytes[eye];
-                self.bytes_max[eye] = self.bytes_max[eye].max(skew.bytes[eye]);
+            match &mut self.skew {
+                Some(stats) => {
+                    stats.frames += 1;
+                    stats.received_sum += skew.received;
+                    stats.received_max = stats.received_max.max(skew.received);
+                    stats.decoded_sum += skew.decoded;
+                    stats.decoded_max = stats.decoded_max.max(skew.decoded);
+                    for eye in 0..2 {
+                        stats.bytes_sum[eye] += skew.bytes[eye];
+                        stats.bytes_max[eye] = stats.bytes_max[eye].max(skew.bytes[eye]);
+                    }
+                }
+                None => {
+                    self.skew = Some(EyeSkewStats {
+                        frames: 1,
+                        received_sum: skew.received,
+                        received_max: skew.received,
+                        decoded_sum: skew.decoded,
+                        decoded_max: skew.decoded,
+                        bytes_sum: skew.bytes,
+                        bytes_max: skew.bytes,
+                    });
+                }
             }
         }
 
@@ -197,21 +210,21 @@ impl PerEyeReport {
             self.waiting,
             self.withheld,
         );
-        if self.skew_frames > 0 {
-            let count = self.skew_frames as f32;
+        if let Some(stats) = &self.skew {
+            let count = stats.frames as f32;
             let kb = |bytes: usize| bytes as f32 / 1000.0;
             message += &format!(
                 " Right eye arrived {:.1} ms after the left on average (worst {:.1} ms) and \
                 finished decoding {:.1} ms after it (worst {:.1} ms). Frames averaged {:.0} KB \
                 left and {:.0} KB right (largest {:.0} KB and {:.0} KB).",
-                self.received_sum / count * 1000.0,
-                self.received_max * 1000.0,
-                self.decoded_sum / count * 1000.0,
-                self.decoded_max * 1000.0,
-                kb(self.bytes_sum[0]) / count,
-                kb(self.bytes_sum[1]) / count,
-                kb(self.bytes_max[0]),
-                kb(self.bytes_max[1]),
+                stats.received_sum / count * 1000.0,
+                stats.received_max * 1000.0,
+                stats.decoded_sum / count * 1000.0,
+                stats.decoded_max * 1000.0,
+                kb(stats.bytes_sum[0]) / count,
+                kb(stats.bytes_sum[1]) / count,
+                kb(stats.bytes_max[0]),
+                kb(stats.bytes_max[1]),
             );
         }
         if self.withheld > 0 || self.waiting > 0 {
@@ -1374,20 +1387,23 @@ impl StreamContext {
         }
 
         let (payload, frame_metadata, per_eye) = match next_frame {
-            Some((frame, metadata)) => (
-                PreparedFramePayload::Fresh {
-                    timestamp: frame.timestamp,
-                    frames: frame.frames,
-                    foveal_inset,
-                },
-                VideoFrameMetadata {
-                    foveation_center_shifts: metadata
-                        .foveation_center_shifts
-                        .or(self.last_good_video_frame_metadata.foveation_center_shifts),
-                    ..metadata
-                },
-                frame.per_eye,
-            ),
+            Some((frame, metadata)) => {
+                let (frames, per_eye) = frame.frames.into_array_and_per_eye();
+                (
+                    PreparedFramePayload::Fresh {
+                        timestamp: frame.timestamp,
+                        frames,
+                        foveal_inset,
+                    },
+                    VideoFrameMetadata {
+                        foveation_center_shifts: metadata
+                            .foveation_center_shifts
+                            .or(self.last_good_video_frame_metadata.foveation_center_shifts),
+                        ..metadata
+                    },
+                    per_eye,
+                )
+            }
             None => (
                 PreparedFramePayload::Retained {
                     timestamp: self.frame_gate.presented().unwrap_or(vsync_time),

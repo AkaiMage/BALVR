@@ -209,11 +209,15 @@ public:
     virtual void Cleanup() override {
         Debug("DriverProvider::Cleanup");
 
+        this->tracked_devices.clear();
+        std::fill(std::begin(this->body_trackers), std::end(this->body_trackers), nullptr);
+        this->generic_trackers.clear();
         this->left_hand_tracker.reset();
         this->right_hand_tracker.reset();
         this->left_controller.reset();
         this->right_controller.reset();
         this->hmd.reset();
+        this->devices_initialized = false;
 
         CleanupDriverLog();
 

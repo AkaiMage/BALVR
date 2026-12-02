@@ -1,6 +1,7 @@
 #include "BALVR-common/packet_types.h"
 #include "Logger.h"
 #include "bindings.h"
+#include <atomic>
 #include <memory>
 #include <mutex>
 
@@ -14,7 +15,7 @@ using namespace balvr_chaperone;
 
 std::mutex chaperone_mutex;
 
-bool isOpenvrInit = false;
+std::atomic<bool> isOpenvrInit { false };
 
 void InitOpenvrClient() {
     Debug("InitOpenvrClient");
@@ -22,7 +23,7 @@ void InitOpenvrClient() {
 #ifndef __APPLE__
     std::unique_lock<std::mutex> lock(chaperone_mutex);
 
-    if (isOpenvrInit) {
+    if (isOpenvrInit.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -34,7 +35,7 @@ void InitOpenvrClient() {
         Warn("Failed to init OpenVR client! Error: %d", error);
         return;
     }
-    isOpenvrInit = true;
+    isOpenvrInit.store(true, std::memory_order_release);
 #endif
 }
 
@@ -44,16 +45,16 @@ void ShutdownOpenvrClient() {
 #ifndef __APPLE__
     std::unique_lock<std::mutex> lock(chaperone_mutex);
 
-    if (!isOpenvrInit) {
+    if (!isOpenvrInit.load(std::memory_order_acquire)) {
         return;
     }
 
-    isOpenvrInit = false;
+    isOpenvrInit.store(false, std::memory_order_release);
     vr::VR_Shutdown();
 #endif
 }
 
-bool IsOpenvrClientReady() { return isOpenvrInit; }
+bool IsOpenvrClientReady() { return isOpenvrInit.load(std::memory_order_acquire); }
 
 void _SetChaperoneArea(float areaWidth, float areaHeight) {
     Debug("SetChaperoneArea");

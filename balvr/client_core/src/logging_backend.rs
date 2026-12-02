@@ -5,7 +5,7 @@ use balvr_common::{
 };
 use balvr_packets::ClientControlPacket;
 use std::{
-    sync::{LazyLock, mpsc},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -25,13 +25,7 @@ struct RepeatedLogEvent {
     initial_timestamp: Instant,
 }
 
-static LAST_LOG_EVENT: LazyLock<Mutex<RepeatedLogEvent>> = LazyLock::new(|| {
-    Mutex::new(RepeatedLogEvent {
-        message: "".into(),
-        repetition_times: 0,
-        initial_timestamp: Instant::now(),
-    })
-});
+static LAST_LOG_EVENT: Mutex<Option<RepeatedLogEvent>> = Mutex::new(None);
 
 pub fn init_logging() {
     fn send_log(record: &Record) -> bool {
@@ -59,28 +53,28 @@ pub fn init_logging() {
 
         let mut last_log_event_lock = LAST_LOG_EVENT.lock();
 
-        if last_log_event_lock.message == message
-            && last_log_event_lock.initial_timestamp + LOG_REPEAT_TIMEOUT > Instant::now()
+        if let Some(last) = last_log_event_lock.as_mut()
+            && last.message == message
+            && last.initial_timestamp + LOG_REPEAT_TIMEOUT > Instant::now()
         {
-            last_log_event_lock.repetition_times += 1;
+            last.repetition_times += 1;
         } else {
-            if last_log_event_lock.repetition_times > 1 {
+            if let Some(last) = last_log_event_lock.as_ref()
+                && last.repetition_times > 1
+            {
                 data.sender
                     .send(ClientControlPacket::Log {
                         level: LogSeverity::Info,
-                        message: format!(
-                            "Last log line repeated {} times",
-                            last_log_event_lock.repetition_times
-                        ),
+                        message: format!("Last log line repeated {} times", last.repetition_times),
                     })
                     .ok();
             }
 
-            *last_log_event_lock = RepeatedLogEvent {
+            *last_log_event_lock = Some(RepeatedLogEvent {
                 message: message.clone(),
                 repetition_times: 1,
                 initial_timestamp: Instant::now(),
-            };
+            });
 
             data.sender
                 .send(ClientControlPacket::Log { level, message })

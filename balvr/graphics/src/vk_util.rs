@@ -78,8 +78,9 @@ pub(crate) struct VulkanCore {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub supports_ycbcr_conversion: bool,
     pub supports_fragment_density_map: bool,
-    pub supports_app_fdm: bool,
-    pub fdm_texel_size: vk::Extent2D,
+    /// `Some(texel_size)` when the device supports app-authored non-subsampled fragment density
+    /// maps (`R8G8_UNORM` optimal tiling + `TRANSFER_DST`).
+    pub app_fdm_texel_size: Option<vk::Extent2D>,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub supports_sync_fd_semaphore: bool,
     #[cfg(unix)]
@@ -88,7 +89,7 @@ pub(crate) struct VulkanCore {
     pub timestamp_period_ns: f32,
     pub timestamp_valid_bits: u32,
     pub min_ubo_alignment: u64,
-    pub pipeline_cache: vk::PipelineCache,
+    pub pipeline_cache: Option<vk::PipelineCache>,
     pub pipeline_cache_path: Mutex<Option<PathBuf>>,
 }
 
@@ -129,17 +130,18 @@ impl VulkanCore {
         self.entry.static_fn().get_instance_proc_addr as *const c_void
     }
 
+    pub fn pipeline_cache_handle(&self) -> vk::PipelineCache {
+        self.pipeline_cache.unwrap_or(vk::PipelineCache::null())
+    }
+
     pub fn load_pipeline_cache(&self, path: PathBuf) {
-        if let Ok(bytes) = std::fs::read(&path)
+        if let Some(cache) = self.pipeline_cache
+            && let Ok(bytes) = std::fs::read(&path)
             && !bytes.is_empty()
-            && self.pipeline_cache != vk::PipelineCache::null()
         {
             let info = vk::PipelineCacheCreateInfo::default().initial_data(&bytes);
             if let Ok(loaded) = unsafe { self.device.create_pipeline_cache(&info, None) } {
-                let _ = unsafe {
-                    self.device
-                        .merge_pipeline_caches(self.pipeline_cache, &[loaded])
-                };
+                let _ = unsafe { self.device.merge_pipeline_caches(cache, &[loaded]) };
                 unsafe {
                     self.device.destroy_pipeline_cache(loaded, None);
                 }
@@ -149,13 +151,13 @@ impl VulkanCore {
     }
 
     pub fn save_pipeline_cache(&self) {
+        let Some(cache) = self.pipeline_cache else {
+            return;
+        };
         let Some(path) = self.pipeline_cache_path.lock().unwrap().clone() else {
             return;
         };
-        if self.pipeline_cache == vk::PipelineCache::null() {
-            return;
-        }
-        if let Ok(data) = unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) }
+        if let Ok(data) = unsafe { self.device.get_pipeline_cache_data(cache) }
             && !data.is_empty()
         {
             if let Some(parent) = path.parent() {
@@ -178,14 +180,26 @@ impl Drop for VulkanCore {
                 return;
             }
             let _ = self.device.device_wait_idle();
-            if self.pipeline_cache != vk::PipelineCache::null() {
-                self.device
-                    .destroy_pipeline_cache(self.pipeline_cache, None);
+            if let Some(cache) = self.pipeline_cache {
+                self.device.destroy_pipeline_cache(cache, None);
             }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmdSlotState {
+    Idle,
+    InFlight,
+}
+
+struct CmdSlot {
+    cmd: vk::CommandBuffer,
+    aux_cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    state: CmdSlotState,
 }
 
 /// Ring of reusable command buffers and fences for short raw-Vulkan submissions on the shared
@@ -195,10 +209,7 @@ pub(crate) struct CmdRing {
     device: ash::Device,
     queue: vk::Queue,
     pool: vk::CommandPool,
-    cmds: [vk::CommandBuffer; FRAME_RING],
-    aux_cmds: [vk::CommandBuffer; FRAME_RING],
-    fences: [vk::Fence; FRAME_RING],
-    submitted: [bool; FRAME_RING],
+    slots: [CmdSlot; FRAME_RING],
     cursor: usize,
     submit_gen: u64,
 }
@@ -222,24 +233,25 @@ impl CmdRing {
                         .command_buffer_count((FRAME_RING * 2) as u32),
                 )
                 .expect("vkAllocateCommandBuffers failed");
-            let mut fences = Vec::with_capacity(FRAME_RING);
-            for _ in 0..FRAME_RING {
+            let slots: [CmdSlot; FRAME_RING] = std::array::from_fn(|i| {
                 let fence = device
                     .create_fence(
                         &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
                         None,
                     )
                     .expect("vkCreateFence failed");
-                fences.push(fence);
-            }
+                CmdSlot {
+                    cmd: cmds_vec[i],
+                    aux_cmd: cmds_vec[FRAME_RING + i],
+                    fence,
+                    state: CmdSlotState::Idle,
+                }
+            });
             Self {
                 device,
                 queue,
                 pool,
-                cmds: cmds_vec[..FRAME_RING].try_into().unwrap(),
-                aux_cmds: cmds_vec[FRAME_RING..].try_into().unwrap(),
-                fences: fences.try_into().unwrap(),
-                submitted: [false; FRAME_RING],
+                slots,
                 cursor: 0,
                 submit_gen: 0,
             }
@@ -267,17 +279,19 @@ impl CmdRing {
         f: impl FnOnce(vk::CommandBuffer, usize) -> R,
     ) -> R {
         debug_assert_eq!(wait_semaphores.len(), wait_stages.len());
-        let slot = self.cursor;
+        let slot_idx = self.cursor;
         self.cursor = (self.cursor + 1) % FRAME_RING;
         self.submit_gen += 1;
-        let cmd = self.cmds[slot];
-        let fence = self.fences[slot];
+        let slot = &mut self.slots[slot_idx];
+        let cmd = slot.cmd;
+        let fence = slot.fence;
 
         unsafe {
-            if self.submitted[slot] {
+            if slot.state == CmdSlotState::InFlight {
                 self.device
                     .wait_for_fences(&[fence], true, u64::MAX)
                     .expect("vkWaitForFences failed");
+                slot.state = CmdSlotState::Idle;
             }
             self.device
                 .reset_fences(&[fence])
@@ -293,7 +307,7 @@ impl CmdRing {
                 )
                 .expect("vkBeginCommandBuffer failed");
 
-            let result = f(cmd, slot);
+            let result = f(cmd, slot_idx);
 
             self.device
                 .end_command_buffer(cmd)
@@ -308,7 +322,7 @@ impl CmdRing {
             self.device
                 .queue_submit(self.queue, &[submit], fence)
                 .expect("vkQueueSubmit failed");
-            self.submitted[slot] = true;
+            slot.state = CmdSlotState::InFlight;
             result
         }
     }
@@ -329,18 +343,20 @@ impl CmdRing {
     ) -> R {
         debug_assert_eq!(first_waits.len(), first_stages.len());
         debug_assert_eq!(second_waits.len(), second_stages.len());
-        let slot = self.cursor;
+        let slot_idx = self.cursor;
         self.cursor = (self.cursor + 1) % FRAME_RING;
         self.submit_gen += 1;
-        let cmd_first = self.cmds[slot];
-        let cmd_second = self.aux_cmds[slot];
-        let fence = self.fences[slot];
+        let slot = &mut self.slots[slot_idx];
+        let cmd_first = slot.cmd;
+        let cmd_second = slot.aux_cmd;
+        let fence = slot.fence;
 
         unsafe {
-            if self.submitted[slot] {
+            if slot.state == CmdSlotState::InFlight {
                 self.device
                     .wait_for_fences(&[fence], true, u64::MAX)
                     .expect("vkWaitForFences failed");
+                slot.state = CmdSlotState::Idle;
             }
             self.device
                 .reset_fences(&[fence])
@@ -357,7 +373,7 @@ impl CmdRing {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .expect("vkBeginCommandBuffer failed");
-            record_first(cmd_first, slot);
+            record_first(cmd_first, slot_idx);
             self.device
                 .end_command_buffer(cmd_first)
                 .expect("vkEndCommandBuffer failed");
@@ -383,7 +399,7 @@ impl CmdRing {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .expect("vkBeginCommandBuffer failed");
-            let result = record_second(cmd_second, slot);
+            let result = record_second(cmd_second, slot_idx);
             self.device
                 .end_command_buffer(cmd_second)
                 .expect("vkEndCommandBuffer failed");
@@ -398,7 +414,7 @@ impl CmdRing {
                 .queue_submit(self.queue, &[submit_second], fence)
                 .expect("vkQueueSubmit (second) failed");
 
-            self.submitted[slot] = true;
+            slot.state = CmdSlotState::InFlight;
             result
         }
     }
@@ -408,26 +424,29 @@ impl CmdRing {
         &mut self,
         f: impl FnOnce(vk::CommandBuffer, usize) -> R,
     ) -> R {
-        let slot = self.cursor;
+        let slot_idx = self.cursor;
         let result = self.record_and_submit(f);
         unsafe {
             self.device
-                .wait_for_fences(&[self.fences[slot]], true, u64::MAX)
+                .wait_for_fences(&[self.slots[slot_idx].fence], true, u64::MAX)
                 .expect("vkWaitForFences failed");
         }
+        self.slots[slot_idx].state = CmdSlotState::Idle;
         result
     }
 
-    pub fn wait_all(&self) {
+    pub fn wait_all(&mut self) {
         let active: Vec<vk::Fence> = self
-            .fences
+            .slots
             .iter()
-            .zip(self.submitted.iter())
-            .filter_map(|(&fence, &sub)| sub.then_some(fence))
+            .filter_map(|slot| (slot.state == CmdSlotState::InFlight).then_some(slot.fence))
             .collect();
         if !active.is_empty() {
             unsafe {
                 let _ = self.device.wait_for_fences(&active, true, u64::MAX);
+            }
+            for slot in &mut self.slots {
+                slot.state = CmdSlotState::Idle;
             }
         }
     }
@@ -437,8 +456,8 @@ impl Drop for CmdRing {
     fn drop(&mut self) {
         self.wait_all();
         unsafe {
-            for fence in self.fences {
-                self.device.destroy_fence(fence, None);
+            for slot in &self.slots {
+                self.device.destroy_fence(slot.fence, None);
             }
             self.device.destroy_command_pool(self.pool, None);
         }

@@ -28,9 +28,7 @@ type GetFaceTrackingDataPICO = unsafe extern "system" fn(
 
 pub struct FaceTrackerPico {
     session: xr::Session<xr::AnyGraphics>,
-    start_eye_tracking: StartEyeTrackingPICO,
     stop_eye_tracking: StopEyeTrackingPICO,
-    set_tracking_mode: SetTrackingModePICO,
     get_face_tracking_data: GetFaceTrackingDataPICO,
 }
 
@@ -42,16 +40,28 @@ impl FaceTrackerPico {
             .ext_eye_gaze_interaction
             .ok_or(sys::Result::ERROR_EXTENSION_NOT_PRESENT)?;
 
-        let start_eye_tracking = get_instance_proc(&session, "xrStartEyeTrackingPICO")?;
-        let stop_eye_tracking = get_instance_proc(&session, "xrStopEyeTrackingPICO")?;
-        let set_tracking_mode = get_instance_proc(&session, "xrSetTrackingModePICO")?;
+        let start_eye_tracking: StartEyeTrackingPICO =
+            get_instance_proc(&session, "xrStartEyeTrackingPICO")?;
+        let stop_eye_tracking: StopEyeTrackingPICO =
+            get_instance_proc(&session, "xrStopEyeTrackingPICO")?;
+        let set_tracking_mode: SetTrackingModePICO =
+            get_instance_proc(&session, "xrSetTrackingModePICO")?;
         let get_face_tracking_data = get_instance_proc(&session, "xrGetFaceTrackingDataPICO")?;
+
+        // Start before returning so `Drop` never stops an unstarted tracker.
+        unsafe {
+            super::xr_res(start_eye_tracking(session.as_raw()))?;
+            if let Err(err) =
+                super::xr_res(set_tracking_mode(session.as_raw(), TRACKING_MODE_FACE_BIT))
+            {
+                let _ = stop_eye_tracking(session.as_raw(), TRACKING_MODE_FACE_BIT);
+                return Err(err);
+            }
+        }
 
         Ok(Self {
             session: session.into_any_graphics(),
-            start_eye_tracking,
             stop_eye_tracking,
-            set_tracking_mode,
             get_face_tracking_data,
         })
     }
@@ -84,17 +94,7 @@ impl FaceTrackerPico {
         }
     }
 
-    pub fn start_face_tracking(&self) -> xr::Result<()> {
-        unsafe {
-            super::xr_res((self.start_eye_tracking)(self.session.as_raw()))?;
-            super::xr_res((self.set_tracking_mode)(
-                self.session.as_raw(),
-                TRACKING_MODE_FACE_BIT,
-            ))
-        }
-    }
-
-    pub fn stop_face_tracking(&self) -> xr::Result<()> {
+    fn stop_face_tracking(&self) -> xr::Result<()> {
         unsafe {
             super::xr_res((self.stop_eye_tracking)(
                 self.session.as_raw(),

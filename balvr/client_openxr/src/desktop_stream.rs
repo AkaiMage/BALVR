@@ -547,10 +547,24 @@ fn ladder_step(ladder: &[u32], value: f32) -> u32 {
         .unwrap_or(ladder[ladder.len() - 1])
 }
 
+#[derive(Clone, Copy)]
+enum StepState {
+    Steady(u32),
+    CoolingDown { step: u32, since: Instant },
+}
+
+impl StepState {
+    fn step(self) -> u32 {
+        match self {
+            Self::Steady(step) | Self::CoolingDown { step, .. } => step,
+        }
+    }
+}
+
 /// Each item's step on a ladder, with when it first could have dropped one.
 struct DetailSteps<K = StreamSourceId> {
     ladder: &'static [u32],
-    steps: HashMap<K, (u32, Option<Instant>)>,
+    steps: HashMap<K, StepState>,
 }
 
 impl<K: Copy + Eq + std::hash::Hash> DetailSteps<K> {
@@ -572,28 +586,39 @@ impl<K: Copy + Eq + std::hash::Hash> DetailSteps<K> {
             .retain(|key, _| needed.iter().any(|(shown, ..)| shown == key));
         for &(key, pixels, full) in needed {
             let wanted = ladder_step(self.ladder, pixels);
-            let Some((step, lower_since)) = self.steps.get_mut(&key) else {
-                self.steps.insert(key, (wanted, None));
+            let Some(state) = self.steps.get_mut(&key) else {
+                self.steps.insert(key, StepState::Steady(wanted));
                 continue;
             };
-            if wanted > *step {
-                (*step, *lower_since) = (wanted, None);
+            let current = state.step();
+            if wanted > current {
+                *state = StepState::Steady(wanted);
                 changed = true;
                 continue;
             }
             let lower = ladder_step(self.ladder, pixels / DETAIL_DROP_FRACTION);
-            if lower >= *step {
-                *lower_since = None;
+            if lower >= current {
+                *state = StepState::Steady(current);
                 continue;
             }
             let span_lower = ladder_step(self.ladder, full.max(pixels) / DETAIL_DROP_FRACTION);
-            let delay = if span_lower < *step {
+            let delay = if span_lower < current {
                 DETAIL_DROP_DELAY
             } else {
                 GAZE_DETAIL_DROP_DELAY
             };
-            if now - *lower_since.get_or_insert(now) >= delay {
-                (*step, *lower_since) = (lower, None);
+            let since = match *state {
+                StepState::Steady(_) => {
+                    *state = StepState::CoolingDown {
+                        step: current,
+                        since: now,
+                    };
+                    now
+                }
+                StepState::CoolingDown { since, .. } => since,
+            };
+            if now - since >= delay {
+                *state = StepState::Steady(lower);
                 changed = true;
             }
         }
@@ -603,12 +628,12 @@ impl<K: Copy + Eq + std::hash::Hash> DetailSteps<K> {
     fn list(&self) -> Vec<(K, u32)> {
         self.steps
             .iter()
-            .map(|(&key, &(step, _))| (key, step))
+            .map(|(&key, &state)| (key, state.step()))
             .collect()
     }
 
     fn step(&self, key: K) -> Option<u32> {
-        self.steps.get(&key).map(|&(step, _)| step)
+        self.steps.get(&key).map(|state| state.step())
     }
 }
 

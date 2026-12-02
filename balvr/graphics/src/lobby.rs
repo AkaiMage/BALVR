@@ -1503,7 +1503,7 @@ impl LobbyRenderer {
         let empty_vi = vk::PipelineVertexInputStateCreateInfo::default();
         let (quad_layout, quad_pipeline) = create_lobby_pipeline(
             device,
-            core.pipeline_cache,
+            core.pipeline_cache_handle(),
             render_pass,
             &[tex_set_layout],
             QUAD_PUSH_CONSTANTS_SIZE,
@@ -1516,7 +1516,7 @@ impl LobbyRenderer {
         );
         let (line_layout, line_pipeline) = create_lobby_pipeline(
             device,
-            core.pipeline_cache,
+            core.pipeline_cache_handle(),
             render_pass,
             &[],
             LINE_PUSH_CONSTANTS_SIZE,
@@ -1564,7 +1564,7 @@ impl LobbyRenderer {
             .vertex_attribute_descriptions(&mesh_attrs);
         let (mesh_layout, mesh_pipeline) = create_lobby_pipeline(
             device,
-            core.pipeline_cache,
+            core.pipeline_cache_handle(),
             render_pass,
             &[tex_set_layout],
             MESH_PUSH_CONSTANTS_SIZE,

@@ -398,6 +398,13 @@ fn create_color_only_render_pass(device: &ash::Device, format: vk::Format) -> vk
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MipState {
+    SingleLevel,
+    Clean(u32),
+    Dirty(u32),
+}
+
 /// One stream's picture: a Vulkan image the panel pass samples, with a framebuffer to copy decoded
 /// pictures into.
 pub struct DesktopPictureTarget {
@@ -410,8 +417,7 @@ pub struct DesktopPictureTarget {
     framebuffer: vk::Framebuffer,
     format: vk::Format,
     size: UVec2,
-    mip_levels: u32,
-    mips_dirty: Cell<bool>,
+    mips: Cell<MipState>,
 }
 
 impl DesktopPictureTarget {
@@ -473,8 +479,11 @@ impl DesktopPictureTarget {
             framebuffer,
             format: vk_format,
             size,
-            mip_levels: levels,
-            mips_dirty: Cell::new(false),
+            mips: Cell::new(if levels > 1 {
+                MipState::Clean(levels)
+            } else {
+                MipState::SingleLevel
+            }),
         }
     }
 
@@ -493,16 +502,22 @@ impl DesktopPictureTarget {
     }
 
     pub fn mipmapped(&self) -> bool {
-        self.mip_levels > 1
+        !matches!(self.mips.get(), MipState::SingleLevel)
     }
 
     pub fn has_dirty_mipmaps(&self) -> bool {
-        self.mip_levels > 1 && self.mips_dirty.get()
+        matches!(self.mips.get(), MipState::Dirty(_))
+    }
+
+    pub(crate) fn mark_mips_dirty(&self) {
+        if let MipState::Clean(levels) = self.mips.get() {
+            self.mips.set(MipState::Dirty(levels));
+        }
     }
 
     /// Rebuilds the mip chain via hardware `vkCmdBlitImage` when level 0 has been written.
     pub fn ensure_mipmaps(&self) {
-        if self.mip_levels <= 1 || !self.mips_dirty.get() {
+        if !self.has_dirty_mipmaps() {
             return;
         }
         let context = Rc::clone(&self.context);
@@ -512,16 +527,17 @@ impl DesktopPictureTarget {
     }
 
     pub(crate) fn record_ensure_mipmaps(&self, cmd: vk::CommandBuffer) {
-        if self.mip_levels <= 1 || !self.mips_dirty.replace(false) {
+        let MipState::Dirty(levels) = self.mips.get() else {
             return;
-        }
+        };
+        self.mips.set(MipState::Clean(levels));
         unsafe {
             cmd_generate_mipmaps(
                 self.context.ash_device(),
                 cmd,
                 self.image,
                 self.size,
-                self.mip_levels,
+                levels,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
         }
@@ -751,7 +767,11 @@ impl DesktopPictureBlitter {
 
         let pipeline = unsafe {
             device
-                .create_graphics_pipelines(self.context.vk_core().pipeline_cache, &pipe_info, None)
+                .create_graphics_pipelines(
+                    self.context.vk_core().pipeline_cache_handle(),
+                    &pipe_info,
+                    None,
+                )
                 .expect("vkCreateGraphicsPipelines (DesktopPictureBlitter) failed")[0]
         };
         self.pipelines
@@ -996,9 +1016,7 @@ impl DesktopPictureBlitter {
             device.cmd_end_render_pass(cmd);
         }
 
-        if target.mip_levels > 1 {
-            target.mips_dirty.set(true);
-        }
+        target.mark_mips_dirty();
     }
 }
 
@@ -1682,7 +1700,11 @@ impl CrtBaker {
 
         let pipeline = unsafe {
             device
-                .create_graphics_pipelines(self.context.vk_core().pipeline_cache, &pipe_info, None)
+                .create_graphics_pipelines(
+                    self.context.vk_core().pipeline_cache_handle(),
+                    &pipe_info,
+                    None,
+                )
                 .expect("vkCreateGraphicsPipelines (CrtBaker) failed")[0]
         };
         self.pipelines.borrow_mut().insert(target.format, pipeline);
@@ -2660,7 +2682,7 @@ impl PanelGeometry {
 
         let plain_set = build_panel_pipeline_set(
             device,
-            core.pipeline_cache,
+            core.pipeline_cache_handle(),
             color_format,
             depth_format,
             has_stencil,
@@ -2680,7 +2702,7 @@ impl PanelGeometry {
         let fdm_set = core.supports_fragment_density_map.then(|| {
             build_panel_pipeline_set(
                 device,
-                core.pipeline_cache,
+                core.pipeline_cache_handle(),
                 color_format,
                 depth_format,
                 has_stencil,
@@ -2712,9 +2734,8 @@ impl PanelGeometry {
 
         let fdm = match (
             fdm_set,
-            core.supports_app_fdm
-                .then(|| app_fdm_level.filter(|&lvl| lvl > 0))
-                .flatten(),
+            core.app_fdm_texel_size
+                .and_then(|_| app_fdm_level.filter(|&lvl| lvl > 0)),
         ) {
             (Some(pipelines), Some(level)) => PanelFdm::App {
                 pipelines,
@@ -2884,14 +2905,11 @@ impl PanelGeometry {
             }
         }
         let core = self.context.vk_core();
-        let fdm_w = swapchain_size
-            .x
-            .div_ceil(core.fdm_texel_size.width.max(1))
-            .max(1);
-        let fdm_h = swapchain_size
-            .y
-            .div_ceil(core.fdm_texel_size.height.max(1))
-            .max(1);
+        let Some(texel_size) = core.app_fdm_texel_size else {
+            return;
+        };
+        let fdm_w = swapchain_size.x.div_ceil(texel_size.width.max(1)).max(1);
+        let fdm_h = swapchain_size.y.div_ceil(texel_size.height.max(1)).max(1);
         let fdm_size = UVec2::new(fdm_w, fdm_h);
         let images = std::array::from_fn(|_| {
             std::array::from_fn(|_| StagedOptimalFdmImage::new(core, fdm_size))
@@ -4826,7 +4844,7 @@ impl DesktopOverlayRenderer {
 
         let menu_pipeline_resolved = create_overlay_pipeline(
             device,
-            core.pipeline_cache,
+            core.pipeline_cache_handle(),
             render_pass_resolved,
             0,
             menu_pipeline_layout,
@@ -4836,7 +4854,7 @@ impl DesktopOverlayRenderer {
         );
         let menu_pipeline_premul = create_overlay_pipeline(
             device,
-            core.pipeline_cache,
+            core.pipeline_cache_handle(),
             render_pass_premultiplied,
             0,
             menu_pipeline_layout,
@@ -4846,7 +4864,7 @@ impl DesktopOverlayRenderer {
         );
         let label_pipeline_resolved = create_overlay_pipeline(
             device,
-            core.pipeline_cache,
+            core.pipeline_cache_handle(),
             render_pass_resolved,
             0,
             label_pipeline_layout,
@@ -4856,7 +4874,7 @@ impl DesktopOverlayRenderer {
         );
         let label_pipeline_premul = create_overlay_pipeline(
             device,
-            core.pipeline_cache,
+            core.pipeline_cache_handle(),
             render_pass_premultiplied,
             0,
             label_pipeline_layout,
@@ -4866,7 +4884,7 @@ impl DesktopOverlayRenderer {
         );
         let pointer_pipeline = create_overlay_pipeline(
             device,
-            core.pipeline_cache,
+            core.pipeline_cache_handle(),
             render_pass_resolved,
             0,
             pointer_pipeline_layout,
@@ -4876,7 +4894,7 @@ impl DesktopOverlayRenderer {
         );
         let resolve_pipeline = create_overlay_pipeline(
             device,
-            core.pipeline_cache,
+            core.pipeline_cache_handle(),
             render_pass_resolved,
             1,
             resolve_pipeline_layout,
@@ -5085,7 +5103,7 @@ impl DesktopOverlayRenderer {
 
         let old_targets = state.targets.replace(next_targets);
         if !matches!(old_targets, SurfaceTargets::Unbound) {
-            self.context.cmd_ring.borrow().wait_all();
+            self.context.cmd_ring.borrow_mut().wait_all();
             unsafe {
                 old_targets.destroy(device);
             }

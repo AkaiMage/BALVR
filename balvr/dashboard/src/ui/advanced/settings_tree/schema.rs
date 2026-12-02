@@ -97,6 +97,28 @@ impl SelectItem for ChoiceItem {
     }
 }
 
+pub enum LinkBinding {
+    /// Setting applies to both USB and Wi-Fi links.
+    Shared,
+    /// Setting has separate USB and Wi-Fi values; this entry is the USB copy and holds its Wi-Fi twin.
+    Usb { wifi: Box<Entry> },
+    /// Setting is the Wi-Fi twin held inside a `LinkBinding::Usb` entry.
+    Wifi,
+}
+
+impl LinkBinding {
+    pub fn is_per_link(&self) -> bool {
+        !matches!(self, Self::Shared)
+    }
+
+    pub fn wifi(&self) -> Option<&Entry> {
+        match self {
+            Self::Usb { wifi } => Some(wifi),
+            Self::Shared | Self::Wifi => None,
+        }
+    }
+}
+
 pub struct Entry {
     /// Field name, the key in the parent section's JSON object
     pub id: String,
@@ -110,10 +132,7 @@ pub struct Entry {
     /// Lowercase display name, path, help and choice variants, matched by the search box
     pub haystack: String,
     pub node: Node,
-    /// The entry has separate USB and Wi-Fi values. This entry holds the USB ones.
-    pub per_link: bool,
-    /// The same entry over Wi-Fi: this entry's names and flags, the `wireless` copy's node
-    pub wifi: Option<Box<Entry>>,
+    pub link_binding: LinkBinding,
 }
 
 pub fn path_key(path: &[PathSegment]) -> SharedString {
@@ -355,12 +374,14 @@ fn build_entries(path: &[PathSegment], entries: Vec<SchemaEntry<SchemaNode>>) ->
                             content: wifi.content.clone(),
                         },
                     );
-                    wifi.per_link = true;
+                    wifi.link_binding = LinkBinding::Wifi;
                     Box::new(wifi)
                 });
             let mut entry = Entry::build(path, entry);
-            entry.per_link = wifi.is_some();
-            entry.wifi = wifi;
+            entry.link_binding = match wifi {
+                Some(wifi) => LinkBinding::Usb { wifi },
+                None => LinkBinding::Shared,
+            };
             entry
         })
         .collect()
@@ -369,7 +390,7 @@ fn build_entries(path: &[PathSegment], entries: Vec<SchemaEntry<SchemaNode>>) ->
 impl Entry {
     /// The entry as shown while `link` is selected
     pub fn for_link(&self, link: StreamLink) -> &Entry {
-        match (link, &self.wifi) {
+        match (link, self.link_binding.wifi()) {
             (StreamLink::Wifi, Some(wifi)) => wifi,
             _ => self,
         }
@@ -420,8 +441,7 @@ impl Entry {
             real_time: entry.flags.contains("real-time"),
             haystack: haystack.to_lowercase(),
             node,
-            per_link: false,
-            wifi: None,
+            link_binding: LinkBinding::Shared,
         }
     }
 }
@@ -549,15 +569,15 @@ mod tests {
             let section_entries = entries(&section.node);
 
             let wireless = entry(section_entries, WIRELESS);
-            assert!(wireless.hidden && !wireless.per_link);
+            assert!(wireless.hidden && !wireless.link_binding.is_per_link());
             let wireless_entries = entries(&wireless.node);
 
             for usb in section_entries {
                 let namesake = wireless_entries.iter().any(|wifi| wifi.id == usb.id);
-                assert_eq!(usb.per_link, namesake, "{}", usb.node.key);
-                match &usb.wifi {
+                assert_eq!(usb.link_binding.is_per_link(), namesake, "{}", usb.node.key);
+                match usb.link_binding.wifi() {
                     Some(wifi) => {
-                        assert!(wifi.per_link);
+                        assert!(matches!(wifi.link_binding, LinkBinding::Wifi));
                         assert_eq!(
                             wifi.node.key,
                             format!("{}.{WIRELESS}.{}", section.node.key, usb.id)
@@ -586,7 +606,7 @@ mod tests {
                 }
             };
             assert!(
-                constant_default(bitrate.wifi.as_ref().unwrap()) < constant_default(bitrate),
+                constant_default(bitrate.link_binding.wifi().unwrap()) < constant_default(bitrate),
                 "{}",
                 section.node.key
             );

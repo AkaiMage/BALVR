@@ -2,7 +2,9 @@
 
 #include "d3d-render-utils/RenderPipeline.h"
 
+#include <array>
 #include <mutex>
+#include <optional>
 
 class FFR {
 public:
@@ -24,12 +26,14 @@ private:
 
     std::vector<d3d_render_utils::RenderPipeline> mPipelines;
 
+    struct RenderedFrameMeta {
+        uint64_t timestampNs;
+        float shifts[2][2];
+    };
+
     // Written by the compositing thread, read by the encoder thread.
     std::mutex mRenderedMutex;
-    bool mRenderedValid = false;
-    uint64_t mRenderedTimestampNs = 0;
-    float mRenderedShifts[2][2] = {};
+    std::optional<RenderedFrameMeta> mRenderedFrame;
 
-    bool mFovVarsUploaded = false;
-    uint8_t mLastFovVarsBytes[128] = {};
+    std::optional<std::array<uint8_t, 64>> mLastFovVarsBytes;
 };

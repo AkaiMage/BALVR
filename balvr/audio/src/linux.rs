@@ -73,8 +73,6 @@ struct Terminate;
 // fixme: Opening pavucontrol while audio is actively streaming
 //  will cause audio cut out for short time,
 //  possibly related to fast state changes caused by pavucontrol
-static MIC_STREAMING: AtomicBool = AtomicBool::new(false);
-
 pub fn audio_loop(
     is_running: impl Fn() -> bool,
     sender: StreamSender<()>,
@@ -83,7 +81,7 @@ pub fn audio_loop(
     mic_info: Option<(AudioInfo, AudioBufferingConfig)>,
 ) {
     let sample_queue = Arc::new(Mutex::new(VecDeque::new()));
-    MIC_STREAMING.store(false, Ordering::Relaxed);
+    let mic_streaming = Arc::new(AtomicBool::new(false));
 
     let (pw_sender, pw_receiver) = pipewire::channel::channel();
 
@@ -94,11 +92,18 @@ pub fn audio_loop(
 
     let pw_thread = thread::spawn({
         let sample_queue = sample_queue.clone();
+        let mic_streaming = Arc::clone(&mic_streaming);
         let mic_info = mic_info.as_ref().map(|(info, _)| *info);
 
         move || {
-            if let Err(e) = pw_main_loop(pw_receiver, sender, speaker_info, sample_queue, mic_info)
-            {
+            if let Err(e) = pw_main_loop(
+                pw_receiver,
+                sender,
+                speaker_info,
+                sample_queue,
+                mic_info,
+                mic_streaming,
+            ) {
                 error!("Unhandled pipewire audio device error, please report it on GitHub: {e}");
             }
             debug!("Pipewire audio loop exiting");
@@ -113,7 +118,7 @@ pub fn audio_loop(
             let average_buffer_frames_count = rate * buffering.average_buffering_ms as usize / 1000;
 
             if let Err(e) = crate::receive_samples_loop(
-                || is_running() && MIC_STREAMING.load(Ordering::Relaxed),
+                || is_running() && mic_streaming.load(Ordering::Relaxed),
                 receiver,
                 sample_queue.clone(),
                 mic_info.channel_count as usize,
@@ -154,6 +159,7 @@ fn pw_main_loop(
     speaker_info: Option<AudioInfo>,
     sample_queue: Arc<Mutex<VecDeque<f32>>>,
     mic_info: Option<AudioInfo>,
+    mic_streaming: Arc<AtomicBool>,
 ) -> Result<(), pipewire::Error> {
     debug!("Starting pipewire thread");
     let mainloop = MainLoopRc::new(None)?;
@@ -185,6 +191,7 @@ fn pw_main_loop(
             sample_queue,
             info.sample_rate,
             info.channel_count,
+            mic_streaming,
         )?)
     } else {
         None
@@ -266,6 +273,7 @@ fn create_mic_stream(
     sample_queue: Arc<Mutex<VecDeque<f32>>>,
     sample_rate: u32,
     channel_count: u32,
+    mic_streaming: Arc<AtomicBool>,
 ) -> Result<(StreamRc, StreamListener<f32>), pipewire::Error> {
     let stream = StreamRc::new(
         pw_core.clone(),
@@ -284,7 +292,7 @@ fn create_mic_stream(
     let listener: StreamListener<f32> = stream
         .add_local_listener()
         .state_changed(move |_, _, _, new_state| {
-            MIC_STREAMING.store(new_state == StreamState::Streaming, Ordering::Relaxed);
+            mic_streaming.store(new_state == StreamState::Streaming, Ordering::Relaxed);
         })
         .process(move |stream, _| {
             fill_pw_buf(

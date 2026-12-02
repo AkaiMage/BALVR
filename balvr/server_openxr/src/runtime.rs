@@ -61,17 +61,54 @@ enum SpaceKind {
     Action { action: u64, subaction: u64 },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionType {
+    BooleanInput,
+    FloatInput,
+    Vector2fInput,
+    PoseInput,
+    VibrationOutput,
+    Other(i32),
+}
+
+impl ActionType {
+    fn from_raw(raw: i32) -> Self {
+        match raw {
+            1 => Self::BooleanInput,
+            2 => Self::FloatInput,
+            3 => Self::Vector2fInput,
+            4 => Self::PoseInput,
+            100 => Self::VibrationOutput,
+            other => Self::Other(other),
+        }
+    }
+}
+
 struct ActionRec {
     action_set: u64,
-    #[allow(dead_code)]
-    action_type: i32,
+    action_type: ActionType,
     #[allow(dead_code)]
     subaction_paths: Vec<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandSide {
+    Left,
+    Right,
+}
+
+impl HandSide {
+    fn from_raw(raw: i32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Left),
+            2 => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
 struct HandTrackerRec {
-    /// 1 = left (`XR_HAND_LEFT_EXT`), 2 = right (`XR_HAND_RIGHT_EXT`).
-    hand: i32,
+    hand: HandSide,
 }
 
 struct Binding {
@@ -1543,13 +1580,8 @@ impl Runtime {
         for &(action, subaction) in &keys {
             let mut active = false;
             let (x, y) = if self.is_action_set_active(action, subaction) {
-                let action_type = self
-                    .actions
-                    .get(&action)
-                    .map(|a| a.action_type)
-                    .unwrap_or(0);
-                // 3 = XR_ACTION_TYPE_VECTOR2F_INPUT
-                if action_type == 3 {
+                let action_type = self.actions.get(&action).map(|a| a.action_type);
+                if action_type == Some(ActionType::Vector2fInput) {
                     let mut best = (0.0f32, 0.0f32);
                     let mut best_len2 = -1.0f32;
                     for binding in self.active_bindings(action, subaction) {
@@ -1572,9 +1604,9 @@ impl Runtime {
                         }
                     }
                     if active {
-                        // 1 = XR_ACTION_TYPE_BOOLEAN_INPUT: quantize before change detection so
-                        // sub-threshold analog jitter never flips `changed_since_last_sync`.
-                        if action_type == 1 {
+                        // Quantize boolean inputs before change detection so sub-threshold analog
+                        // jitter never flips `changed_since_last_sync`.
+                        if action_type == Some(ActionType::BooleanInput) {
                             (if max_val > 0.5 { 1.0 } else { 0.0 }, 0.0)
                         } else {
                             (max_val, 0.0)
@@ -3233,7 +3265,7 @@ unsafe extern "system" fn xr_create_action(
             id,
             ActionRec {
                 action_set: set_id,
-                action_type: info.action_type,
+                action_type: ActionType::from_raw(info.action_type),
                 subaction_paths,
             },
         );
@@ -3870,7 +3902,10 @@ unsafe extern "system" fn xr_create_hand_tracker_ext(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let info = unsafe { &*info };
-    if (info.hand != 1 && info.hand != 2) || info.hand_joint_set != 0 {
+    let Some(hand) = HandSide::from_raw(info.hand) else {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    };
+    if info.hand_joint_set != 0 {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let result = with_runtime(|runtime| {
@@ -3878,9 +3913,7 @@ unsafe extern "system" fn xr_create_hand_tracker_ext(
             return Err(xr::Result::ERROR_FUNCTION_UNSUPPORTED);
         }
         let id = runtime.alloc_id();
-        runtime
-            .hand_trackers
-            .insert(id, HandTrackerRec { hand: info.hand });
+        runtime.hand_trackers.insert(id, HandTrackerRec { hand });
         Ok(id)
     })
     .and_then(|r| r);
@@ -3928,10 +3961,9 @@ unsafe extern "system" fn xr_locate_hand_joints_ext(
             return Err(xr::Result::ERROR_HANDLE_INVALID);
         };
         let base = runtime.space_in_stage(locate_info.base_space.into_raw(), locate_info.time)?;
-        let skeleton = if rec.hand == 2 {
-            runtime.right_skeleton
-        } else {
-            runtime.left_skeleton
+        let skeleton = match rec.hand {
+            HandSide::Left => runtime.left_skeleton,
+            HandSide::Right => runtime.right_skeleton,
         };
         Ok((base, skeleton))
     })

@@ -212,7 +212,7 @@ impl SettingsTree {
                 continue;
             }
             // The Wi-Fi variant sits under the hidden `wireless` section, not beside the entry
-            let (entry, value) = match (self.link, entry.wifi.as_deref()) {
+            let (entry, value) = match (self.link, entry.link_binding.wifi()) {
                 (StreamLink::Wifi, Some(wifi)) => {
                     (wifi, lookup(&json, &wifi.node.path).unwrap_or(&NULL))
                 }
@@ -279,7 +279,7 @@ impl SettingsTree {
                         .tooltip(tooltip(help)),
                 )
             })
-            .when(entry.per_link, |this| {
+            .when(entry.link_binding.is_per_link(), |this| {
                 let link = self.link;
                 this.child(
                     div()

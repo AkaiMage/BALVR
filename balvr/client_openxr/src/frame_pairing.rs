@@ -2,10 +2,24 @@ use balvr_graphics::DecodedFrame;
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
+pub(super) enum StereoFrames {
+    SideBySide(DecodedFrame),
+    PerEye([DecodedFrame; 2]),
+}
+
+impl StereoFrames {
+    pub fn into_array_and_per_eye(self) -> ([Option<DecodedFrame>; 2], bool) {
+        match self {
+            Self::SideBySide(frame) => ([Some(frame), None], false),
+            Self::PerEye([left, right]) => ([Some(left), Some(right)], true),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct FrameUpdate {
     pub timestamp: Duration,
-    pub frames: [Option<DecodedFrame>; 2],
-    pub per_eye: bool,
+    pub frames: StereoFrames,
 }
 
 #[derive(Clone, Debug)]
@@ -106,21 +120,19 @@ impl StereoFrameGate {
     }
 
     pub fn ready(&self) -> Option<FrameUpdate> {
-        let per_eye = self.per_eye();
         let left = self.pending[0].as_ref()?;
-        let right = if per_eye {
+        let frames = if self.per_eye() {
             let right = self.pending[1].as_ref()?;
             if left.timestamp != right.timestamp {
                 return None;
             }
-            Some(right.frame.clone())
+            StereoFrames::PerEye([left.frame.clone(), right.frame.clone()])
         } else {
-            None
+            StereoFrames::SideBySide(left.frame.clone())
         };
         Some(FrameUpdate {
             timestamp: left.timestamp,
-            frames: [Some(left.frame.clone()), right],
-            per_eye,
+            frames,
         })
     }
 
@@ -225,14 +237,10 @@ mod tests {
     }
 
     fn ptrs(update: &FrameUpdate) -> [*mut std::ffi::c_void; 2] {
-        [
-            update.frames[0]
-                .as_ref()
-                .map_or(std::ptr::null_mut(), DecodedFrame::as_ptr),
-            update.frames[1]
-                .as_ref()
-                .map_or(std::ptr::null_mut(), DecodedFrame::as_ptr),
-        ]
+        match &update.frames {
+            StereoFrames::SideBySide(frame) => [frame.as_ptr(), std::ptr::null_mut()],
+            StereoFrames::PerEye([left, right]) => [left.as_ptr(), right.as_ptr()],
+        }
     }
 
     #[test]
@@ -310,7 +318,7 @@ mod tests {
         assert!(gate.ready().is_none());
         gate.use_side_by_side();
         let frame = gate.ready().unwrap();
-        assert!(!frame.per_eye);
+        assert!(matches!(frame.frames, StereoFrames::SideBySide(_)));
         assert_eq!(ptrs(&frame), [buffer(10).as_ptr(), std::ptr::null_mut()]);
         assert!(!gate.needs_frame(1));
         gate.commit();

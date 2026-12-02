@@ -673,20 +673,18 @@ impl DirectStreamBackend {
             && swapchain_images
                 .iter()
                 .any(|eye| eye.iter().any(|img| img.foveation_image != 0));
-        let use_app_fdm_level = if !has_runtime_fdm && core.supports_app_fdm {
-            app_fdm_level.filter(|&lvl| lvl > 0)
+        let use_app_fdm = if !has_runtime_fdm {
+            core.app_fdm_texel_size
+                .zip(app_fdm_level.filter(|&lvl| lvl > 0))
         } else {
             None
         };
+        let use_app_fdm_level = use_app_fdm.map(|(_, lvl)| lvl);
 
         let mut app_fdm_images: Option<[[StagedOptimalFdmImage; FRAME_RING]; 2]> =
-            use_app_fdm_level.map(|_| {
-                let fdm_w = target_view_resolution
-                    .x
-                    .div_ceil(core.fdm_texel_size.width.max(1));
-                let fdm_h = target_view_resolution
-                    .y
-                    .div_ceil(core.fdm_texel_size.height.max(1));
+            use_app_fdm.map(|(texel_size, _)| {
+                let fdm_w = target_view_resolution.x.div_ceil(texel_size.width.max(1));
+                let fdm_h = target_view_resolution.y.div_ceil(texel_size.height.max(1));
                 let size = UVec2::new(fdm_w.max(1), fdm_h.max(1));
                 let imgs: [[StagedOptimalFdmImage; FRAME_RING]; 2] = std::array::from_fn(|_| {
                     std::array::from_fn(|_| StagedOptimalFdmImage::new(core, size))
@@ -1223,7 +1221,11 @@ impl DirectStreamBackend {
 
         let pipeline = unsafe {
             device
-                .create_graphics_pipelines(self.context.vk_core().pipeline_cache, &pipe_info, None)
+                .create_graphics_pipelines(
+                    self.context.vk_core().pipeline_cache_handle(),
+                    &pipe_info,
+                    None,
+                )
                 .expect("vkCreateGraphicsPipelines (DirectStreamBackend main) failed")[0]
         };
 
@@ -1348,7 +1350,11 @@ impl DirectStreamBackend {
 
         let pipeline = unsafe {
             device
-                .create_graphics_pipelines(self.context.vk_core().pipeline_cache, &pipe_info, None)
+                .create_graphics_pipelines(
+                    self.context.vk_core().pipeline_cache_handle(),
+                    &pipe_info,
+                    None,
+                )
                 .expect("vkCreateGraphicsPipelines (DirectStreamBackend inset) failed")[0]
         };
 
@@ -3074,7 +3080,7 @@ impl StagedStreamBackend {
             .subpass(0)];
         let pipeline = unsafe {
             device
-                .create_graphics_pipelines(core.pipeline_cache, &pipe_info, None)
+                .create_graphics_pipelines(core.pipeline_cache_handle(), &pipe_info, None)
                 .expect("vkCreateGraphicsPipelines (staged stream) failed")[0]
         };
 

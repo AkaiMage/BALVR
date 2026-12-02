@@ -2590,10 +2590,25 @@ fn connection_pipeline(
     let control_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
 
-        let mut vr_input = match &negotiated {
+        enum ControlSessionInit {
+            Desktop,
+            Vr {
+                input: VrInput,
+                overlay_init: balvr_packets::overlay_ipc::OverlayServerInit,
+            },
+        }
+        enum ControlSessionMode {
+            Desktop,
+            Vr {
+                input: VrInput,
+                overlay_bridge: crate::overlay_bridge::OverlayBridge,
+            },
+        }
+
+        let session_init = match &negotiated {
             Negotiated::Vr { settings, .. } => {
                 let controllers_config = settings.headset.controllers.as_option();
-                Some(VrInput {
+                let input = VrInput {
                     tracking_ref_only: settings.headset.tracking_ref_only,
                     button_mapping_manager: controllers_config.map(|config| {
                         if let Some(mappings) = &config.button_mappings {
@@ -2611,42 +2626,41 @@ fn connection_pipeline(
                     }),
                     controllers_emulation_mode: controllers_config
                         .map(|config| config.emulation_mode.clone()),
-                })
+                };
+                let desktop_settings = session_manager_lock
+                    .desktop_settings()
+                    .clone()
+                    .for_link(StreamLink::from_wired(wired));
+                let (_, desktop_cfg) = desktop::negotiate(
+                    &desktop_settings.picture,
+                    &streaming_caps,
+                    game_audio_sample_rate,
+                    wired,
+                );
+                let overlay_init = balvr_packets::overlay_ipc::OverlayServerInit {
+                    refresh_rate: desktop_cfg.refresh_rate.min(30.0),
+                    codec: desktop_cfg.codec,
+                    h264_profile: desktop_cfg.h264_profile,
+                    use_10bit_encoder: desktop_cfg.use_10bit_encoder,
+                    encoding_gamma: desktop_cfg.encoding_gamma,
+                    enable_hdr: desktop_cfg.enable_hdr,
+                    wired,
+                    total_bitrate_bps: if wired { 25_000_000 } else { 18_000_000 },
+                    decoder_limits: desktop_cfg.decoder_limits.map(|l| {
+                        balvr_packets::overlay_ipc::OverlayDecoderLimits {
+                            max_level: l.max_level,
+                            high_tier: l.high_tier,
+                            max_bitrate_bps: l.max_bitrate_bps,
+                            max_per_eye_total_bitrate_bps: l.max_per_eye_total_bitrate_bps,
+                        }
+                    }),
+                };
+                ControlSessionInit::Vr {
+                    input,
+                    overlay_init,
+                }
             }
-            Negotiated::Desktop { .. } => None,
-        };
-
-        let overlay_init = if !desktop_session {
-            let desktop_settings = session_manager_lock
-                .desktop_settings()
-                .clone()
-                .for_link(StreamLink::from_wired(wired));
-            let (_, desktop_cfg) = desktop::negotiate(
-                &desktop_settings.picture,
-                &streaming_caps,
-                game_audio_sample_rate,
-                wired,
-            );
-            Some(balvr_packets::overlay_ipc::OverlayServerInit {
-                refresh_rate: desktop_cfg.refresh_rate.min(30.0),
-                codec: desktop_cfg.codec,
-                h264_profile: desktop_cfg.h264_profile,
-                use_10bit_encoder: desktop_cfg.use_10bit_encoder,
-                encoding_gamma: desktop_cfg.encoding_gamma,
-                enable_hdr: desktop_cfg.enable_hdr,
-                wired,
-                total_bitrate_bps: if wired { 25_000_000 } else { 18_000_000 },
-                decoder_limits: desktop_cfg.decoder_limits.map(|l| {
-                    balvr_packets::overlay_ipc::OverlayDecoderLimits {
-                        max_level: l.max_level,
-                        high_tier: l.high_tier,
-                        max_bitrate_bps: l.max_bitrate_bps,
-                        max_per_eye_total_bitrate_bps: l.max_per_eye_total_bitrate_bps,
-                    }
-                }),
-            })
-        } else {
-            None
+            Negotiated::Desktop { .. } => ControlSessionInit::Desktop,
         };
 
         let disconnect_notif = Arc::clone(&disconnect_notif);
@@ -2654,8 +2668,19 @@ fn connection_pipeline(
         let client_hostname = client_hostname.clone();
         let streaming = Arc::clone(&streaming);
         move || {
-            let mut overlay_bridge = overlay_init
-                .map(|init| crate::overlay_bridge::OverlayBridge::new(Arc::clone(&ctx), init));
+            let mut mode = match session_init {
+                ControlSessionInit::Desktop => ControlSessionMode::Desktop,
+                ControlSessionInit::Vr {
+                    input,
+                    overlay_init,
+                } => ControlSessionMode::Vr {
+                    input,
+                    overlay_bridge: crate::overlay_bridge::OverlayBridge::new(
+                        Arc::clone(&ctx),
+                        overlay_init,
+                    ),
+                },
+            };
             let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
             while is_streaming_flag(&streaming) {
                 let packet = match control_receiver.recv(STREAMING_RECV_TIMEOUT) {
@@ -2676,7 +2701,9 @@ fn connection_pipeline(
 
                 match packet {
                     ClientControlPacket::PlayspaceSync(packet) => {
-                        if vr_input.as_ref().is_some_and(|vr| !vr.tracking_ref_only) {
+                        if let ControlSessionMode::Vr { input, .. } = &mode
+                            && !input.tracking_ref_only
+                        {
                             let session_manager_lock = SESSION_MANAGER.read();
                             let config = &session_manager_lock.settings().headset;
                             let origin = {
@@ -2702,24 +2729,27 @@ fn connection_pipeline(
                         }
                     }
                     ClientControlPacket::RequestIdr => {
-                        if desktop_session {
-                            ctx.desktop_control.lock().send_decoder_configs();
-                        } else {
-                            if let Some(config) = ctx.decoder_config.lock().clone() {
-                                control_sender
-                                    .lock()
-                                    .send(&ServerControlPacket::DecoderConfig(config))
-                                    .ok();
+                        match &mode {
+                            ControlSessionMode::Desktop => {
+                                ctx.desktop_control.lock().send_decoder_configs();
                             }
-                            let session_manager_lock = SESSION_MANAGER.read();
-                            ctx.bitrate_manager.lock().report_decoder_saturation(
-                                &crate::bitrate_config(&session_manager_lock).mode,
-                            );
+                            ControlSessionMode::Vr { .. } => {
+                                if let Some(config) = ctx.decoder_config.lock().clone() {
+                                    control_sender
+                                        .lock()
+                                        .send(&ServerControlPacket::DecoderConfig(config))
+                                        .ok();
+                                }
+                                let session_manager_lock = SESSION_MANAGER.read();
+                                ctx.bitrate_manager.lock().report_decoder_saturation(
+                                    &crate::bitrate_config(&session_manager_lock).mode,
+                                );
+                            }
                         }
                         ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
                     }
                     ClientControlPacket::LocalViewParams(params) => {
-                        if vr_input.is_some() {
+                        if matches!(mode, ControlSessionMode::Vr { .. }) {
                             ctx.events_sender
                                 .send(ServerCoreEvent::LocalViewParams(params))
                                 .ok();
@@ -2757,9 +2787,8 @@ fn connection_pipeline(
                             ));
                         }
 
-                        if let Some(manager) = vr_input
-                            .as_mut()
-                            .and_then(|vr| vr.button_mapping_manager.as_mut())
+                        if let ControlSessionMode::Vr { input, .. } = &mut mode
+                            && let Some(manager) = input.button_mapping_manager.as_mut()
                         {
                             let button_entries = entries
                                 .iter()
@@ -2771,17 +2800,17 @@ fn connection_pipeline(
                                     .send(ServerCoreEvent::Buttons(button_entries))
                                     .ok();
                             }
-                        };
+                        }
                     }
                     ClientControlPacket::ActiveInteractionProfile { input_ids, .. } => {
-                        if let Some(vr_input) = &mut vr_input {
-                            vr_input.button_mapping_manager = if let Switch::Enabled(config) =
+                        if let ControlSessionMode::Vr { input, .. } = &mut mode {
+                            input.button_mapping_manager = if let Switch::Enabled(config) =
                                 &SESSION_MANAGER.read().settings().headset.controllers
                             {
                                 if let Some(mappings) = &config.button_mappings {
                                     Some(ButtonMappingManager::new_manual(mappings))
                                 } else {
-                                    vr_input.controllers_emulation_mode.as_ref().map(
+                                    input.controllers_emulation_mode.as_ref().map(
                                         |emulation_mode| {
                                             ButtonMappingManager::new_automatic(
                                                 &input_ids,
@@ -2807,20 +2836,24 @@ fn connection_pipeline(
                     }
                     ClientControlPacket::Reserved(message) => {
                         if message == balvr_packets::VIDEO_RESUME_SIGNAL {
-                            if desktop_session {
-                                ctx.desktop_control.lock().send_decoder_configs();
-                            } else {
-                                if let Some(config) = ctx.decoder_config.lock().clone() {
-                                    control_sender
-                                        .lock()
-                                        .send(&ServerControlPacket::DecoderConfig(config))
-                                        .ok();
+                            match &mode {
+                                ControlSessionMode::Desktop => {
+                                    ctx.desktop_control.lock().send_decoder_configs();
                                 }
-                                ctx.bitrate_manager.lock().on_video_resume();
+                                ControlSessionMode::Vr { .. } => {
+                                    if let Some(config) = ctx.decoder_config.lock().clone() {
+                                        control_sender
+                                            .lock()
+                                            .send(&ServerControlPacket::DecoderConfig(config))
+                                            .ok();
+                                    }
+                                    ctx.bitrate_manager.lock().on_video_resume();
+                                }
                             }
                             ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
                         } else if message == balvr_packets::CAPTURE_RECENTER_SIGNAL
-                            && vr_input.as_ref().is_some_and(|vr| !vr.tracking_ref_only)
+                            && let ControlSessionMode::Vr { input, .. } = &mode
+                            && !input.tracking_ref_only
                         {
                             let session_manager_lock = SESSION_MANAGER.read();
                             let config = &session_manager_lock.settings().headset;
@@ -2834,153 +2867,164 @@ fn connection_pipeline(
                         }
                     }
                     ClientControlPacket::ReservedBuffer(_) => (),
-                    ClientControlPacket::DesktopPointer(pointer) => {
-                        if desktop_session {
+                    ClientControlPacket::DesktopPointer(pointer) => match &mut mode {
+                        ControlSessionMode::Desktop => {
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopPointer(pointer))
                                 .ok();
-                        } else if let Some(bridge) = &mut overlay_bridge {
-                            bridge.send(
+                        }
+                        ControlSessionMode::Vr { overlay_bridge, .. } => {
+                            overlay_bridge.send(
                                 &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopPointer(
                                     pointer,
                                 ),
                             );
                         }
-                    }
-                    ClientControlPacket::DesktopScroll(scroll) => {
-                        if desktop_session {
+                    },
+                    ClientControlPacket::DesktopScroll(scroll) => match &mut mode {
+                        ControlSessionMode::Desktop => {
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopScroll(scroll))
                                 .ok();
-                        } else if let Some(bridge) = &mut overlay_bridge {
-                            bridge.send(
+                        }
+                        ControlSessionMode::Vr { overlay_bridge, .. } => {
+                            overlay_bridge.send(
                                 &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopScroll(
                                     scroll,
                                 ),
                             );
                         }
-                    }
-                    ClientControlPacket::DesktopCursor(cursor) => {
-                        if desktop_session {
+                    },
+                    ClientControlPacket::DesktopCursor(cursor) => match &mut mode {
+                        ControlSessionMode::Desktop => {
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopCursor(cursor))
                                 .ok();
-                        } else if let Some(bridge) = &mut overlay_bridge {
-                            bridge.send(
+                        }
+                        ControlSessionMode::Vr { overlay_bridge, .. } => {
+                            overlay_bridge.send(
                                 &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopCursor(
                                     cursor,
                                 ),
                             );
                         }
-                    }
-                    ClientControlPacket::DesktopSelect(select) => {
-                        if desktop_session {
+                    },
+                    ClientControlPacket::DesktopSelect(select) => match &mut mode {
+                        ControlSessionMode::Desktop => {
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopSelect(select))
                                 .ok();
-                        } else if let Some(bridge) = &mut overlay_bridge {
-                            bridge.send(
+                        }
+                        ControlSessionMode::Vr { overlay_bridge, .. } => {
+                            overlay_bridge.send(
                                 &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopSelect(
                                     select,
                                 ),
                             );
                         }
-                    }
-                    ClientControlPacket::DesktopLook(source) => {
-                        if desktop_session {
+                    },
+                    ClientControlPacket::DesktopLook(source) => match &mut mode {
+                        ControlSessionMode::Desktop => {
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopLook(source))
                                 .ok();
-                        } else if let Some(bridge) = &mut overlay_bridge {
-                            bridge.send(
+                        }
+                        ControlSessionMode::Vr { overlay_bridge, .. } => {
+                            overlay_bridge.send(
                                 &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopLook(
                                     source,
                                 ),
                             );
                         }
-                    }
-                    ClientControlPacket::DesktopRequestIdr(stream) => {
-                        if desktop_session {
+                    },
+                    ClientControlPacket::DesktopRequestIdr(stream) => match &mut mode {
+                        ControlSessionMode::Desktop => {
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopRequestIdr(stream))
                                 .ok();
-                        } else if let Some(bridge) = &mut overlay_bridge {
-                            bridge.send(
+                        }
+                        ControlSessionMode::Vr { overlay_bridge, .. } => {
+                            overlay_bridge.send(
                                 &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopRequestIdr(
                                     stream,
                                 ),
                             );
                         }
-                    }
-                    ClientControlPacket::DesktopClosePanel(panel) => {
-                        if desktop_session {
+                    },
+                    ClientControlPacket::DesktopClosePanel(panel) => match &mut mode {
+                        ControlSessionMode::Desktop => {
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopClosePanel(panel))
                                 .ok();
-                        } else if let Some(bridge) = &mut overlay_bridge {
-                            bridge.send(
+                        }
+                        ControlSessionMode::Vr { overlay_bridge, .. } => {
+                            overlay_bridge.send(
                                 &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopClosePanel(
                                     panel,
                                 ),
                             );
                         }
-                    }
-                    ClientControlPacket::DesktopDetail(detail) => {
-                        if desktop_session {
+                    },
+                    ClientControlPacket::DesktopDetail(detail) => match &mut mode {
+                        ControlSessionMode::Desktop => {
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopDetail(detail))
                                 .ok();
-                        } else if let Some(bridge) = &mut overlay_bridge {
-                            bridge.send(
+                        }
+                        ControlSessionMode::Vr { overlay_bridge, .. } => {
+                            overlay_bridge.send(
                                 &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopDetail(
                                     detail,
                                 ),
                             );
                         }
-                    }
-                    ClientControlPacket::DesktopGaze(gaze) => {
-                        if desktop_session {
+                    },
+                    ClientControlPacket::DesktopGaze(gaze) => match &mut mode {
+                        ControlSessionMode::Desktop => {
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopGaze(gaze))
                                 .ok();
-                        } else if let Some(bridge) = &mut overlay_bridge {
-                            bridge.send(
+                        }
+                        ControlSessionMode::Vr { overlay_bridge, .. } => {
+                            overlay_bridge.send(
                                 &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopGaze(
                                     gaze,
                                 ),
                             );
                         }
-                    }
-                    ClientControlPacket::DesktopPlayer(control) => {
-                        if desktop_session {
+                    },
+                    ClientControlPacket::DesktopPlayer(control) => match &mut mode {
+                        ControlSessionMode::Desktop => {
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopPlayer(control))
                                 .ok();
-                        } else if let Some(bridge) = &mut overlay_bridge {
-                            bridge.send(
+                        }
+                        ControlSessionMode::Vr { overlay_bridge, .. } => {
+                            overlay_bridge.send(
                                 &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopPlayer(
                                     control,
                                 ),
                             );
                         }
-                    }
-                    ClientControlPacket::DesktopKey(key) => {
-                        if desktop_session {
+                    },
+                    ClientControlPacket::DesktopKey(key) => match &mut mode {
+                        ControlSessionMode::Desktop => {
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopKey(key))
                                 .ok();
-                        } else if let Some(bridge) = &mut overlay_bridge {
-                            bridge.send(
+                        }
+                        ControlSessionMode::Vr { overlay_bridge, .. } => {
+                            overlay_bridge.send(
                                 &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopKey(key),
                             );
                         }
-                    }
+                    },
                     ClientControlPacket::DesktopOverlayActive(active) => {
-                        if !desktop_session && let Some(bridge) = &mut overlay_bridge {
-                            bridge.set_active(active);
+                        if let ControlSessionMode::Vr { overlay_bridge, .. } = &mut mode {
+                            overlay_bridge.set_active(active);
                             if !active {
                                 crate::clear_pc_composite_state();
-                                bridge.send(
+                                overlay_bridge.send(
                                     &balvr_packets::overlay_ipc::OverlayIpcFromServer::SetPcCompositeSources(
                                         Vec::new(),
                                     ),
@@ -2989,16 +3033,16 @@ fn connection_pipeline(
                         }
                     }
                     ClientControlPacket::VrOcclusionMask(quads) => {
-                        crate::set_vr_occlusion_quads(if desktop_session {
-                            Vec::new()
-                        } else {
-                            quads
+                        crate::set_vr_occlusion_quads(match &mode {
+                            ControlSessionMode::Desktop => Vec::new(),
+                            ControlSessionMode::Vr { .. } => quads,
                         });
                     }
-                    ClientControlPacket::VrPcOverlayPanels(panels) => {
-                        if desktop_session {
+                    ClientControlPacket::VrPcOverlayPanels(panels) => match &mut mode {
+                        ControlSessionMode::Desktop => {
                             crate::clear_pc_composite_state();
-                        } else {
+                        }
+                        ControlSessionMode::Vr { overlay_bridge, .. } => {
                             let mut unique_sources = Vec::new();
                             for p in &panels {
                                 if !unique_sources.contains(&p.source) {
@@ -3009,15 +3053,15 @@ fn connection_pipeline(
                                 panels,
                                 unique_sources.clone(),
                             );
-                            if sources_changed && let Some(bridge) = &mut overlay_bridge {
-                                bridge.send(
+                            if sources_changed {
+                                overlay_bridge.send(
                                     &balvr_packets::overlay_ipc::OverlayIpcFromServer::SetPcCompositeSources(
                                         unique_sources,
                                     ),
                                 );
                             }
                         }
-                    }
+                    },
                 }
 
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;

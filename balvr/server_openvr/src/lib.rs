@@ -115,9 +115,61 @@ static DYNAMIC_PARAMS: Mutex<DynamicParamDelivery> = Mutex::new(DynamicParamDeli
 static HEAD_POSE_QUEUE: Mutex<VecDeque<(Duration, Pose)>> = Mutex::new(VecDeque::new());
 static FOVEATION_CENTER_QUEUE: Mutex<VecDeque<(Duration, [[f32; 2]; 2])>> =
     Mutex::new(VecDeque::new());
-static TRANSPORT_TOE_QUEUE: Mutex<VecDeque<(Duration, f32)>> = Mutex::new(VecDeque::new());
-static HAS_ACTIVE_TRANSPORT_TOE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+struct TransportToeHistory {
+    queue: Mutex<VecDeque<(Duration, f32)>>,
+    has_active: std::sync::atomic::AtomicBool,
+}
+
+impl TransportToeHistory {
+    const fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            has_active: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn clear(&self) {
+        let mut queue = self.queue.lock();
+        queue.clear();
+        self.has_active
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    fn record(&self, timestamp: Duration, toe_k: f32) {
+        let clamped = toe_k.clamp(0.0, 1.0);
+        if clamped <= 1e-4 && !self.has_active.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut queue = self.queue.lock();
+        if clamped > 1e-4 {
+            self.has_active
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        queue.push_back((timestamp, clamped));
+        while queue.len() > FOVEATION_CENTER_HISTORY_CAPACITY {
+            queue.pop_front();
+        }
+        if clamped <= 1e-4 && queue.iter().all(|(_, k)| *k <= 1e-4) {
+            queue.clear();
+            self.has_active
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn lookup(&self, timestamp: Duration) -> f32 {
+        if !self.has_active.load(std::sync::atomic::Ordering::Acquire) {
+            return 0.0;
+        }
+        self.queue
+            .lock()
+            .iter()
+            .rev()
+            .find(|(ts, _)| *ts == timestamp)
+            .map_or(0.0, |(_, k)| *k)
+    }
+}
+
+static TRANSPORT_TOE_HISTORY: TransportToeHistory = TransportToeHistory::new();
 static EVENT_LOOP_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static IDLE_INIT_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static FACTORY_INIT_DATA: Mutex<Option<FactoryInitData>> = Mutex::new(None);
@@ -440,8 +492,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 }
                 ServerCoreEvent::ClientConnected(config) => unsafe {
                     FOVEATION_CENTER_QUEUE.lock().clear();
-                    TRANSPORT_TOE_QUEUE.lock().clear();
-                    HAS_ACTIVE_TRANSPORT_TOE.store(false, std::sync::atomic::Ordering::Relaxed);
+                    TRANSPORT_TOE_HISTORY.clear();
                     *DYNAMIC_PARAMS.lock() = DynamicParamDelivery::Idle;
                     let eye_tracked_foveation = config
                         .foveated_encoding
@@ -493,8 +544,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     openxr_session::clear_bitrate();
                     DeinitializeStreaming();
                     FOVEATION_CENTER_QUEUE.lock().clear();
-                    TRANSPORT_TOE_QUEUE.lock().clear();
-                    HAS_ACTIVE_TRANSPORT_TOE.store(false, std::sync::atomic::Ordering::Relaxed);
+                    TRANSPORT_TOE_HISTORY.clear();
                 },
                 ServerCoreEvent::StreamSettingsChanged => unsafe {
                     let config = match &*STREAMING_SESSION.lock() {
@@ -1128,22 +1178,7 @@ extern "C" fn get_transport_toe_config(out_strength: *mut f32, out_adaptive: *mu
 
 #[unsafe(export_name = "ReportEncoderTransportToe")]
 extern "C" fn report_encoder_transport_toe(timestamp_ns: u64, toe_k: f32) {
-    let clamped = toe_k.clamp(0.0, 1.0);
-    if clamped <= 1e-4 && !HAS_ACTIVE_TRANSPORT_TOE.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    if clamped > 1e-4 {
-        HAS_ACTIVE_TRANSPORT_TOE.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    let queue_mut = &mut *TRANSPORT_TOE_QUEUE.lock();
-    queue_mut.push_back((Duration::from_nanos(timestamp_ns), clamped));
-    while queue_mut.len() > FOVEATION_CENTER_HISTORY_CAPACITY {
-        queue_mut.pop_front();
-    }
-    if clamped <= 1e-4 && queue_mut.iter().all(|(_, k)| *k <= 1e-4) {
-        queue_mut.clear();
-        HAS_ACTIVE_TRANSPORT_TOE.store(false, std::sync::atomic::Ordering::Relaxed);
-    }
+    TRANSPORT_TOE_HISTORY.record(Duration::from_nanos(timestamp_ns), toe_k);
 }
 
 #[unsafe(export_name = "VideoSend")]
@@ -1165,17 +1200,7 @@ extern "C" fn send_video(
             // We can't submit the frame without its pose
             return;
         };
-        let transport_toe_k = if HAS_ACTIVE_TRANSPORT_TOE.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            TRANSPORT_TOE_QUEUE
-                .lock()
-                .iter()
-                .rev()
-                .find(|(ts, _)| *ts == timestamp)
-                .map_or(0.0, |(_, k)| *k)
-        } else {
-            0.0
-        };
+        let transport_toe_k = TRANSPORT_TOE_HISTORY.lookup(timestamp);
 
         context.send_video_nal(
             timestamp,

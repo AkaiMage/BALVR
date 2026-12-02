@@ -322,19 +322,23 @@ impl StreamBytes {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StreamUsage {
+    bps: f64,
+    fps: f64,
+}
+
 /// Bits and frames per second each stream sent lately, from `StreamBytes` samples.
 pub struct UsageMeter {
     since: Instant,
-    bps: BTreeMap<u8, f64>,
-    fps: BTreeMap<u8, f64>,
+    streams: BTreeMap<u8, StreamUsage>,
 }
 
 impl UsageMeter {
     pub fn new(now: Instant) -> Self {
         Self {
             since: now,
-            bps: BTreeMap::new(),
-            fps: BTreeMap::new(),
+            streams: BTreeMap::new(),
         }
     }
 
@@ -348,24 +352,24 @@ impl UsageMeter {
         if seconds <= 0.0 {
             return;
         }
-        for bps in self.bps.values_mut() {
-            *bps *= 1.0 - USAGE_SMOOTHING;
-        }
-        for fps in self.fps.values_mut() {
-            *fps *= 1.0 - USAGE_SMOOTHING;
+        for usage in self.streams.values_mut() {
+            usage.bps *= 1.0 - USAGE_SMOOTHING;
+            usage.fps *= 1.0 - USAGE_SMOOTHING;
         }
         for (&stream, sent) in sent.iter_mut() {
             let now_bps = sent.bytes as f64 * 8.0 / seconds;
             let now_fps = f64::from(sent.frames) / seconds;
             *sent = Sent::default();
-            self.bps
+            self.streams
                 .entry(stream)
-                .and_modify(|bps| *bps += now_bps * USAGE_SMOOTHING)
-                .or_insert(now_bps);
-            self.fps
-                .entry(stream)
-                .and_modify(|fps| *fps = (*fps + now_fps * USAGE_SMOOTHING).max(now_fps))
-                .or_insert(now_fps);
+                .and_modify(|usage| {
+                    usage.bps += now_bps * USAGE_SMOOTHING;
+                    usage.fps = (usage.fps + now_fps * USAGE_SMOOTHING).max(now_fps);
+                })
+                .or_insert(StreamUsage {
+                    bps: now_bps,
+                    fps: now_fps,
+                });
         }
     }
 
@@ -373,17 +377,16 @@ impl UsageMeter {
     /// encoder is sized by the whole share, not by a static picture's trickle.
     pub fn forget(&mut self, bytes: &StreamBytes, now: Instant) {
         self.since = now;
-        self.bps.clear();
-        self.fps.clear();
+        self.streams.clear();
         bytes.0.lock().clear();
     }
 
     pub fn used_bps(&self, stream: u8) -> Option<f64> {
-        self.bps.get(&stream).copied()
+        self.streams.get(&stream).map(|usage| usage.bps)
     }
 
     pub fn used_fps(&self, stream: u8) -> Option<f64> {
-        self.fps.get(&stream).copied()
+        self.streams.get(&stream).map(|usage| usage.fps)
     }
 }
 

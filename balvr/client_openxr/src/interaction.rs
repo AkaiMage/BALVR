@@ -1406,12 +1406,8 @@ fn open_pico_face_tracker(
     legacy_first: bool,
 ) -> Option<FaceExpressionsTracker> {
     let legacy = || {
-        let tracker = check_ext_object("FaceTrackerPico", FaceTrackerPico::new(session.clone()))?;
-        if let Err(error) = tracker.start_face_tracking() {
-            warn!("Failed to start Pico face tracking: {error}");
-            return None;
-        }
-        Some(FaceExpressionsTracker::Pico(tracker))
+        check_ext_object("FaceTrackerPico", FaceTrackerPico::new(session.clone()))
+            .map(FaceExpressionsTracker::Pico)
     };
     let bd = || {
         check_ext_object("FaceTrackerBD", FaceTrackerBD::new(session.clone(), system))

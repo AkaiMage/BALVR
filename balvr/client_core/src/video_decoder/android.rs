@@ -335,9 +335,63 @@ struct QueuedImage {
 
 const MAX_BUFFERING_FRAMES: usize = 10;
 
-struct DecoderImages {
-    queue: ImageQueue<QueuedImage>,
-    source_alive: bool,
+enum DecoderImages {
+    Alive(ImageQueue<QueuedImage>),
+    Closed,
+}
+
+enum BufferingMode {
+    ZeroBuffer,
+    Adaptive {
+        max_frames: f32,
+        history_weight: f32,
+        running_average: f32,
+    },
+}
+
+impl BufferingMode {
+    fn from_config(config: &VideoDecoderConfig) -> Self {
+        if config.max_buffering_frames <= 0.0 {
+            Self::ZeroBuffer
+        } else {
+            Self::Adaptive {
+                max_frames: config.max_buffering_frames,
+                history_weight: config.buffering_history_weight,
+                running_average: 0.0,
+            }
+        }
+    }
+
+    fn dequeue_from(&mut self, images: &mut DecoderImages) -> Option<(Duration, DecodedFrame)> {
+        let DecoderImages::Alive(image_queue) = images else {
+            return None;
+        };
+        if image_queue.has_held_image() && image_queue.pending_len() == 0 {
+            return None;
+        }
+
+        match self {
+            // Strict zero-buffer mode: immediately drain to the single newest decoded picture
+            // instead of waiting for the slow buffering EMA to climb past 0.
+            Self::ZeroBuffer => image_queue
+                .dequeue_latest()
+                .map(|queued_image| (queued_image.timestamp, queued_image.frame.clone())),
+            Self::Adaptive {
+                max_frames,
+                history_weight,
+                running_average,
+            } => {
+                // use running average to give more weight to recent samples
+                *running_average = *running_average * *history_weight
+                    + image_queue.pending_len() as f32 * (1. - *history_weight);
+                let discard_oldest = *running_average > *max_frames;
+
+                image_queue
+                    .dequeue(discard_oldest)
+                    .map(|queued_image| (queued_image.timestamp, queued_image.frame.clone()))
+            }
+        }
+    }
 }
 
 // Access the image queue synchronously.
@@ -349,54 +403,24 @@ pub struct VideoDecoderSource {
     image_queue: Arc<Mutex<DecoderImages>>,
     reader_keepalive: ReaderKeepAlive,
     frame_notify: Arc<Condvar>,
-    config: VideoDecoderConfig,
-    buffering_running_average: f32,
+    buffering: BufferingMode,
 }
 
 unsafe impl Send for VideoDecoderSource {}
-
-fn dequeue_from_locked(
-    image_queue: &mut ImageQueue<QueuedImage>,
-    config: &VideoDecoderConfig,
-    buffering_running_average: &mut f32,
-) -> Option<(Duration, DecodedFrame)> {
-    if image_queue.has_held_image() && image_queue.pending_len() == 0 {
-        return None;
-    }
-
-    // Strict zero-buffer mode: immediately drain to the single newest decoded picture
-    // instead of waiting for the slow buffering EMA to climb past 0.
-    if config.max_buffering_frames <= 0.0 {
-        *buffering_running_average = 0.0;
-        return image_queue
-            .dequeue_latest()
-            .map(|queued_image| (queued_image.timestamp, queued_image.frame.clone()));
-    }
-
-    // use running average to give more weight to recent samples
-    *buffering_running_average = *buffering_running_average * config.buffering_history_weight
-        + image_queue.pending_len() as f32 * (1. - config.buffering_history_weight);
-    let discard_oldest = *buffering_running_average > config.max_buffering_frames;
-
-    image_queue
-        .dequeue(discard_oldest)
-        .map(|queued_image| (queued_image.timestamp, queued_image.frame.clone()))
-}
 
 impl VideoDecoderSource {
     // The returned DecodedFrame owns an RAII lease keeping the AImage valid until dropped.
     pub fn dequeue_frame(&mut self) -> Option<(Duration, DecodedFrame)> {
         let mut images = self.image_queue.lock();
-        dequeue_from_locked(
-            &mut images.queue,
-            &self.config,
-            &mut self.buffering_running_average,
-        )
+        self.buffering.dequeue_from(&mut images)
     }
 
     pub fn peek_latest_timestamp(&self) -> Option<Duration> {
         let images = self.image_queue.lock();
-        images.queue.latest_pending().map(|image| image.timestamp)
+        match &*images {
+            DecoderImages::Alive(queue) => queue.latest_pending().map(|image| image.timestamp),
+            DecoderImages::Closed => None,
+        }
     }
 
     /// Blocks until a decoded frame is available or `timeout` elapses, waking immediately via
@@ -405,11 +429,7 @@ impl VideoDecoderSource {
         let deadline = Instant::now() + timeout;
         let mut images = self.image_queue.lock();
         loop {
-            if let Some(frame) = dequeue_from_locked(
-                &mut images.queue,
-                &self.config,
-                &mut self.buffering_running_average,
-            ) {
+            if let Some(frame) = self.buffering.dequeue_from(&mut images) {
                 return Some(frame);
             }
             if !self.running.value() || Instant::now() >= deadline {
@@ -420,11 +440,7 @@ impl VideoDecoderSource {
                 .wait_until(&mut images, deadline)
                 .timed_out()
             {
-                return dequeue_from_locked(
-                    &mut images.queue,
-                    &self.config,
-                    &mut self.buffering_running_average,
-                );
+                return self.buffering.dequeue_from(&mut images);
             }
         }
     }
@@ -445,12 +461,34 @@ impl Drop for VideoDecoderSource {
 
         {
             let mut images = self.image_queue.lock();
-            images.source_alive = false;
-            images.queue.release_all();
+            if let DecoderImages::Alive(queue) = &mut *images {
+                queue.release_all();
+            }
+            *images = DecoderImages::Closed;
         }
         // Any remaining ImageLease clones still in flight on the GPU also hold a clone of
         // `reader_keepalive`; the final Arc drop destroys the ImageReader after every AImage.
         let _ = &self.reader_keepalive;
+    }
+}
+
+enum StartedCodec {
+    Sync(SharedMediaCodec),
+    Async(SharedMediaCodec),
+}
+
+impl StartedCodec {
+    fn codec(&self) -> &SharedMediaCodec {
+        match self {
+            Self::Sync(c) | Self::Async(c) => c,
+        }
+    }
+
+    fn mode_str(&self) -> &'static str {
+        match self {
+            Self::Sync(_) => "sync",
+            Self::Async(_) => "async",
+        }
     }
 }
 
@@ -472,7 +510,7 @@ fn decoder_setup(
     try_async: bool,
     async_input: &Arc<AsyncInputQueue>,
     async_output: &Arc<AsyncOutputQueue>,
-) -> Result<(SharedMediaCodec, bool)> {
+) -> Result<StartedCodec> {
     let mut decoder = if is_software {
         let sw_codec_name = match codec_type {
             CodecType::H264 => "OMX.google.h264.decoder",
@@ -553,7 +591,11 @@ fn decoder_setup(
 
     decoder.start().with_context(|| "failed to start decoder")?;
 
-    Ok((decoder, use_async))
+    Ok(if use_async {
+        StartedCodec::Async(decoder)
+    } else {
+        StartedCodec::Sync(decoder)
+    })
 }
 
 fn build_media_format(
@@ -632,10 +674,9 @@ fn decoder_lifecycle(
             };
             let decoded_timestamp = {
                 let mut images = image_queue.lock();
-                if !images.source_alive {
+                let DecoderImages::Alive(image_queue) = &mut *images else {
                     return;
-                }
-                let image_queue = &mut images.queue;
+                };
 
                 if image_queue.prepare_for_acquire() && warn_on_overflow {
                     warn!("Video frame queue overflow!");
@@ -714,7 +755,7 @@ fn decoder_lifecycle(
 
     let mut used_low_latency = false;
     let mut used_qti_order = false;
-    let (decoder, use_async) = if config.force_software_decoder {
+    let started = if config.force_software_decoder {
         let format = build_media_format(&config, &csd_0, false, false);
         info!("Using AMediaCodec format:{format} ");
         decoder_setup(
@@ -793,101 +834,107 @@ fn decoder_lifecycle(
         }
     };
 
-    let codec_name = decoder.name().unwrap_or_else(|_| "unknown".to_owned());
+    let codec_name = started
+        .codec()
+        .name()
+        .unwrap_or_else(|_| "unknown".to_owned());
     info!(
         "MediaCodec started: name={codec_name}, mode={}, low_latency={used_low_latency}, qti_picture_order={used_qti_order}",
-        if use_async { "async" } else { "sync" }
+        started.mode_str()
     );
 
-    *decoder_sink.lock() = if use_async {
-        SinkState::Async {
-            codec: Arc::clone(&decoder),
+    *decoder_sink.lock() = match &started {
+        StartedCodec::Async(decoder) => SinkState::Async {
+            codec: Arc::clone(decoder),
             input: Arc::clone(&async_input),
-        }
-    } else {
-        SinkState::Sync(Arc::clone(&decoder))
+        },
+        StartedCodec::Sync(decoder) => SinkState::Sync(Arc::clone(decoder)),
     };
     let _ = decoder_ready.send(());
     drop(decoder_ready);
 
-    if use_async {
-        crate::raise_render_thread_priority();
-        let mut fatal_error = None;
-        loop {
-            match async_output.wait_next(&running) {
-                AsyncOutputEvent::Output {
-                    index,
-                    presentation_time_ns,
-                } => {
-                    if let Err(e) =
-                        decoder.release_output_buffer_at_time_by_index(index, presentation_time_ns)
-                    {
-                        if running.value() {
-                            error!("Decoder async output release error: {e}");
-                        } else {
-                            debug!("Decoder async output release during shutdown: {e}");
+    match started {
+        StartedCodec::Async(decoder) => {
+            crate::raise_render_thread_priority();
+            let mut fatal_error = None;
+            loop {
+                match async_output.wait_next(&running) {
+                    AsyncOutputEvent::Output {
+                        index,
+                        presentation_time_ns,
+                    } => {
+                        if let Err(e) = decoder
+                            .release_output_buffer_at_time_by_index(index, presentation_time_ns)
+                        {
+                            if running.value() {
+                                error!("Decoder async output release error: {e}");
+                            } else {
+                                debug!("Decoder async output release during shutdown: {e}");
+                            }
                         }
                     }
-                }
-                AsyncOutputEvent::Stopped => break,
-                AsyncOutputEvent::FatalError(err) => {
-                    fatal_error = Some(err);
-                    break;
+                    AsyncOutputEvent::Stopped => break,
+                    AsyncOutputEvent::FatalError(err) => {
+                        fatal_error = Some(err);
+                        break;
+                    }
                 }
             }
-        }
 
-        // Stop accepting new frames before stopping the codec so `push_frame_nal` finishes cleanly.
-        async_input.close();
-        *decoder_sink.lock() = SinkState::Closed;
-        let stop_result = decoder.stop();
-        drop(decoder);
+            // Stop accepting new frames before stopping the codec so `push_frame_nal` finishes cleanly.
+            async_input.close();
+            *decoder_sink.lock() = SinkState::Closed;
+            let stop_result = decoder.stop();
+            drop(decoder);
 
-        if let Some(err) = fatal_error {
-            bail!("Async MediaCodec fatal error: {err}");
+            if let Some(err) = fatal_error {
+                bail!("Async MediaCodec fatal error: {err}");
+            }
+            stop_result?;
+            Ok(())
         }
-        stop_result?;
-        return Ok(());
+        StartedCodec::Sync(decoder) => {
+            let mut error_counter = 0;
+            while running.value() {
+                match decoder.dequeue_output_buffer(Duration::from_millis(1)) {
+                    Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
+                        // The buffer timestamp is actually nanoseconds
+                        let presentation_time_ns = buffer.info().presentation_time_us();
+
+                        if let Err(e) =
+                            decoder.release_output_buffer_at_time(buffer, presentation_time_ns)
+                        {
+                            error!("Decoder dequeue error: {e}");
+                        }
+                    }
+                    Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => continue,
+                    Ok(i) => info!("Decoder dequeue event: {i:?}"),
+                    Err(e) => {
+                        error!("Decoder dequeue error: {e}");
+
+                        error_counter += 1;
+                        if error_counter > 10 {
+                            bail!("Too many decoder errors: {e}");
+                        }
+
+                        // lessen logcat flood (just in case)
+                        thread::sleep(Duration::from_millis(50));
+
+                        continue;
+                    }
+                }
+
+                error_counter = 0;
+            }
+
+            // Destroy all resources
+            *decoder_sink.lock() = SinkState::Closed; // Make sure the shared ref is deleted first
+            decoder.stop()?;
+            drop(decoder);
+
+            Ok(())
+        }
     }
-
-    let mut error_counter = 0;
-    while running.value() {
-        match decoder.dequeue_output_buffer(Duration::from_millis(1)) {
-            Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
-                // The buffer timestamp is actually nanoseconds
-                let presentation_time_ns = buffer.info().presentation_time_us();
-
-                if let Err(e) = decoder.release_output_buffer_at_time(buffer, presentation_time_ns)
-                {
-                    error!("Decoder dequeue error: {e}");
-                }
-            }
-            Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => continue,
-            Ok(i) => info!("Decoder dequeue event: {i:?}"),
-            Err(e) => {
-                error!("Decoder dequeue error: {e}");
-
-                error_counter += 1;
-                if error_counter > 10 {
-                    bail!("Too many decoder errors: {e}");
-                }
-
-                // lessen logcat flood (just in case)
-                thread::sleep(Duration::from_millis(50));
-
-                continue;
-            }
-        }
-
-        error_counter = 0;
-    }
-
-    // Destroy all resources
-    *decoder_sink.lock() = SinkState::Closed; // Make sure the shared ref is deleted first
-    decoder.stop()?;
-    drop(decoder);
-
-    Ok(())
 }
 
 // Create a sink/source pair
@@ -907,15 +954,14 @@ pub fn video_decoder_split(
     let queue_capacity = ((2. * config.max_buffering_frames).ceil() as usize)
         .saturating_add(1)
         .clamp(2, MAX_BUFFERING_FRAMES.saturating_sub(3).max(2));
-    let image_queue = Arc::new(Mutex::new(DecoderImages {
-        queue: ImageQueue::new(queue_capacity),
-        source_alive: true,
-    }));
+    let image_queue = Arc::new(Mutex::new(DecoderImages::Alive(ImageQueue::new(
+        queue_capacity,
+    ))));
     let reader_keepalive: ReaderKeepAlive = Arc::new(Mutex::new(None));
     let frame_notify = Arc::new(Condvar::new());
+    let buffering = BufferingMode::from_config(&config);
 
     let dequeue_thread = thread::spawn({
-        let config = config.clone();
         let running = Arc::clone(&running);
         let decoder_sink = Arc::clone(&decoder_sink);
         let async_input = Arc::clone(&async_input);
@@ -966,7 +1012,9 @@ pub fn video_decoder_split(
 
             {
                 let mut images = image_queue.lock();
-                images.queue.discard_unconsumed();
+                if let DecoderImages::Alive(queue) = &mut *images {
+                    queue.discard_unconsumed();
+                }
                 frame_notify.notify_all();
             }
             // Move ImageReader into the shared keepalive so it stays alive until every leased
@@ -990,8 +1038,7 @@ pub fn video_decoder_split(
         image_queue,
         reader_keepalive,
         frame_notify,
-        config,
-        buffering_running_average: 0.0,
+        buffering,
     };
 
     (sink, source)

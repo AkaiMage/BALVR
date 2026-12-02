@@ -78,7 +78,7 @@ static HAND_SKELETON_ROTATIONS: LazyLock<[HashMap<usize, Quat>; 2]> = LazyLock::
 });
 
 pub struct VMCSink {
-    socket: Option<UdpSocket>,
+    socket: UdpSocket,
 }
 
 impl VMCSink {
@@ -86,23 +86,19 @@ impl VMCSink {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.connect(format!("{}:{}", config.host, config.port))?;
 
-        Ok(Self {
-            socket: Some(socket),
-        })
+        Ok(Self { socket })
     }
 
     fn send_osc_message(&self, path: &str, args: Vec<OscType>) {
-        if let Some(socket) = &self.socket {
-            socket
-                .send(
-                    &rosc::encoder::encode(&OscPacket::Message(OscMessage {
-                        addr: path.into(),
-                        args,
-                    }))
-                    .unwrap(),
-                )
-                .ok();
-        }
+        self.socket
+            .send(
+                &rosc::encoder::encode(&OscPacket::Message(OscMessage {
+                    addr: path.into(),
+                    args,
+                }))
+                .unwrap(),
+            )
+            .ok();
     }
 
     pub fn send_hand_tracking(

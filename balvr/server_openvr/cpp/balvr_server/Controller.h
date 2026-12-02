@@ -4,6 +4,7 @@
 #include "TrackedDevice.h"
 #include "openvr_driver_wrap.h"
 #include <map>
+#include <optional>
 
 class Controller : public TrackedDevice {
 public:
@@ -30,16 +31,40 @@ private:
     vr::VRInputComponentHandle_t m_compSkeleton = vr::k_ulInvalidInputComponentHandle;
     vr::EVRSkeletalTrackingLevel m_skeletonLevel;
 
-    uint64_t m_poseTargetTimestampNs;
+    std::optional<uint64_t> m_poseTargetTimestampNs;
 
     // These variables are used for controller hand animation
     // todo: move to rust
-    float m_thumbTouchAnimationProgress = 0;
-    float m_indexTouchAnimationProgress = 0;
-    bool m_currentThumbTouch = false;
-    bool m_lastThumbTouch = false;
-    bool m_currentTriggerTouch = false;
-    bool m_lastTriggerTouch = false;
+    struct TouchTransition {
+        bool from = false;
+        bool target = false;
+        float progress = 0.0f;
+
+        bool setTarget(bool next) {
+            if (target == next) {
+                return false;
+            }
+            target = next;
+            return true;
+        }
+
+        bool isAnimating() const { return from != target; }
+
+        void advance(float step) {
+            if (from != target) {
+                progress += step;
+                if (progress > 1.0f) {
+                    progress = 0.0f;
+                    from = target;
+                }
+            } else {
+                progress = 0.0f;
+            }
+        }
+    };
+
+    TouchTransition m_thumbTouch;
+    TouchTransition m_triggerTouch;
     float m_triggerValue = 0;
     float m_gripValue = 0;
     bool m_skeletonDirty = true;

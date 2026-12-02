@@ -333,9 +333,10 @@ fn wired_section(
                                 .small()
                                 .on_click(move |_, window, cx| {
                                     open_client_editor(
-                                        false,
-                                        edit_hostname.clone(),
-                                        edit_ips.clone(),
+                                        ClientEditorTarget::EditExisting {
+                                            hostname: edit_hostname.clone(),
+                                            ips: edit_ips.clone(),
+                                        },
                                         window,
                                         cx,
                                     )
@@ -453,7 +454,7 @@ fn trusted_devices_section(
                         .outline()
                         .small()
                         .on_click(|_, window, cx| {
-                            open_client_editor(true, NEW_DEVICE_HOSTNAME.into(), vec![], window, cx)
+                            open_client_editor(ClientEditorTarget::AddNew, window, cx)
                         }),
                 )
             }),
@@ -488,9 +489,10 @@ fn trusted_devices_section(
                         .small()
                         .on_click(move |_, window, cx| {
                             open_client_editor(
-                                false,
-                                edit_hostname.clone(),
-                                edit_ips.clone(),
+                                ClientEditorTarget::EditExisting {
+                                    hostname: edit_hostname.clone(),
+                                    ips: edit_ips.clone(),
+                                },
                                 window,
                                 cx,
                             )
@@ -627,20 +629,18 @@ fn sorted_ips(data: &ClientConnectionConfig) -> Vec<String> {
     ips.into_iter().map(|ip| ip.to_string()).collect()
 }
 
-/// Opens the dialog that adds a headset (`new_device`) or edits the manual IPs of a known one.
-fn open_client_editor(
-    new_device: bool,
-    hostname: String,
-    ips: Vec<String>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let editor = cx.new(|cx| ClientEditor::new(new_device, hostname, ips, window, cx));
-    let title = if new_device {
-        "Add device"
-    } else {
-        "Edit connection"
+enum ClientEditorTarget {
+    AddNew,
+    EditExisting { hostname: String, ips: Vec<String> },
+}
+
+/// Opens the dialog that adds a headset or edits the manual IPs of a known one.
+fn open_client_editor(target: ClientEditorTarget, window: &mut Window, cx: &mut App) {
+    let title = match &target {
+        ClientEditorTarget::AddNew => "Add device",
+        ClientEditorTarget::EditExisting { .. } => "Edit connection",
     };
+    let editor = cx.new(|cx| ClientEditor::new(target, window, cx));
 
     window.open_dialog(cx, move |dialog, _, _| {
         let editor_on_ok = editor.clone();
@@ -676,22 +676,24 @@ struct ClientEditor {
 }
 
 impl ClientEditor {
-    fn new(
-        new_device: bool,
-        hostname: String,
-        ips: Vec<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mode = if new_device {
-            let input = cx.new(|cx| InputState::new(window, cx).default_value(hostname));
-            let subscription = cx.observe(&input, |_, _, cx| cx.notify());
-            ClientEditorMode::AddNew {
-                hostname: input,
-                _subscription: subscription,
+    fn new(target: ClientEditorTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (mode, ips) = match target {
+            ClientEditorTarget::AddNew => {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx).default_value(NEW_DEVICE_HOSTNAME.to_owned())
+                });
+                let subscription = cx.observe(&input, |_, _, cx| cx.notify());
+                (
+                    ClientEditorMode::AddNew {
+                        hostname: input,
+                        _subscription: subscription,
+                    },
+                    vec![],
+                )
             }
-        } else {
-            ClientEditorMode::EditExisting { hostname }
+            ClientEditorTarget::EditExisting { hostname, ips } => {
+                (ClientEditorMode::EditExisting { hostname }, ips)
+            }
         };
         let mut this = Self { mode, ips: vec![] };
         for ip in ips {

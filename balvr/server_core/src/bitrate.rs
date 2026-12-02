@@ -59,9 +59,8 @@ const PENDING_INSETS: usize = 8;
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
 /// What Adaptive bitrate did since the last log line.
-#[derive(Default)]
-struct AdaptiveReport {
-    since: Option<Instant>,
+struct ActiveAdaptiveReport {
+    since: Instant,
     updates: u32,
     picture_lowest_bps: f32,
     picture_sum_bps: f32,
@@ -74,6 +73,26 @@ struct AdaptiveReport {
     encoder_caps: u32,
     encoder_saturation_sum: f32,
     frame_sum: Duration,
+}
+
+impl ActiveAdaptiveReport {
+    fn new(since: Instant) -> Self {
+        Self {
+            since,
+            updates: 0,
+            picture_lowest_bps: f32::INFINITY,
+            picture_sum_bps: 0.0,
+            inset_sum_bps: 0.0,
+            link_sum_bps: 0.0,
+            queueing_sum: Duration::ZERO,
+            backoffs: 0,
+            holds: 0,
+            decoder_caps: 0,
+            encoder_caps: 0,
+            encoder_saturation_sum: 0.0,
+            frame_sum: Duration::ZERO,
+        }
+    }
 }
 
 pub struct DynamicEncoderParams {
@@ -217,16 +236,16 @@ pub struct BitrateManager {
     /// H.264 bytes only: the decoder limiter and the idle check are about the picture.
     sent_bytes_since_update: usize,
     decoder_max_bitrate_bps: Option<f32>,
-    last_requested_bps: f32,
+    last_requested_bps: Option<f32>,
     foveal_inset: Option<FovealInsetBudget>,
     pending_inset_bytes: VecDeque<(Duration, usize)>,
     inset_bytes_since_update: usize,
     inset_bps_average: Option<f32>,
     /// The inset's last target when it follows Adaptive bitrate, else what it was measured at.
-    last_inset_bps: f32,
+    last_inset_bps: Option<f32>,
     previous_config: Option<BitrateConfig>,
     update_needed: bool,
-    report: AdaptiveReport,
+    report: Option<ActiveAdaptiveReport>,
 }
 
 impl BitrateManager {
@@ -268,35 +287,36 @@ impl BitrateManager {
             last_update_instant: now,
             sent_bytes_since_update: 0,
             decoder_max_bitrate_bps: None,
-            last_requested_bps: 0.0,
+            last_requested_bps: None,
             foveal_inset: None,
             pending_inset_bytes: VecDeque::new(),
             inset_bytes_since_update: 0,
             inset_bps_average: None,
-            last_inset_bps: 0.0,
+            last_inset_bps: None,
             previous_config: None,
             update_needed: true,
-            report: AdaptiveReport::default(),
+            report: None,
         }
+    }
+
+    fn report_mut(&mut self, now: Instant) -> &mut ActiveAdaptiveReport {
+        self.report
+            .get_or_insert_with(|| ActiveAdaptiveReport::new(now))
     }
 
     /// Adds one Adaptive update to the report and logs it every `REPORT_INTERVAL`.
     fn note_report(&mut self, now: Instant, picture_bps: f32, inset_bps: f32) {
-        let report = &mut self.report;
-        let since = *report.since.get_or_insert(now);
-        report.picture_lowest_bps = if report.updates == 0 {
-            picture_bps
-        } else {
-            report.picture_lowest_bps.min(picture_bps)
-        };
+        let report = self.report_mut(now);
+        report.picture_lowest_bps = report.picture_lowest_bps.min(picture_bps);
         report.updates += 1;
         report.picture_sum_bps += picture_bps;
         report.inset_sum_bps += inset_bps;
 
-        let elapsed = now.saturating_duration_since(since);
+        let elapsed = now.saturating_duration_since(report.since);
         if elapsed < REPORT_INTERVAL {
             return;
         }
+        let report = self.report.take().unwrap();
         let updates = report.updates as f32;
         info!(
             "Adaptive bitrate over {:.0} s: picture {:.0} Mbps average ({:.0} lowest), foveal \
@@ -318,7 +338,6 @@ impl BitrateManager {
             report.encoder_saturation_sum / updates,
             report.frame_sum.as_secs_f32() * 1e3 / updates,
         );
-        *report = AdaptiveReport::default();
     }
 
     /// Caps adaptive bitrate at the client's hardware decoder rating when the user has not set a
@@ -486,14 +505,11 @@ impl BitrateManager {
         } else {
             0.0
         };
-        if self.last_requested_bps > 0.0 {
+        if let Some(last_bps) = self.last_requested_bps.filter(|&b| b > 0.0) {
             if sent_bps > 0.0 {
-                sent_bps.clamp(
-                    self.last_requested_bps * 0.5,
-                    self.last_requested_bps * 1.25,
-                )
+                sent_bps.clamp(last_bps * 0.5, last_bps * 1.25)
             } else {
-                self.last_requested_bps
+                last_bps
             }
         } else if sent_bps > 0.0 {
             sent_bps
@@ -551,11 +567,12 @@ impl BitrateManager {
         let frame_rate_bps = size_bytes as f32 * 8.0 / nominal_s;
         let inst_throughput_bps = size_bytes as f32 * 8.0 / network_latency.as_secs_f32().max(1e-5);
         let congested = self.is_network_congested(config, network_latency);
-        let last_total_bps = self.last_requested_bps + self.last_inset_bps;
+        let last_total_bps =
+            self.last_requested_bps.unwrap_or(0.0) + self.last_inset_bps.unwrap_or(0.0);
 
         let accept_probe = !self.link_state.has_probes()
             || congested
-            || self.last_requested_bps <= 0.0
+            || self.last_requested_bps.is_none_or(|b| b <= 0.0)
             || frame_rate_bps >= last_total_bps * IDLE_UTILIZATION_RATIO
             || inst_throughput_bps >= last_total_bps;
         if accept_probe {
@@ -771,8 +788,8 @@ impl BitrateManager {
         let bitrate_bps = match &config.mode {
             BitrateMode::ConstantMbps(bitrate_mbps) => {
                 let bps = *bitrate_mbps as f32 * 1e6;
-                self.last_requested_bps = bps;
-                self.last_inset_bps = fixed_inset_bps;
+                self.last_requested_bps = Some(bps);
+                self.last_inset_bps = (fixed_inset_bps > 0.0).then_some(fixed_inset_bps);
                 bps
             }
             BitrateMode::Adaptive {
@@ -797,18 +814,15 @@ impl BitrateManager {
                 } else {
                     DEFAULT_INITIAL_BITRATE_BPS
                 };
-                let prev_bps = if self.last_requested_bps > 0.0 {
-                    self.last_requested_bps
-                } else {
-                    initial_bps
-                };
+                let prev_bps = self
+                    .last_requested_bps
+                    .filter(|&b| b > 0.0)
+                    .unwrap_or(initial_bps);
                 let following_inset = self.foveal_inset.filter(|inset| inset.follows_adaptive);
                 let prev_inset_bps = following_inset.map(|inset| {
-                    if self.last_inset_bps > 0.0 {
-                        self.last_inset_bps
-                    } else {
-                        inset.max_bps.min(prev_bps * 0.5)
-                    }
+                    self.last_inset_bps
+                        .filter(|&b| b > 0.0)
+                        .unwrap_or_else(|| inset.max_bps.min(prev_bps * 0.5))
                 });
                 let picture_ceiling_bps = ceiling_bps.min(self.decoder_limiter.max_bps());
                 // The link's total split into (picture, following inset target).
@@ -845,8 +859,11 @@ impl BitrateManager {
                         let net_avg = self.network_latency_average.get_average();
                         let queueing = self.queueing_delay(net_avg);
                         let congested = self.is_network_congested(&config.mode, net_avg);
-                        self.report.queueing_sum += queueing;
-                        self.report.link_sum_bps += link_bps;
+                        {
+                            let report = self.report_mut(now);
+                            report.queueing_sum += queueing;
+                            report.link_sum_bps += link_bps;
+                        }
 
                         if congested && !max_network_latency_ms.enabled() {
                             let held = matches!(
@@ -862,14 +879,14 @@ impl BitrateManager {
                             );
                             if held {
                                 // The last backoff is still draining the queue.
-                                self.report.holds += 1;
+                                self.report_mut(now).holds += 1;
                                 inset_target_bps = prev_inset_bps;
                                 prev_bps
                             } else {
                                 // Back off from what the link carried, not from the last request, and
                                 // only once per hold: a latency the bitrate cannot lower is not cut
                                 // again every update, and joins the floor instead.
-                                self.report.backoffs += 1;
+                                self.report_mut(now).backoffs += 1;
                                 let carried_bps = actual_sent_bps + inset_sent_bps;
                                 let carried_bps = if carried_bps > 0.0 {
                                     carried_bps
@@ -966,7 +983,7 @@ impl BitrateManager {
                     }
                     if let Some(capped_bps) = self.decoder_limiter.capped_bps() {
                         if capped_bps < throughput_bps.min(ceiling_bps) {
-                            self.report.decoder_caps += 1;
+                            self.report_mut(now).decoder_caps += 1;
                         }
                         throughput_bps = f32::min(throughput_bps, capped_bps);
                         bitrate_directives.decoder_latency_limiter_bps = Some(capped_bps);
@@ -1000,8 +1017,11 @@ impl BitrateManager {
                         .max(1e-4);
                     let saturation =
                         self.encoder_latency_average.get_average().as_secs_f32() / frame_s;
-                    self.report.encoder_saturation_sum += saturation;
-                    self.report.frame_sum += Duration::from_secs_f32(frame_s);
+                    {
+                        let report = self.report_mut(now);
+                        report.encoder_saturation_sum += saturation;
+                        report.frame_sum += Duration::from_secs_f32(frame_s);
+                    }
                     if saturation > 0.0 {
                         let max_bps = link_picture_bps.unwrap_or(throughput_bps)
                             * limiter.max_saturation_multiplier
@@ -1010,7 +1030,7 @@ impl BitrateManager {
                         if saturation > limiter.max_saturation_multiplier
                             && max_bps < throughput_bps
                         {
-                            self.report.encoder_caps += 1;
+                            self.report_mut(now).encoder_caps += 1;
                             throughput_bps = max_bps;
                         }
                     }
@@ -1033,16 +1053,17 @@ impl BitrateManager {
                         f32::max(throughput_bps, MIN_ADAPTIVE_BITRATE_BPS.min(ceiling_bps));
                 }
 
-                self.last_requested_bps = throughput_bps;
-                self.last_inset_bps = inset_target_bps.unwrap_or(fixed_inset_bps);
-                self.note_report(now, throughput_bps, self.last_inset_bps);
+                let inset_bps = inset_target_bps.unwrap_or(fixed_inset_bps);
+                self.last_requested_bps = Some(throughput_bps);
+                self.last_inset_bps = (inset_bps > 0.0).then_some(inset_bps);
+                self.note_report(now, throughput_bps, inset_bps);
                 throughput_bps
             }
         };
 
         bitrate_directives.requested_bitrate_bps = bitrate_bps;
         if self.foveal_inset.is_some() {
-            bitrate_directives.foveal_inset_bps = Some(self.last_inset_bps);
+            bitrate_directives.foveal_inset_bps = Some(self.last_inset_bps.unwrap_or(0.0));
         }
 
         Some((
@@ -1249,7 +1270,10 @@ mod tests {
     ) -> Vec<(f32, f32)> {
         let interval = game.frame_interval;
         let mut updates = Vec::new();
-        let (mut picture_bps, mut inset_bps) = (mgr.last_requested_bps, mgr.last_inset_bps);
+        let (mut picture_bps, mut inset_bps) = (
+            mgr.last_requested_bps.unwrap_or(0.0),
+            mgr.last_inset_bps.unwrap_or(0.0),
+        );
         for _ in 0..(seconds / interval.as_secs_f32()) as usize {
             *now += interval;
             *ts += interval;
@@ -1489,7 +1513,7 @@ mod tests {
         };
         // Ramp to 200 Mbps with fast 5 ms decode latency (like H.264).
         simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut usb, 3.0, None);
-        assert!((mgr.last_requested_bps - 200e6).abs() < 1e6);
+        assert!((mgr.last_requested_bps.unwrap() - 200e6).abs() < 1e6);
 
         // An IDR request while decode latency is low (5 ms) must NOT cap the decoder.
         mgr.report_decoder_saturation_at(now, &cfg.mode);

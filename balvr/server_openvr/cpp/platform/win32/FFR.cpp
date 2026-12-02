@@ -109,24 +109,25 @@ void FFR::Render(uint64_t targetTimestampNs) {
         fovVars.centerShiftRightY = centers.centerShifts[1][1];
     }
     static_assert(
-        sizeof(fovVars) <= sizeof(mLastFovVarsBytes),
-        "FoveationVars exceeds cached byte buffer"
+        sizeof(fovVars) == sizeof(std::array<uint8_t, 64>),
+        "FoveationVars size must match cached byte array"
     );
-    if (!mFovVarsUploaded
-        || std::memcmp(mLastFovVarsBytes, &fovVars, sizeof(fovVars)) != 0) {
+    std::array<uint8_t, 64> fovVarsBytes;
+    std::memcpy(fovVarsBytes.data(), &fovVars, sizeof(fovVars));
+    if (!mLastFovVarsBytes.has_value() || *mLastFovVarsBytes != fovVarsBytes) {
         UpdateBuffer(mImmediateContext.Get(), mFoveatedRenderingBuffer.Get(), &fovVars);
-        std::memcpy(mLastFovVarsBytes, &fovVars, sizeof(fovVars));
-        mFovVarsUploaded = true;
+        mLastFovVarsBytes = fovVarsBytes;
     }
 
     {
         std::lock_guard<std::mutex> lock(mRenderedMutex);
-        mRenderedValid = true;
-        mRenderedTimestampNs = targetTimestampNs;
-        mRenderedShifts[0][0] = fovVars.centerShiftLeftX;
-        mRenderedShifts[0][1] = fovVars.centerShiftLeftY;
-        mRenderedShifts[1][0] = fovVars.centerShiftRightX;
-        mRenderedShifts[1][1] = fovVars.centerShiftRightY;
+        mRenderedFrame = RenderedFrameMeta {
+            targetTimestampNs,
+            {
+                { fovVars.centerShiftLeftX, fovVars.centerShiftLeftY },
+                { fovVars.centerShiftRightX, fovVars.centerShiftRightY },
+            },
+        };
     }
 
     // Publish the same centers that were uploaded for this frame, without re-aligning them.
@@ -147,12 +148,12 @@ ID3D11Texture2D* FFR::GetOutputTexture() { return mOptimizedTexture.Get(); }
 
 bool FFR::GetRenderedCenterShifts(uint64_t targetTimestampNs, float shifts[2][2]) {
     std::lock_guard<std::mutex> lock(mRenderedMutex);
-    if (!mRenderedValid || mRenderedTimestampNs != targetTimestampNs) {
+    if (!mRenderedFrame.has_value() || mRenderedFrame->timestampNs != targetTimestampNs) {
         return false;
     }
     for (int eye = 0; eye < 2; ++eye) {
-        shifts[eye][0] = mRenderedShifts[eye][0];
-        shifts[eye][1] = mRenderedShifts[eye][1];
+        shifts[eye][0] = mRenderedFrame->shifts[eye][0];
+        shifts[eye][1] = mRenderedFrame->shifts[eye][1];
     }
     return true;
 }

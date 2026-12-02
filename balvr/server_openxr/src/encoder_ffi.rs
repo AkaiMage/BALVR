@@ -47,15 +47,21 @@ pub static FOVEAL_INSET_BITRATE_BPS: AtomicU64 = AtomicU64::new(0);
 /// per-eye AMF, 1 for single-picture encoders).
 pub static ACTIVE_ENCODERS_PER_FRAME: AtomicU8 = AtomicU8::new(1);
 
-/// Live color-correction sliders pushed from `vrserver`'s `SessionSnapshot`. `None` means no
-/// snapshot has arrived yet (fall back to local `balvr_server_core::color_correction_config()`).
-static LIVE_COLOR_CORRECTION: balvr_common::parking_lot::Mutex<
-    Option<Option<ColorCorrectionSnapshot>>,
-> = balvr_common::parking_lot::Mutex::new(None);
+#[derive(Clone, Copy)]
+enum LiveColorCorrection {
+    /// No snapshot has arrived from `vrserver` yet; fall back to local `balvr_server_core`.
+    Unreceived,
+    /// Authoritative slider state pushed from `vrserver` (`None` = disabled).
+    Received(Option<ColorCorrectionSnapshot>),
+}
+
+/// Live color-correction sliders pushed from `vrserver`'s `SessionSnapshot`.
+static LIVE_COLOR_CORRECTION: balvr_common::parking_lot::Mutex<LiveColorCorrection> =
+    balvr_common::parking_lot::Mutex::new(LiveColorCorrection::Unreceived);
 
 #[allow(dead_code)]
 pub fn update_color_correction(config: Option<ColorCorrectionSnapshot>) {
-    *LIVE_COLOR_CORRECTION.lock() = Some(config);
+    *LIVE_COLOR_CORRECTION.lock() = LiveColorCorrection::Received(config);
 }
 
 static VR_OCCLUSION_QUADS: balvr_common::parking_lot::Mutex<
@@ -702,20 +708,22 @@ extern "C" fn GetColorCorrection() -> bindings::FfiColorCorrection {
     let live = if current_desktop_stream().is_none() {
         *LIVE_COLOR_CORRECTION.lock()
     } else {
-        None
+        LiveColorCorrection::Unreceived
     };
     let config = match live {
-        Some(cc) => cc,
-        None => balvr_server_core::color_correction_config().map(|c| ColorCorrectionSnapshot {
-            brightness: c.brightness,
-            contrast: c.contrast,
-            saturation: c.saturation,
-            gamma: c.gamma,
-            sharpening: c.sharpening,
-            red: c.red,
-            green: c.green,
-            blue: c.blue,
-        }),
+        LiveColorCorrection::Received(cc) => cc,
+        LiveColorCorrection::Unreceived => {
+            balvr_server_core::color_correction_config().map(|c| ColorCorrectionSnapshot {
+                brightness: c.brightness,
+                contrast: c.contrast,
+                saturation: c.saturation,
+                gamma: c.gamma,
+                sharpening: c.sharpening,
+                red: c.red,
+                green: c.green,
+                blue: c.blue,
+            })
+        }
     };
     if let Some(config) = config {
         bindings::FfiColorCorrection {
@@ -998,6 +1006,6 @@ mod tests {
         update_color_correction(None);
         let disabled = GetColorCorrection();
         assert_eq!(disabled.enabled, 0);
-        *LIVE_COLOR_CORRECTION.lock() = None;
+        *LIVE_COLOR_CORRECTION.lock() = LiveColorCorrection::Unreceived;
     }
 }

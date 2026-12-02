@@ -173,15 +173,11 @@ void Controller::SetButton(uint64_t id, FfiButtonValue value) {
         || id == LEFT_THUMBREST_TOUCH_ID || id == RIGHT_A_TOUCH_ID || id == RIGHT_B_TOUCH_ID
         || id == RIGHT_TRACKPAD_TOUCH_ID || id == RIGHT_THUMBSTICK_TOUCH_ID
         || id == RIGHT_THUMBREST_TOUCH_ID) {
-        const bool next = value.binary != 0;
-        if (m_currentThumbTouch != next) {
-            m_currentThumbTouch = next;
+        if (m_thumbTouch.setTarget(value.binary != 0)) {
             m_skeletonDirty = true;
         }
     } else if (id == LEFT_TRIGGER_TOUCH_ID || id == RIGHT_TRIGGER_TOUCH_ID) {
-        const bool next = value.binary != 0;
-        if (m_currentTriggerTouch != next) {
-            m_currentTriggerTouch = next;
+        if (m_triggerTouch.setTarget(value.binary != 0)) {
             m_skeletonDirty = true;
         }
     } else if (id == LEFT_TRIGGER_VALUE_ID || id == RIGHT_TRIGGER_VALUE_ID) {
@@ -267,8 +263,9 @@ bool Controller::OnPoseUpdate(uint64_t targetTimestampNs, float predictionS, Ffi
         double linearVelocity[3] = { 0.0, 0.0, 0.0 };
         vr::HmdVector3d_t angularVelocity = { 0.0, 0.0, 0.0 };
 
-        if (handData.predictHandSkeleton && this->last_pose.poseIsValid) {
-            double dt = ((double)targetTimestampNs - (double)m_poseTargetTimestampNs) / NS_PER_S;
+        if (handData.predictHandSkeleton && this->last_pose.poseIsValid
+            && m_poseTargetTimestampNs.has_value()) {
+            double dt = ((double)targetTimestampNs - (double)*m_poseTargetTimestampNs) / NS_PER_S;
 
             if (dt > 0.0) {
                 linearVelocity[0] = (pose.vecPosition[0] - this->last_pose.vecPosition[0]) / dt;
@@ -357,42 +354,24 @@ bool Controller::OnPoseUpdate(uint64_t targetTimestampNs, float predictionS, Ffi
         vr_driver_input->UpdateScalarComponent(m_fingerHandles[3], rotPinky, 0.0);
         m_skeletonDirty = true;
     } else if (controllerMotion != nullptr) {
-        const bool animating = (m_lastThumbTouch != m_currentThumbTouch)
-            || (m_lastTriggerTouch != m_currentTriggerTouch);
+        const bool animating = m_thumbTouch.isAnimating() || m_triggerTouch.isAnimating();
         if (m_skeletonDirty || animating) {
-            if (m_lastThumbTouch != m_currentThumbTouch) {
-                m_thumbTouchAnimationProgress += 1.f / ANIMATION_FRAME_COUNT;
-                if (m_thumbTouchAnimationProgress > 1.f) {
-                    m_thumbTouchAnimationProgress = 0;
-                    m_lastThumbTouch = m_currentThumbTouch;
-                }
-            } else {
-                m_thumbTouchAnimationProgress = 0;
-            }
-
-            if (m_lastTriggerTouch != m_currentTriggerTouch) {
-                m_indexTouchAnimationProgress += 1.f / ANIMATION_FRAME_COUNT;
-                if (m_indexTouchAnimationProgress > 1.f) {
-                    m_indexTouchAnimationProgress = 0;
-                    m_lastTriggerTouch = m_currentTriggerTouch;
-                }
-            } else {
-                m_indexTouchAnimationProgress = 0;
-            }
+            m_thumbTouch.advance(1.f / ANIMATION_FRAME_COUNT);
+            m_triggerTouch.advance(1.f / ANIMATION_FRAME_COUNT);
 
             float indexCurl = 0.0;
             if (m_triggerValue > 0.0) {
                 indexCurl = 0.5 + m_triggerValue * 0.5;
-            } else if (m_lastTriggerTouch == 0) {
-                indexCurl = m_indexTouchAnimationProgress * 0.5;
+            } else if (!m_triggerTouch.from) {
+                indexCurl = m_triggerTouch.progress * 0.5;
             } else {
-                indexCurl = 0.5 - m_indexTouchAnimationProgress * 0.5;
+                indexCurl = 0.5 - m_triggerTouch.progress * 0.5;
             }
             vr_driver_input->UpdateScalarComponent(m_fingerHandles[0], indexCurl, 0.0);
             vr_driver_input->UpdateScalarComponent(m_fingerHandles[1], m_gripValue, 0.0);
 
             // Ring and pinky fingers are not tracked. Infer a more natural pose.
-            const float ringPinkyCurl = m_currentThumbTouch ? 1.0f : m_gripValue;
+            const float ringPinkyCurl = m_thumbTouch.target ? 1.0f : m_gripValue;
             vr_driver_input->UpdateScalarComponent(m_fingerHandles[2], ringPinkyCurl, 0.0);
             vr_driver_input->UpdateScalarComponent(m_fingerHandles[3], ringPinkyCurl, 0.0);
 
@@ -429,8 +408,7 @@ bool Controller::OnPoseUpdate(uint64_t targetTimestampNs, float predictionS, Ffi
                 Error("UpdateSkeletonComponentfailed.  Error: %i\n", err);
             }
 
-            m_skeletonDirty = (m_lastThumbTouch != m_currentThumbTouch)
-                || (m_lastTriggerTouch != m_currentTriggerTouch);
+            m_skeletonDirty = m_thumbTouch.isAnimating() || m_triggerTouch.isAnimating();
         }
     }
 
@@ -1215,18 +1193,18 @@ void Controller::GetBoneTransform(bool withController, vr::VRBoneTransform_t out
     }
 
     // thumb
-    GetThumbBoneTransform(withController, isLeftHand, m_lastThumbTouch, boneTransform1);
-    GetThumbBoneTransform(withController, isLeftHand, m_currentThumbTouch, boneTransform2);
+    GetThumbBoneTransform(withController, isLeftHand, m_thumbTouch.from, boneTransform1);
+    GetThumbBoneTransform(withController, isLeftHand, m_thumbTouch.target, boneTransform2);
     for (int boneIdx = 2; boneIdx < 6; boneIdx++) {
         outBoneTransform[boneIdx].position = Lerp(
             boneTransform1[boneIdx].position,
             boneTransform2[boneIdx].position,
-            m_thumbTouchAnimationProgress
+            m_thumbTouch.progress
         );
         outBoneTransform[boneIdx].orientation = Slerp(
             boneTransform1[boneIdx].orientation,
             boneTransform2[boneIdx].orientation,
-            m_thumbTouchAnimationProgress
+            m_thumbTouch.progress
         );
     }
 
@@ -1246,21 +1224,21 @@ void Controller::GetBoneTransform(bool withController, vr::VRBoneTransform_t out
         }
     } else {
         GetTriggerBoneTransform(
-            withController, isLeftHand, m_lastTriggerTouch, false, boneTransform1
+            withController, isLeftHand, m_triggerTouch.from, false, boneTransform1
         );
         GetTriggerBoneTransform(
-            withController, isLeftHand, m_currentTriggerTouch, false, boneTransform2
+            withController, isLeftHand, m_triggerTouch.target, false, boneTransform2
         );
         for (int boneIdx = 6; boneIdx < SKELETON_BONE_COUNT; boneIdx++) {
             outBoneTransform[boneIdx].position = Lerp(
                 boneTransform1[boneIdx].position,
                 boneTransform2[boneIdx].position,
-                m_indexTouchAnimationProgress
+                m_triggerTouch.progress
             );
             outBoneTransform[boneIdx].orientation = Slerp(
                 boneTransform1[boneIdx].orientation,
                 boneTransform2[boneIdx].orientation,
-                m_indexTouchAnimationProgress
+                m_triggerTouch.progress
             );
         }
     }
