@@ -664,6 +664,16 @@ fn set_color_mode(mode: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "android")]
+pub(crate) fn app_files_dir() -> Option<String> {
+    get_app_dir("getFilesDir").ok()
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn app_files_dir() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "android")]
 fn get_app_dir(method: &str) -> Result<String, String> {
     use balvr_system_info::{context, vm};
     use jni::objects::{JObject, JString};

@@ -30,6 +30,10 @@ const TEXT_DANGER: [f32; 4] = [1.0, 0.80, 0.80, 1.0];
 pub enum QuickMenuAction {
     ResumeGame,
     NewPanel,
+    OpenPassthroughShapes,
+    NewPassthroughRectangle,
+    ToggleHidePassthroughShapes,
+    BackToMain,
     ToggleKeyboard,
     Recenter,
     ToggleDarkRoom,
@@ -39,12 +43,21 @@ pub enum QuickMenuAction {
     Close,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QuickMenuPage {
+    #[default]
+    Main,
+    PassthroughShapes,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct QuickMenuState {
     pub overlay_mode: bool,
     pub edit_mode: bool,
     pub dark_room: bool,
     pub keyboard_shown: bool,
+    pub has_passthrough_shapes: bool,
+    pub passthrough_shapes_hidden: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -60,8 +73,22 @@ struct MenuItem {
     style: ButtonStyle,
 }
 
-fn items_for(state: QuickMenuState) -> Vec<MenuItem> {
-    let mut items = Vec::with_capacity(8);
+fn items_for(state: QuickMenuState, page: QuickMenuPage) -> Vec<MenuItem> {
+    if page == QuickMenuPage::PassthroughShapes {
+        return vec![
+            MenuItem {
+                action: QuickMenuAction::NewPassthroughRectangle,
+                label: "+ Rectangle".to_string(),
+                style: ButtonStyle::Primary,
+            },
+            MenuItem {
+                action: QuickMenuAction::BackToMain,
+                label: "< Back".to_string(),
+                style: ButtonStyle::Normal,
+            },
+        ];
+    }
+    let mut items = Vec::with_capacity(10);
     if state.overlay_mode && state.edit_mode {
         items.push(MenuItem {
             action: QuickMenuAction::ResumeGame,
@@ -75,6 +102,22 @@ fn items_for(state: QuickMenuState) -> Vec<MenuItem> {
             label: "+ New panel".to_string(),
             style: ButtonStyle::Normal,
         });
+        items.push(MenuItem {
+            action: QuickMenuAction::OpenPassthroughShapes,
+            label: "+ Passthrough shape >".to_string(),
+            style: ButtonStyle::Normal,
+        });
+        if state.has_passthrough_shapes {
+            items.push(MenuItem {
+                action: QuickMenuAction::ToggleHidePassthroughShapes,
+                label: if state.passthrough_shapes_hidden {
+                    "Show passthrough shapes".to_string()
+                } else {
+                    "Hide all passthrough shapes".to_string()
+                },
+                style: ButtonStyle::Normal,
+            });
+        }
         items.push(MenuItem {
             action: QuickMenuAction::ToggleKeyboard,
             label: if state.keyboard_shown {
@@ -144,6 +187,7 @@ fn upright_in_front(head: Pose, distance: f32) -> Pose {
 
 struct OpenQuickMenu {
     pose: Pose,
+    page: QuickMenuPage,
     hovered: Option<usize>,
     markers: [Option<PointerRay>; 2],
 }
@@ -162,6 +206,7 @@ impl QuickMenu {
     pub fn open(&mut self, head: Pose) {
         self.state = Some(OpenQuickMenu {
             pose: upright_in_front(head, MENU_DISTANCE_M),
+            page: QuickMenuPage::Main,
             hovered: None,
             markers: [None; 2],
         });
@@ -188,7 +233,7 @@ impl QuickMenu {
 
     pub fn frame(&self, state: QuickMenuState) -> Option<MenuFrame> {
         let open = self.state.as_ref()?;
-        let count = items_for(state).len();
+        let count = items_for(state, open.page).len();
         Some(MenuFrame {
             pose: open.pose,
             width_m: BUTTON_W_M + BUTTON_H_M * 0.90,
@@ -211,7 +256,7 @@ impl QuickMenu {
             self.prev_trigger = trigger;
             return (false, None);
         };
-        let items = items_for(state);
+        let items = items_for(state, open.page);
         let count = items.len();
         let half_w = BUTTON_W_M * 0.5 + BUTTON_H_M * 0.30;
         let half_h = Self::card_rows(count) * BUTTON_H_M * 0.5 + BUTTON_H_M * 0.10;
@@ -275,24 +320,38 @@ impl QuickMenu {
             }
         }
         open.hovered = hovered;
-        (hit_any, clicked)
+        match clicked {
+            Some(QuickMenuAction::OpenPassthroughShapes) => {
+                open.page = QuickMenuPage::PassthroughShapes;
+                open.hovered = None;
+                (hit_any, None)
+            }
+            Some(QuickMenuAction::BackToMain) => {
+                open.page = QuickMenuPage::Main;
+                open.hovered = None;
+                (hit_any, None)
+            }
+            other => (hit_any, other),
+        }
     }
 
     pub fn labels(&self, state: QuickMenuState) -> Vec<String> {
-        if self.state.is_none() {
+        let Some(open) = self.state.as_ref() else {
             return Vec::new();
-        }
-        let items = items_for(state);
+        };
+        let items = items_for(state, open.page);
         let mut labels = Vec::with_capacity(items.len() + 2);
-        labels.push(if state.overlay_mode {
-            "BALVR Quick Menu  ·  VR".to_string()
-        } else {
-            "BALVR Quick Menu  ·  Desktop".to_string()
+        labels.push(match open.page {
+            QuickMenuPage::PassthroughShapes => "Create Passthrough Shape".to_string(),
+            QuickMenuPage::Main if state.overlay_mode => "BALVR Quick Menu  ·  VR".to_string(),
+            QuickMenuPage::Main => "BALVR Quick Menu  ·  Desktop".to_string(),
         });
         for item in items {
             labels.push(item.label);
         }
-        labels.push(if state.overlay_mode {
+        labels.push(if open.page == QuickMenuPage::PassthroughShapes {
+            "Pick a shape to place in your room".to_string()
+        } else if state.overlay_mode {
             "Capture on panel for options  ·  Empty space to resume".to_string()
         } else {
             "Capture on panel for options  ·  Empty space to close".to_string()
@@ -304,7 +363,7 @@ impl QuickMenu {
         let Some(open) = self.state.as_ref() else {
             return Vec::new();
         };
-        let items = items_for(state);
+        let items = items_for(state, open.page);
         let count = items.len();
         let total_lines = (count + 2) as f32;
         let line_span = |idx: usize| [idx as f32 / total_lines, (idx + 1) as f32 / total_lines];

@@ -11,6 +11,7 @@ use crate::{
     desktop_panel::{DesktopPanel, KeyboardView, MenuFrame, PanelPicture},
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext, InteractionSourcesConfig},
+    passthrough_shapes::PassthroughShapes,
     quick_menu::{QuickMenu, QuickMenuAction, QuickMenuState},
     toast_banner::ToastBanner,
     wrist_watch::{WatchTelemetry, WristWatch},
@@ -31,8 +32,8 @@ use balvr_graphics::{
     CrtBaker, CrtEffect, CrtTarget, DecodedFrame, DesktopFrameBatcher, DesktopOverlayRenderer,
     DesktopPictureBlitter, DesktopPictureTarget, FoveatedFrame, GpuPassTimer, GraphicsContext,
     MenuQuad, OverlaySurface, PanelColor, PanelCompositing, PanelEffect, PanelFrameBlend,
-    PanelGeometry, PanelSurface, PanelSwapchainImage, PointerRay, QuadMaskParams, QuadPlaneMasker,
-    view_params_for_panel,
+    PanelGeometry, PanelSurface, PanelSwapchainImage, PassthroughRectDraw, PointerRay,
+    QuadMaskParams, QuadPlaneMasker, view_params_for_panel,
 };
 use balvr_packets::{
     DesktopGaze, DesktopPlayerState, DesktopShowSource, DesktopSourceDetail, DesktopStreamConfig,
@@ -1530,6 +1531,11 @@ pub struct DesktopStreamContext {
     watch_controllers: Arc<Mutex<[bool; 2]>>,
     live_fps: Arc<AtomicU32>,
     toast_banner: Mutex<ToastBanner>,
+    /// Room/head/hand-anchored passthrough cutout shapes (shared across Desktop <-> VR transitions).
+    passthrough_shapes: Arc<Mutex<PassthroughShapes>>,
+    /// Hysteresis deadline keeping the VR passthrough layer alive briefly after all cutout
+    /// rectangles leave the padded eye frustums, avoiding passthrough start/stop thrashing.
+    vr_cutout_visible_until: Mutex<Option<Instant>>,
 }
 
 impl DesktopStreamContext {
@@ -1541,6 +1547,7 @@ impl DesktopStreamContext {
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
         panel: Arc<Mutex<DesktopPanel>>,
+        passthrough_shapes: Arc<Mutex<PassthroughShapes>>,
         config: &DesktopStreamConfig,
         overlay_resolution: UVec2,
         panel_resolution: UVec2,
@@ -1551,6 +1558,7 @@ impl DesktopStreamContext {
             gfx_ctx,
             interaction_ctx,
             panel,
+            passthrough_shapes,
             config,
             overlay_resolution,
             panel_resolution,
@@ -1567,6 +1575,7 @@ impl DesktopStreamContext {
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
         panel: Arc<Mutex<DesktopPanel>>,
+        passthrough_shapes: Arc<Mutex<PassthroughShapes>>,
         overlay_resolution: UVec2,
         panel_resolution: UVec2,
         refresh_rate_hint: f32,
@@ -1592,6 +1601,7 @@ impl DesktopStreamContext {
             gfx_ctx,
             interaction_ctx,
             panel,
+            passthrough_shapes,
             &config,
             overlay_resolution,
             panel_resolution,
@@ -1606,6 +1616,7 @@ impl DesktopStreamContext {
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
         panel: Arc<Mutex<DesktopPanel>>,
+        passthrough_shapes: Arc<Mutex<PassthroughShapes>>,
         config: &DesktopStreamConfig,
         overlay_resolution: UVec2,
         panel_resolution: UVec2,
@@ -1854,6 +1865,8 @@ impl DesktopStreamContext {
             watch_controllers: Arc::new(Mutex::new([false, false])),
             live_fps: Arc::new(AtomicU32::new(0)),
             toast_banner: Mutex::new(ToastBanner::default()),
+            passthrough_shapes,
+            vr_cutout_visible_until: Mutex::new(None),
         };
 
         this.update_reference_space();
@@ -1869,6 +1882,7 @@ impl DesktopStreamContext {
         if !active {
             self.close_quick_menu();
             self.panel.lock().close_menu();
+            self.passthrough_shapes.lock().close_menu();
         }
         self.sync_overlay_input_captured();
         let stream_active = active || self.panel.lock().has_pinned_panels();
@@ -2066,9 +2080,80 @@ impl DesktopStreamContext {
         }
     }
 
+    /// Ticks passthrough shapes, frustum-culls them against both eye views, and returns only the
+    /// visible rects to draw inline inside `StreamRenderer`'s VR eye render pass.
+    ///
+    /// Also tracks a padded wakeup frustum (+~14 deg margin) with 800 ms cooldown hysteresis so
+    /// the OpenXR passthrough layer and alpha-blended `VR_PROJ` turn completely OFF when the user
+    /// is not looking toward any cutout rectangle, and wake up cleanly before a rect enters view.
+    pub fn tick_and_take_vr_passthrough_rects(
+        &self,
+        head: Pose,
+        eye_views: &[ViewParams; 2],
+    ) -> Vec<PassthroughRectDraw> {
+        let now = Instant::now();
+        let edit_mode = self.is_overlay_edit_mode();
+        let all_rects = {
+            let mut shapes = self.passthrough_shapes.lock();
+            if shapes.is_empty() {
+                *self.vr_cutout_visible_until.lock() = None;
+                return Vec::new();
+            }
+            shapes.tick(now, head, *self.hand_grips.lock());
+            shapes.draw_list(true, edit_mode)
+        };
+        if all_rects.is_empty() {
+            *self.vr_cutout_visible_until.lock() = None;
+            return Vec::new();
+        }
+
+        let vps = [
+            balvr_graphics::eye_view_projection(&eye_views[0]),
+            balvr_graphics::eye_view_projection(&eye_views[1]),
+        ];
+        let any_cutout_near_view = all_rects
+            .iter()
+            .any(|r| r.cutout_weight > 1e-4 && rect_intersects_eye_frustums(r, &vps, 1.28));
+        {
+            let mut until = self.vr_cutout_visible_until.lock();
+            if any_cutout_near_view {
+                *until = Some(now + Duration::from_millis(800));
+            } else if until.is_some_and(|t| now >= t) {
+                *until = None;
+            }
+        }
+
+        all_rects
+            .into_iter()
+            .filter(|r| rect_intersects_eye_frustums(r, &vps, 1.08))
+            .collect()
+    }
+
+    pub fn has_active_passthrough_cutout(&self) -> bool {
+        let overlay_mode = self.host_mode.is_overlay();
+        let edit_mode = !overlay_mode || self.is_overlay_edit_mode();
+        let has_cutout = self
+            .passthrough_shapes
+            .lock()
+            .any_active_cutout(overlay_mode, edit_mode);
+        if !has_cutout {
+            return false;
+        }
+        if overlay_mode {
+            self.vr_cutout_visible_until
+                .lock()
+                .is_some_and(|until| Instant::now() < until)
+        } else {
+            true
+        }
+    }
+
     pub fn wants_passthrough_layer(&self) -> bool {
         let flashlights = self.host_mode.flashlights();
-        !self.dark_room() || flashlights[0] || flashlights[1]
+        !self.dark_room()
+            || flashlights[0]
+            || flashlights[1]
+            || self.has_active_passthrough_cutout()
     }
 
     /// Live HMD pose in STAGE space (falling back to the last cached `panel.head_pose()`).
@@ -2098,6 +2183,19 @@ impl DesktopStreamContext {
     }
 
     fn toggle_panel_or_quick_menu(&mut self) {
+        let head = self.current_head_pose();
+        {
+            let mut shapes = self.passthrough_shapes.lock();
+            if shapes.is_menu_open() {
+                shapes.close_menu();
+                return;
+            }
+            if shapes.toggle_hovered_menu(head) {
+                self.quick_menu.lock().close();
+                self.panel.lock().close_menu();
+                return;
+            }
+        }
         let (menu_open, aimed_at_panel) = {
             let panel = self.panel.lock();
             (
@@ -2111,7 +2209,6 @@ impl DesktopStreamContext {
             self.quick_menu.lock().close();
             self.panel.lock().toggle_menu();
         } else {
-            let head = self.current_head_pose();
             let mut qm = self.quick_menu.lock();
             if qm.is_open() {
                 qm.close();
@@ -2193,6 +2290,7 @@ impl DesktopStreamContext {
             let input_mode = self.host_mode.input_mode();
             let quick_menu = Arc::clone(&self.quick_menu);
             let pending_quick_actions = Arc::clone(&self.pending_quick_actions);
+            let passthrough_shapes = Arc::clone(&self.passthrough_shapes);
             let hand_grips = Arc::clone(&self.hand_grips);
             let wrist_watch = Arc::clone(&self.wrist_watch);
             let watch_battery = Arc::clone(&self.watch_battery);
@@ -2216,6 +2314,7 @@ impl DesktopStreamContext {
                     input_mode,
                     quick_menu,
                     pending_quick_actions,
+                    passthrough_shapes,
                     hand_grips,
                     wrist_watch,
                     watch_battery,
@@ -2633,6 +2732,57 @@ impl DesktopStreamContext {
         let pinned_only = overlay_mode && !self.is_overlay_edit_mode();
         let dark_room = self.dark_room();
         let flashlights = self.host_mode.flashlights();
+        let head_pose = Pose {
+            position: (eye_views[0].pose.position + eye_views[1].pose.position) * 0.5,
+            orientation: eye_views[0]
+                .pose
+                .orientation
+                .slerp(eye_views[1].pose.orientation, 0.5),
+        };
+        let (
+            passthrough_rects,
+            has_passthrough_shapes,
+            passthrough_shapes_hidden,
+            shape_menu_frame,
+            shape_menu_quads,
+            shape_menu_labels,
+            shape_markers,
+        ) = {
+            let mut shapes = self.passthrough_shapes.lock();
+            // In VR overlay mode, `StreamRenderer` already ticked & drew `passthrough_rects`
+            // inline inside its single-pass GMEM eye render pass (zero extra pass!).
+            let rects = if overlay_mode {
+                Vec::new()
+            } else {
+                if views_valid {
+                    shapes.tick(Instant::now(), head_pose, *self.hand_grips.lock());
+                }
+                shapes.draw_list(false, !pinned_only)
+            };
+            let smf = if pinned_only {
+                None
+            } else {
+                shapes.menu_frame()
+            };
+            let (smq, sml) = if smf.is_some() {
+                (shapes.menu_quads(), shapes.menu_labels())
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            (
+                rects,
+                !shapes.is_empty(),
+                shapes.globally_hidden(),
+                smf,
+                smq,
+                sml,
+                if pinned_only {
+                    [None, None]
+                } else {
+                    shapes.markers()
+                },
+            )
+        };
         let (
             looked,
             mut pictures,
@@ -2660,6 +2810,8 @@ impl DesktopStreamContext {
                 edit_mode: !pinned_only,
                 dark_room,
                 keyboard_shown: panel.keyboard_shown(),
+                has_passthrough_shapes,
+                passthrough_shapes_hidden,
             };
             let qm = self.quick_menu.lock();
             let qm_open = qm.is_open();
@@ -2669,6 +2821,13 @@ impl DesktopStreamContext {
                     qm.quads(qm_state),
                     qm.labels(qm_state),
                     qm.markers(),
+                )
+            } else if shape_menu_frame.is_some() {
+                (
+                    shape_menu_frame,
+                    shape_menu_quads,
+                    shape_menu_labels,
+                    shape_markers,
                 )
             } else {
                 let mf = if pinned_only {
@@ -2702,7 +2861,11 @@ impl DesktopStreamContext {
                 let panel_markers = panel.aim_markers();
                 [0, 1]
                     .into_iter()
-                    .filter_map(|hand| qm_markers[hand].or(panel_markers[hand]))
+                    .filter_map(|hand| {
+                        qm_markers[hand]
+                            .or(shape_markers[hand])
+                            .or(panel_markers[hand])
+                    })
                     .collect::<Vec<_>>()
             };
             (
@@ -3382,8 +3545,16 @@ impl DesktopStreamContext {
             }
         }
 
-        let needs_dark_room_pass = dark_room && (flashlights[0] || flashlights[1]);
-        let has_panels = needs_dark_room_pass || !surfaces.is_empty() || !panel_pointers.is_empty();
+        let has_shape_cutouts = passthrough_rects.iter().any(|r| r.cutout_weight > 1e-4);
+        let has_shape_glass = passthrough_rects
+            .iter()
+            .any(|r| r.glass_weight > 1e-4 || r.outline_weight > 1e-4);
+        let needs_dark_room_pass =
+            dark_room && (flashlights[0] || flashlights[1] || has_shape_cutouts);
+        let has_panels = needs_dark_room_pass
+            || !surfaces.is_empty()
+            || !panel_pointers.is_empty()
+            || has_shape_glass;
         let draw_into_vr_eyes = vr_targets.is_some() && promoted_quads.is_empty();
         if let HostMode::VrOverlay { layer_budget, .. } = &mut self.host_mode {
             layer_budget.drew_into_vr_proj = has_panels && draw_into_vr_eyes;
@@ -3471,6 +3642,17 @@ impl DesktopStreamContext {
                     ray.hit.hash(&mut h);
                     ray.pressed.hash(&mut h);
                     ray.right.hash(&mut h);
+                }
+                passthrough_rects.len().hash(&mut h);
+                for rect in &passthrough_rects {
+                    for v in [rect.center, rect.right, rect.up] {
+                        ((v.x * 1000.0).round() as i32).hash(&mut h);
+                        ((v.y * 1000.0).round() as i32).hash(&mut h);
+                        ((v.z * 1000.0).round() as i32).hash(&mut h);
+                    }
+                    ((rect.glass_weight * 255.0).round() as u8).hash(&mut h);
+                    ((rect.outline_weight * 255.0).round() as u8).hash(&mut h);
+                    rect.highlighted.hash(&mut h);
                 }
                 h.finish()
             } else {
@@ -3708,6 +3890,7 @@ impl DesktopStreamContext {
                         panel_pointers,
                         needs_dark_room_pass,
                         flashlight_holes,
+                        &passthrough_rects,
                     );
                     rec.timer_end(&mut self.gpu_timer, TIMED_PANELS_PASS);
                 }
@@ -4288,6 +4471,7 @@ fn desktop_input_loop(
     input_mode: InputHostMode,
     quick_menu: Arc<Mutex<QuickMenu>>,
     pending_quick_actions: Arc<Mutex<Vec<QuickMenuAction>>>,
+    passthrough_shapes: Arc<Mutex<PassthroughShapes>>,
     hand_grips: Arc<Mutex<[Option<Pose>; 2]>>,
     wrist_watch: Arc<Mutex<WristWatch>>,
     watch_battery: Arc<Mutex<Option<(u8, bool)>>>,
@@ -4607,6 +4791,10 @@ fn desktop_input_loop(
             let mut panel = panel.lock();
             panel.set_clock(now_instant);
             panel.set_gaze(gaze);
+            let (has_passthrough_shapes, passthrough_shapes_hidden) = {
+                let shapes = passthrough_shapes.lock();
+                (!shapes.is_empty(), shapes.globally_hidden())
+            };
             let qm_hit = if matches!(tick_mode, InputTickMode::Interactive { .. }) {
                 let dark_room_on = match &input_mode {
                     InputHostMode::Desktop { dark_room } => dark_room.load(Ordering::Relaxed),
@@ -4617,6 +4805,8 @@ fn desktop_input_loop(
                     edit_mode: !pinned_only,
                     dark_room: dark_room_on,
                     keyboard_shown: panel.keyboard_shown(),
+                    has_passthrough_shapes,
+                    passthrough_shapes_hidden,
                 };
                 let (hit, action) = quick_menu.lock().poll(qm_state, aims, trigger, pinned_only);
                 if let Some(action) = action {
@@ -4626,6 +4816,15 @@ fn desktop_input_loop(
             } else {
                 false
             };
+            let shape_hit = passthrough_shapes.lock().poll_input(
+                head,
+                aims,
+                grips,
+                trigger,
+                squeeze,
+                !pinned_only && !qm_hit && !panel.menu_open(),
+            );
+            let ui_hit = qm_hit || shape_hit;
             let (
                 pointers,
                 cursor,
@@ -4651,21 +4850,23 @@ fn desktop_input_loop(
                 // A fist has no click ray, but the grab still needs the ray it closed on.
                 panel.set_aims(grab_aims);
                 panel.set_hand_tips(tips);
-                panel.update(head, grips, squeeze, stick, dt);
+                let panel_squeeze = if shape_hit { [false; 2] } else { squeeze };
+                panel.update(head, grips, panel_squeeze, stick, dt);
                 if menu {
                     quick_menu.lock().close();
+                    passthrough_shapes.lock().close_menu();
                     panel.toggle_menu();
                     info!("Thumb-ring pinch: panel menu");
                 }
-                let panel_trigger = if qm_hit { [false; 2] } else { trigger };
+                let panel_trigger = if ui_hit { [false; 2] } else { trigger };
                 (
                     panel.poll_pointer(aims, panel_trigger, thumb),
-                    if qm_hit {
+                    if ui_hit {
                         None
                     } else {
                         panel.poll_cursor(aims)
                     },
-                    if qm_hit {
+                    if ui_hit {
                         None
                     } else {
                         panel.poll_scroll(aims, stick, dt)
@@ -4989,6 +5190,66 @@ impl GazeFollow {
         }
         None
     }
+}
+
+/// Conservative clip-space frustum intersection test for a 3D passthrough rectangle against both
+/// eyes' view-projection matrices, padded to `[-ndc_margin, +ndc_margin]` in NDC X/Y.
+/// Properly clips edges that straddle the near plane so large or close rectangles never false-cull.
+fn rect_intersects_eye_frustums(
+    rect: &PassthroughRectDraw,
+    vps: &[balvr_common::glam::Mat4; 2],
+    ndc_margin: f32,
+) -> bool {
+    const W_NEAR: f32 = 0.02;
+    let corners = [
+        rect.center - rect.right - rect.up,
+        rect.center + rect.right - rect.up,
+        rect.center + rect.right + rect.up,
+        rect.center - rect.right + rect.up,
+    ];
+    for vp in vps {
+        let clip = corners.map(|p| *vp * p.extend(1.0));
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut any_front = false;
+
+        let mut push_clip = |c: balvr_common::glam::Vec4| {
+            let inv_w = 1.0 / c.w;
+            let nx = c.x * inv_w;
+            let ny = c.y * inv_w;
+            min_x = min_x.min(nx);
+            max_x = max_x.max(nx);
+            min_y = min_y.min(ny);
+            max_y = max_y.max(ny);
+            any_front = true;
+        };
+
+        for i in 0..4 {
+            let a = clip[i];
+            let b = clip[(i + 1) % 4];
+            let a_in = a.w > W_NEAR;
+            let b_in = b.w > W_NEAR;
+            if a_in {
+                push_clip(a);
+            }
+            if a_in != b_in {
+                let t = (W_NEAR - a.w) / (b.w - a.w);
+                push_clip(a.lerp(b, t));
+            }
+        }
+
+        if any_front
+            && max_x >= -ndc_margin
+            && min_x <= ndc_margin
+            && max_y >= -ndc_margin
+            && min_y <= ndc_margin
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

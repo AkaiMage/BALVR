@@ -103,6 +103,24 @@ const SHADERS: &[ShaderSpec] = &[
         defines: &[],
     },
     ShaderSpec {
+        input: "resources/passthrough_rect_vertex.glsl",
+        stage: "vert",
+        output: "passthrough_rect.vert.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/passthrough_rect_fragment.glsl",
+        stage: "frag",
+        output: "passthrough_rect_cutout.frag.spv",
+        defines: &["CUTOUT"],
+    },
+    ShaderSpec {
+        input: "resources/passthrough_rect_fragment.glsl",
+        stage: "frag",
+        output: "passthrough_rect_glass.frag.spv",
+        defines: &[],
+    },
+    ShaderSpec {
         input: "resources/quad_plane_mask_vertex.glsl",
         stage: "vert",
         output: "quad_plane_mask.vert.spv",

@@ -53,6 +53,14 @@ const DARK_ROOM_FLASHLIGHT_VERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/dark_room_flashlight.vert.spv"));
 const DARK_ROOM_FLASHLIGHT_FRAG_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/dark_room_flashlight.frag.spv"));
+const PASSTHROUGH_RECT_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/passthrough_rect.vert.spv"));
+const PASSTHROUGH_RECT_CUTOUT_FRAG_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/passthrough_rect_cutout.frag.spv"
+));
+const PASSTHROUGH_RECT_GLASS_FRAG_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/passthrough_rect_glass.frag.spv"));
 const OVERLAY_MENU_VERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/overlay_menu_vertex.vert.spv"));
 const OVERLAY_MENU_FRAG_SPV: &[u8] =
@@ -1872,6 +1880,234 @@ impl Drop for CrtBaker {
     }
 }
 
+/// A 3D passthrough rectangle to punch through VR/Dark Room and/or draw as frosted glass/outline.
+#[derive(Clone, Copy, Debug)]
+pub struct PassthroughRectDraw {
+    pub center: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub cutout_weight: f32,
+    pub glass_weight: f32,
+    pub outline_weight: f32,
+    pub highlighted: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct PassthroughRectPush {
+    pub vp: [f32; 16],
+    pub center_halfw: [f32; 4],
+    pub right_halfh: [f32; 4],
+    pub up_cutout: [f32; 4],
+    pub glass_outline: [f32; 4],
+}
+
+/// Lightweight inline pipelines for drawing 3D passthrough rectangles directly inside an existing
+/// color-only render pass (such as `StreamDirect` / `StreamStaged`), avoiding a separate GMEM
+/// load/store pass or depth attachment on mobile GPUs.
+pub(crate) struct InlinePassthroughRectPipelines {
+    layout: vk::PipelineLayout,
+    cutout: vk::Pipeline,
+    glass: vk::Pipeline,
+}
+
+impl InlinePassthroughRectPipelines {
+    pub(crate) fn new(
+        device: &ash::Device,
+        pipeline_cache: vk::PipelineCache,
+        render_pass: vk::RenderPass,
+    ) -> Self {
+        let push_ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: std::mem::size_of::<PassthroughRectPush>() as u32,
+        }];
+        let layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_ranges),
+                    None,
+                )
+                .expect("vkCreatePipelineLayout (InlinePassthroughRect) failed")
+        };
+        let vs = create_shader_module(device, PASSTHROUGH_RECT_VERT_SPV);
+        let cutout_fs = create_shader_module(device, PASSTHROUGH_RECT_CUTOUT_FRAG_SPV);
+        let glass_fs = create_shader_module(device, PASSTHROUGH_RECT_GLASS_FRAG_SPV);
+
+        let entry = c"main";
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+        let make_pipe = |fs: vk::ShaderModule, blend: vk::PipelineColorBlendAttachmentState| {
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(vs)
+                    .name(entry),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(fs)
+                    .name(entry),
+            ];
+            let blend_attachments = [blend];
+            let color_blend =
+                vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+            let info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport_state)
+                .rasterization_state(&raster)
+                .multisample_state(&multisample)
+                .color_blend_state(&color_blend)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .render_pass(render_pass)
+                .subpass(0);
+            unsafe {
+                device
+                    .create_graphics_pipelines(pipeline_cache, &[info], None)
+                    .expect("vkCreateGraphicsPipelines (InlinePassthroughRect) failed")[0]
+            }
+        };
+
+        let cutout = make_pipe(
+            cutout_fs,
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ZERO)
+                .dst_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::MIN)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+        );
+        let glass = make_pipe(
+            glass_fs,
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+        );
+
+        unsafe {
+            device.destroy_shader_module(vs, None);
+            device.destroy_shader_module(cutout_fs, None);
+            device.destroy_shader_module(glass_fs, None);
+        }
+
+        Self {
+            layout,
+            cutout,
+            glass,
+        }
+    }
+
+    pub(crate) unsafe fn record(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        view_proj: [f32; 16],
+        rects: &[PassthroughRectDraw],
+    ) {
+        if rects.is_empty() {
+            return;
+        }
+        if rects.iter().any(|r| r.cutout_weight > 1e-4) {
+            unsafe {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.cutout);
+                for rect in rects.iter().filter(|r| r.cutout_weight > 1e-4) {
+                    let push = PassthroughRectPush {
+                        vp: view_proj,
+                        center_halfw: [
+                            rect.center.x,
+                            rect.center.y,
+                            rect.center.z,
+                            rect.right.length(),
+                        ],
+                        right_halfh: [rect.right.x, rect.right.y, rect.right.z, rect.up.length()],
+                        up_cutout: [rect.up.x, rect.up.y, rect.up.z, rect.cutout_weight],
+                        glass_outline: [0.0; 4],
+                    };
+                    device.cmd_push_constants(
+                        cmd,
+                        self.layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        as_bytes(&push),
+                    );
+                    device.cmd_draw(cmd, 6, 1, 0, 0);
+                }
+            }
+        }
+        if rects
+            .iter()
+            .any(|r| r.glass_weight > 1e-4 || r.outline_weight > 1e-4)
+        {
+            unsafe {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.glass);
+                for rect in rects
+                    .iter()
+                    .filter(|r| r.glass_weight > 1e-4 || r.outline_weight > 1e-4)
+                {
+                    let push = PassthroughRectPush {
+                        vp: view_proj,
+                        center_halfw: [
+                            rect.center.x,
+                            rect.center.y,
+                            rect.center.z,
+                            rect.right.length(),
+                        ],
+                        right_halfh: [rect.right.x, rect.right.y, rect.right.z, rect.up.length()],
+                        up_cutout: [rect.up.x, rect.up.y, rect.up.z, rect.cutout_weight],
+                        glass_outline: [
+                            rect.glass_weight,
+                            rect.outline_weight,
+                            if rect.highlighted { 1.0 } else { 0.0 },
+                            0.0,
+                        ],
+                    };
+                    device.cmd_push_constants(
+                        cmd,
+                        self.layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        as_bytes(&push),
+                    );
+                    device.cmd_draw(cmd, 6, 1, 0, 0);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn destroy(&self, device: &ash::Device) {
+        unsafe {
+            device.destroy_pipeline(self.cutout, None);
+            device.destroy_pipeline(self.glass, None);
+            device.destroy_pipeline_layout(self.layout, None);
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DarkRoomFlashlightPush {
@@ -1906,6 +2142,8 @@ enum PanelModePipelines {
 struct PanelPipelineSet {
     render_pass: vk::RenderPass,
     plain_no_stencil: PanelPipeVariants,
+    passthrough_cutout: vk::Pipeline,
+    passthrough_glass: vk::Pipeline,
     mode: PanelModePipelines,
 }
 
@@ -1915,6 +2153,8 @@ impl PanelPipelineSet {
             for pipe in self.plain_no_stencil {
                 device.destroy_pipeline(pipe, None);
             }
+            device.destroy_pipeline(self.passthrough_cutout, None);
+            device.destroy_pipeline(self.passthrough_glass, None);
             match &self.mode {
                 PanelModePipelines::Standalone {
                     plain_write_stencil,
@@ -2022,6 +2262,7 @@ pub struct PanelGeometry {
     panel_layout: vk::PipelineLayout,
     pointer_layout: vk::PipelineLayout,
     flashlight_layout: vk::PipelineLayout,
+    passthrough_rect_layout: vk::PipelineLayout,
     plain_set: PanelPipelineSet,
     fdm: PanelFdm,
     depth: RefCell<Option<DepthAttachment>>,
@@ -2061,6 +2302,7 @@ fn build_panel_pipeline_set(
     panel_layout: vk::PipelineLayout,
     pointer_layout: vk::PipelineLayout,
     flashlight_layout: vk::PipelineLayout,
+    passthrough_rect_layout: vk::PipelineLayout,
     panel_vs: vk::ShaderModule,
     panel_plain_fs: vk::ShaderModule,
     panel_cutout_fs: vk::ShaderModule,
@@ -2068,6 +2310,9 @@ fn build_panel_pipeline_set(
     pointer_fs: vk::ShaderModule,
     flashlight_vs: vk::ShaderModule,
     flashlight_fs: vk::ShaderModule,
+    passthrough_vs: vk::ShaderModule,
+    passthrough_cutout_fs: vk::ShaderModule,
+    passthrough_glass_fs: vk::ShaderModule,
 ) -> PanelPipelineSet {
     let color_att = vk::AttachmentDescription::default()
         .format(color_format)
@@ -2420,6 +2665,25 @@ fn build_panel_pipeline_set(
         }
     };
 
+    let passthrough_cutout_blend = vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::ZERO)
+        .dst_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+        .alpha_blend_op(vk::BlendOp::MIN)
+        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    let passthrough_glass_blend = vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(vk::ColorComponentFlags::RGBA);
+
     PanelPipelineSet {
         render_pass,
         plain_no_stencil: make_panel_variants(
@@ -2428,6 +2692,25 @@ fn build_panel_pipeline_set(
             panel_layout,
             ds_plain,
             no_blend,
+        ),
+        passthrough_cutout: make_pipe(
+            passthrough_vs,
+            passthrough_cutout_fs,
+            passthrough_rect_layout,
+            vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(false)
+                .depth_write_enable(false),
+            passthrough_cutout_blend,
+        ),
+        passthrough_glass: make_pipe(
+            passthrough_vs,
+            passthrough_glass_fs,
+            passthrough_rect_layout,
+            vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true)
+                .depth_write_enable(false)
+                .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL),
+            passthrough_glass_blend,
         ),
         mode,
     }
@@ -2454,6 +2737,7 @@ fn overlay_screen_bounds(
     swapchain: UVec2,
     panels: &[PanelSurface],
     pointers: &[PointerRay],
+    passthrough_rects: &[PassthroughRectDraw],
 ) -> Option<vk::Rect2D> {
     let full = vk::Rect2D {
         offset: vk::Offset2D { x: 0, y: 0 },
@@ -2512,6 +2796,40 @@ fn overlay_screen_bounds(
     for ptr in pointers {
         if !include(ptr.origin) || !include(ptr.end) {
             return Some(full);
+        }
+    }
+    for rect in passthrough_rects {
+        let corners = [
+            view_proj * (rect.center - rect.right - rect.up).extend(1.0),
+            view_proj * (rect.center + rect.right - rect.up).extend(1.0),
+            view_proj * (rect.center + rect.right + rect.up).extend(1.0),
+            view_proj * (rect.center - rect.right + rect.up).extend(1.0),
+        ];
+        const NEAR_W: f32 = 0.05;
+        // Clip the 4-vertex polygon against clip.w >= NEAR_W so rectangles behind the head are
+        // culled completely (0 ms GPU) and rectangles partially crossing the near plane stay
+        // tightly bounded instead of falling back to full-screen GMEM load/store.
+        for i in 0..4 {
+            let a = corners[i];
+            let b = corners[(i + 1) % 4];
+            let a_in = a.w >= NEAR_W;
+            let b_in = b.w >= NEAR_W;
+            let mut push_clip = |c: Vec4| {
+                let inv_w = 1.0 / c.w;
+                let sx = (c.x * inv_w * 0.5 + 0.5) * viewport.x as f32;
+                let sy = (c.y * inv_w * 0.5 + 0.5) * viewport.y as f32;
+                min_x = min_x.min(sx);
+                min_y = min_y.min(sy);
+                max_x = max_x.max(sx);
+                max_y = max_y.max(sy);
+            };
+            if a_in {
+                push_clip(a);
+            }
+            if a_in != b_in {
+                let t = (NEAR_W - a.w) / (b.w - a.w);
+                push_clip(a + (b - a) * t);
+            }
         }
     }
 
@@ -2612,6 +2930,20 @@ impl PanelGeometry {
                 )
                 .expect("vkCreatePipelineLayout (DarkRoomFlashlight) failed")
         };
+        let passthrough_rect_push_ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: std::mem::size_of::<PassthroughRectPush>() as u32,
+        }];
+        let passthrough_rect_layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .push_constant_ranges(&passthrough_rect_push_ranges),
+                    None,
+                )
+                .expect("vkCreatePipelineLayout (PassthroughRect) failed")
+        };
 
         // Cap mipmapped anisotropy at 8x (halves worst-case texture taps on oblique panels vs 16x);
         // apply a -1.0 LOD bias so 2x2 box-filtered mipmaps + OpenXR compositor resampling don't
@@ -2679,6 +3011,9 @@ impl PanelGeometry {
         let pointer_fs = create_shader_module(device, POINTER_FRAG_SPV);
         let flashlight_vs = create_shader_module(device, DARK_ROOM_FLASHLIGHT_VERT_SPV);
         let flashlight_fs = create_shader_module(device, DARK_ROOM_FLASHLIGHT_FRAG_SPV);
+        let passthrough_vs = create_shader_module(device, PASSTHROUGH_RECT_VERT_SPV);
+        let passthrough_cutout_fs = create_shader_module(device, PASSTHROUGH_RECT_CUTOUT_FRAG_SPV);
+        let passthrough_glass_fs = create_shader_module(device, PASSTHROUGH_RECT_GLASS_FRAG_SPV);
 
         let plain_set = build_panel_pipeline_set(
             device,
@@ -2691,6 +3026,7 @@ impl PanelGeometry {
             panel_layout,
             pointer_layout,
             flashlight_layout,
+            passthrough_rect_layout,
             panel_vs,
             panel_plain_fs,
             panel_cutout_fs,
@@ -2698,6 +3034,9 @@ impl PanelGeometry {
             pointer_fs,
             flashlight_vs,
             flashlight_fs,
+            passthrough_vs,
+            passthrough_cutout_fs,
+            passthrough_glass_fs,
         );
         let fdm_set = core.supports_fragment_density_map.then(|| {
             build_panel_pipeline_set(
@@ -2711,6 +3050,7 @@ impl PanelGeometry {
                 panel_layout,
                 pointer_layout,
                 flashlight_layout,
+                passthrough_rect_layout,
                 panel_vs,
                 panel_plain_fs,
                 panel_cutout_fs,
@@ -2718,6 +3058,9 @@ impl PanelGeometry {
                 pointer_fs,
                 flashlight_vs,
                 flashlight_fs,
+                passthrough_vs,
+                passthrough_cutout_fs,
+                passthrough_glass_fs,
             )
         });
         core.save_pipeline_cache();
@@ -2730,6 +3073,9 @@ impl PanelGeometry {
             device.destroy_shader_module(pointer_fs, None);
             device.destroy_shader_module(flashlight_vs, None);
             device.destroy_shader_module(flashlight_fs, None);
+            device.destroy_shader_module(passthrough_vs, None);
+            device.destroy_shader_module(passthrough_cutout_fs, None);
+            device.destroy_shader_module(passthrough_glass_fs, None);
         }
 
         let fdm = match (
@@ -2761,6 +3107,7 @@ impl PanelGeometry {
             panel_layout,
             pointer_layout,
             flashlight_layout,
+            passthrough_rect_layout,
             plain_set,
             fdm,
             depth: RefCell::new(None),
@@ -2968,6 +3315,7 @@ impl PanelGeometry {
                     pointers,
                     false,
                     [None, None],
+                    &[],
                 );
             });
     }
@@ -2988,6 +3336,7 @@ impl PanelGeometry {
         pointers: &[PointerRay],
         dark_room: bool,
         flashlights: [[Option<FlashlightHole>; 2]; 2],
+        passthrough_rects: &[PassthroughRectDraw],
     ) {
         if swapchain.x == 0 || swapchain.y == 0 || viewport.x == 0 || viewport.y == 0 {
             return;
@@ -3127,6 +3476,7 @@ impl PanelGeometry {
                 pointers,
                 dark_room,
                 flashlights[eye],
+                passthrough_rects,
             );
         }
     }
@@ -3147,6 +3497,7 @@ impl PanelGeometry {
         pointers: &[PointerRay],
         dark_room: bool,
         flashlights: [Option<FlashlightHole>; 2],
+        passthrough_rects: &[PassthroughRectDraw],
     ) {
         let (pipes, active_fdm_image) = match (foveation_image, self.fdm.pipelines()) {
             (Some(raw), Some(fdm_pipes)) => (fdm_pipes, Some(raw)),
@@ -3171,9 +3522,14 @@ impl PanelGeometry {
         // Vulkan `render_area` to the tile-aligned screen-space bounds of visible panels and
         // pointers so Adreno's tile-based GPU only loads/stores the touched GMEM tiles.
         let render_area = if self.load_existing {
-            let Some(bounds) =
-                overlay_screen_bounds(view_proj_mat, viewport, swapchain, panels, pointers)
-            else {
+            let Some(bounds) = overlay_screen_bounds(
+                view_proj_mat,
+                viewport,
+                swapchain,
+                panels,
+                pointers,
+                passthrough_rects,
+            ) else {
                 return;
             };
             bounds
@@ -3259,6 +3615,40 @@ impl PanelGeometry {
                     as_bytes(&push),
                 );
                 device.cmd_draw(cmd, 3, 1, 0, 0);
+            }
+
+            // Punch 3D passthrough rectangle cutouts into the alpha channel (VR eye swapchain or
+            // Desktop Dark Room background) using MIN blend so overlapping cutouts compose cleanly.
+            if (dark_room || self.load_existing)
+                && passthrough_rects.iter().any(|r| r.cutout_weight > 1e-4)
+            {
+                device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipes.passthrough_cutout,
+                );
+                for rect in passthrough_rects.iter().filter(|r| r.cutout_weight > 1e-4) {
+                    let push = PassthroughRectPush {
+                        vp: view_proj,
+                        center_halfw: [
+                            rect.center.x,
+                            rect.center.y,
+                            rect.center.z,
+                            rect.right.length(),
+                        ],
+                        right_halfh: [rect.right.x, rect.right.y, rect.right.z, rect.up.length()],
+                        up_cutout: [rect.up.x, rect.up.y, rect.up.z, rect.cutout_weight],
+                        glass_outline: [0.0; 4],
+                    };
+                    device.cmd_push_constants(
+                        cmd,
+                        self.passthrough_rect_layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        as_bytes(&push),
+                    );
+                    device.cmd_draw(cmd, 6, 1, 0, 0);
+                }
             }
 
             let draw_one_panel = |panel: &PanelSurface, variants: PanelPipeVariants| {
@@ -3437,6 +3827,47 @@ impl PanelGeometry {
                 }
             }
 
+            if passthrough_rects
+                .iter()
+                .any(|r| r.glass_weight > 1e-4 || r.outline_weight > 1e-4)
+            {
+                device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipes.passthrough_glass,
+                );
+                for rect in passthrough_rects
+                    .iter()
+                    .filter(|r| r.glass_weight > 1e-4 || r.outline_weight > 1e-4)
+                {
+                    let push = PassthroughRectPush {
+                        vp: view_proj,
+                        center_halfw: [
+                            rect.center.x,
+                            rect.center.y,
+                            rect.center.z,
+                            rect.right.length(),
+                        ],
+                        right_halfh: [rect.right.x, rect.right.y, rect.right.z, rect.up.length()],
+                        up_cutout: [rect.up.x, rect.up.y, rect.up.z, rect.cutout_weight],
+                        glass_outline: [
+                            rect.glass_weight,
+                            rect.outline_weight,
+                            if rect.highlighted { 1.0 } else { 0.0 },
+                            0.0,
+                        ],
+                    };
+                    device.cmd_push_constants(
+                        cmd,
+                        self.passthrough_rect_layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        as_bytes(&push),
+                    );
+                    device.cmd_draw(cmd, 6, 1, 0, 0);
+                }
+            }
+
             if !pointers.is_empty() {
                 let pointer_passes: &[(vk::Pipeline, u32)] = match &pipes.mode {
                     PanelModePipelines::CompositeOverExisting {
@@ -3519,6 +3950,7 @@ impl Drop for PanelGeometry {
             device.destroy_pipeline_layout(self.panel_layout, None);
             device.destroy_pipeline_layout(self.pointer_layout, None);
             device.destroy_pipeline_layout(self.flashlight_layout, None);
+            device.destroy_pipeline_layout(self.passthrough_rect_layout, None);
             for pool in self.desc_pools {
                 device.destroy_descriptor_pool(pool, None);
             }
@@ -3822,6 +4254,7 @@ impl DesktopFrameRecorder {
         pointers: &[PointerRay],
         dark_room: bool,
         flashlights: [[Option<FlashlightHole>; 2]; 2],
+        passthrough_rects: &[PassthroughRectDraw],
     ) {
         geometry.record_draw_eyes(
             self.cmd,
@@ -3835,6 +4268,7 @@ impl DesktopFrameRecorder {
             pointers,
             dark_room,
             flashlights,
+            passthrough_rects,
         );
     }
 }

@@ -912,8 +912,9 @@ impl StreamContext {
         next
     }
 
-    fn effective_passthrough(&self) -> Option<PassthroughMode> {
-        if self.flashlights_active[0].value() || self.flashlights_active[1].value() {
+    fn effective_passthrough(&self, extra_cutout: bool) -> Option<PassthroughMode> {
+        if extra_cutout || self.flashlights_active[0].value() || self.flashlights_active[1].value()
+        {
             Some(match &self.config.passthrough {
                 Some(PassthroughMode::Blend {
                     threshold,
@@ -923,7 +924,7 @@ impl StreamContext {
                     premultiplied_alpha: *premultiplied_alpha,
                 },
                 _ => PassthroughMode::Blend {
-                    premultiplied_alpha: false,
+                    premultiplied_alpha: true,
                     threshold: 0.0,
                 },
             })
@@ -1433,6 +1434,7 @@ impl StreamContext {
         prepared: PreparedVrFrame,
         vsync_time: Duration,
         overlay: Option<&'ov mut crate::desktop_stream::DesktopStreamContext>,
+        passthrough_layer_active: bool,
     ) -> xr::Result<(
         ProjectionLayerBuilder<'a>,
         Option<[xr::CompositionLayerQuad<'a, xr::Vulkan>; 2]>,
@@ -1619,7 +1621,29 @@ impl StreamContext {
         if has_next_frame {
             self.core_context.record_compositor_start(timestamp);
         }
-        let passthrough = self.effective_passthrough();
+        let vr_head_pose = Pose {
+            position: (output_view_params[0].pose.position + output_view_params[1].pose.position)
+                * 0.5,
+            orientation: output_view_params[0]
+                .pose
+                .orientation
+                .slerp(output_view_params[1].pose.orientation, 0.5),
+        };
+        let mut passthrough_rects = overlay
+            .as_ref()
+            .map(|ov| ov.tick_and_take_vr_passthrough_rects(vr_head_pose, &output_view_params))
+            .unwrap_or_default();
+        // Never punch an alpha=0 cutout before the OpenXR passthrough layer is actually live
+        // (avoids a 1-frame black flash if the user turns rapidly toward a newly woken cutout).
+        if !passthrough_layer_active {
+            for r in &mut passthrough_rects {
+                r.cutout_weight = 0.0;
+            }
+            passthrough_rects.retain(|r| r.glass_weight > 1e-4 || r.outline_weight > 1e-4);
+        }
+        let shape_cutout =
+            passthrough_layer_active && passthrough_rects.iter().any(|r| r.cutout_weight > 1e-4);
+        let passthrough = self.effective_passthrough(shape_cutout);
         let flashlight_on = [
             self.flashlights_active[0].value(),
             self.flashlights_active[1].value(),
@@ -1718,6 +1742,8 @@ impl StreamContext {
             fdm_centers_ndc,
             acquired_inset_quads,
             tone_params,
+            &passthrough_rects,
+            &output_view_params,
         );
         if acquired_inset_quads.is_some()
             && let Some((ref mut quad_scs, _, _)) = self.inset_quad_swapchains
@@ -1838,7 +1864,7 @@ impl StreamContext {
                             .image_rect(rect),
                     ),
             ],
-            self.effective_passthrough()
+            self.effective_passthrough(shape_cutout)
                 .map(|mode| ProjectionLayerAlphaConfig {
                     premultiplied: matches!(
                         mode,

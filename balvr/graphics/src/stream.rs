@@ -1,6 +1,7 @@
 use super::{
     DecodedFrame, GraphicsContext, MAX_PUSH_CONSTANTS_SIZE, PanelSwapchainImage,
     ahb::{AhbLayoutKey, PreparedImport},
+    desktop::{InlinePassthroughRectPipelines, PassthroughRectDraw, eye_view_projection},
     staging::{FovealInset, StagingRenderer, picture_scale_from_size},
     vk_util::{
         DynamicUboRing, FRAME_RING, StagedOptimalFdmImage, as_bytes, cmd_image_barrier,
@@ -226,6 +227,8 @@ impl StreamRenderer {
         fdm_centers_ndc: Option<[Vec2; 2]>,
         inset_quad_targets: Option<([u64; 2], u32)>,
         tone_params: [f32; 4],
+        passthrough_rects: &[PassthroughRectDraw],
+        eye_views: &[ViewParams; 2],
     ) -> Option<[[f32; 4]; 2]> {
         match &self.backend {
             StreamBackend::Direct(d) => d.render(
@@ -239,6 +242,8 @@ impl StreamRenderer {
                 fdm_centers_ndc,
                 inset_quad_targets,
                 tone_params,
+                passthrough_rects,
+                eye_views,
             ),
             StreamBackend::Staged(s) => {
                 s.render(
@@ -250,6 +255,8 @@ impl StreamRenderer {
                     flashlight,
                     foveation_center_shifts,
                     fdm_centers_ndc,
+                    passthrough_rects,
+                    eye_views,
                 );
                 None
             }
@@ -295,6 +302,8 @@ struct RuntimeFdmSlot {
 struct UploadedFdmKey {
     center: Vec2,
     standalone_quad: bool,
+    effective_level: u8,
+    cutout_hash: u64,
 }
 
 struct AppFdmState {
@@ -462,6 +471,7 @@ struct DirectStreamBackend {
     encoded_view_resolution: UVec2,
     eyes: [DirectEyeTarget; 2],
     inset_quad_fbs: RefCell<HashMap<(u64, u32), (vk::ImageView, vk::Framebuffer)>>,
+    passthrough_rect_pipes: RefCell<HashMap<vk::RenderPass, InlinePassthroughRectPipelines>>,
     fdm: DirectFdmMode,
     vert_module: vk::ShaderModule,
     frag_module: vk::ShaderModule,
@@ -592,7 +602,9 @@ pub(crate) fn fill_radial_fdm(
             2 => (0.18f32, 0.34f32, FDM_DENSITY_4X4),
             // High + standalone OpenXR foveal quad: covers the 512px feather ring (r <= 0.10)
             // with +40% margin, then steps to 2x2 / 4x4 (~13.5% shaded fragments on VR_PROJ).
-            _ => (0.14f32, 0.28f32, FDM_DENSITY_4X4),
+            3 => (0.14f32, 0.28f32, FDM_DENSITY_4X4),
+            // Passthrough-boosted High: tighter outer rings while mrservice shares the GPU.
+            _ => (0.12f32, 0.24f32, FDM_DENSITY_4X4),
         }
     } else {
         match level {
@@ -602,7 +614,10 @@ pub(crate) fn fill_radial_fdm(
             2 => (0.26f32, 0.44f32, FDM_DENSITY_4X4),
             // High: ~15% 1x1 (~46 deg circle centered on pupil, wider than the 320px foveal inset),
             // ~26% 2x2, ~59% 4x4 (~25% shaded fragments).
-            _ => (0.22f32, 0.36f32, FDM_DENSITY_4X4),
+            3 => (0.22f32, 0.36f32, FDM_DENSITY_4X4),
+            // Passthrough-boosted High: keeps the foveal gaze circle 1x1 sharp while cutting
+            // peripheral VR fragment shading (~17% fragments) to offset mrservice + 2-layer ATW.
+            _ => (0.16f32, 0.28f32, FDM_DENSITY_4X4),
         }
     };
     let r_full_sq = r_full * r_full;
@@ -625,6 +640,124 @@ pub(crate) fn fill_radial_fdm(
             };
             row[x * 2] = val;
             row[x * 2 + 1] = val;
+        }
+    }
+}
+
+/// Projected convex UV quad (CCW) of a fully opaque passthrough cutout whose interior pixels are
+/// guaranteed to be zeroed to `(0, 0, 0, 0)`, so VR + inline-inset shading can drop to 4x4 FDM.
+#[derive(Clone, Copy)]
+struct ProjectedFdmCutout {
+    edges: [(Vec2, Vec2); 4], // (origin_uv, inward_unit_normal)
+    min_uv: Vec2,
+    max_uv: Vec2,
+}
+
+fn project_opaque_cutouts_for_fdm(
+    rects: &[PassthroughRectDraw],
+    view_proj: Mat4,
+) -> (Vec<ProjectedFdmCutout>, u64) {
+    const WORLD_INSET_M: f32 = 0.025;
+    let mut out = Vec::new();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: f32| {
+        let q = (v * 80.0).round() as i32 as u64;
+        *h ^= q;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    for rect in rects {
+        if rect.cutout_weight < 0.99 {
+            continue;
+        }
+        let half_w = rect.right.length();
+        let half_h = rect.up.length();
+        if half_w <= WORLD_INSET_M + 0.01 || half_h <= WORLD_INSET_M + 0.01 {
+            continue;
+        }
+        let rx = rect.right * ((half_w - WORLD_INSET_M) / half_w);
+        let ry = rect.up * ((half_h - WORLD_INSET_M) / half_h);
+        let corners_world = [
+            rect.center - rx - ry,
+            rect.center + rx - ry,
+            rect.center + rx + ry,
+            rect.center - rx + ry,
+        ];
+        let mut uv = [Vec2::ZERO; 4];
+        let mut all_front = true;
+        for (i, p) in corners_world.iter().enumerate() {
+            let c = view_proj * p.extend(1.0);
+            if c.w <= 0.05 {
+                all_front = false;
+                break;
+            }
+            let inv_w = 1.0 / c.w;
+            uv[i] = Vec2::new(c.x * inv_w * 0.5 + 0.5, c.y * inv_w * 0.5 + 0.5);
+        }
+        if !all_front {
+            continue;
+        }
+        let area2 =
+            (uv[1] - uv[0]).perp_dot(uv[2] - uv[0]) + (uv[2] - uv[0]).perp_dot(uv[3] - uv[0]);
+        if area2.abs() < 1e-6 {
+            continue;
+        }
+        if area2 < 0.0 {
+            uv.reverse();
+        }
+        let mut min_uv = Vec2::splat(f32::INFINITY);
+        let mut max_uv = Vec2::splat(f32::NEG_INFINITY);
+        let mut edges = [(Vec2::ZERO, Vec2::ZERO); 4];
+        for i in 0..4 {
+            let a = uv[i];
+            let b = uv[(i + 1) % 4];
+            min_uv = min_uv.min(a);
+            max_uv = max_uv.max(a);
+            let e = b - a;
+            let n = Vec2::new(-e.y, e.x).normalize_or_zero();
+            edges[i] = (a, n);
+            mix(&mut hash, a.x);
+            mix(&mut hash, a.y);
+        }
+        if max_uv.x <= 0.0 || min_uv.x >= 1.0 || max_uv.y <= 0.0 || min_uv.y >= 1.0 {
+            continue;
+        }
+        out.push(ProjectedFdmCutout {
+            edges,
+            min_uv,
+            max_uv,
+        });
+    }
+    if out.is_empty() {
+        hash = 0;
+    }
+    (out, hash)
+}
+
+fn stamp_opaque_cutouts_fdm(dst: &mut [u8], size: UVec2, cutouts: &[ProjectedFdmCutout]) {
+    if cutouts.is_empty() {
+        return;
+    }
+    let w = size.x as usize;
+    let h = size.y as usize;
+    let inv_w = 1.0 / w.max(1) as f32;
+    let inv_h = 1.0 / h.max(1) as f32;
+    // Stay 1.5 FDM tiles strictly inside the projected cutout so border/feather tiles remain crisp.
+    let margin_uv = 1.5 / (size.x.min(size.y).max(1) as f32);
+    for quad in cutouts {
+        let x0 = ((quad.min_uv.x * w as f32).floor() as isize).clamp(0, w as isize) as usize;
+        let x1 = ((quad.max_uv.x * w as f32).ceil() as isize).clamp(0, w as isize) as usize;
+        let y0 = ((quad.min_uv.y * h as f32).floor() as isize).clamp(0, h as isize) as usize;
+        let y1 = ((quad.max_uv.y * h as f32).ceil() as isize).clamp(0, h as isize) as usize;
+        for y in y0..y1 {
+            let py = (y as f32 + 0.5) * inv_h;
+            let row = &mut dst[y * w * 2..(y + 1) * w * 2];
+            for x in x0..x1 {
+                let p = Vec2::new((x as f32 + 0.5) * inv_w, py);
+                if quad.edges.iter().all(|&(a, n)| (p - a).dot(n) >= margin_uv) {
+                    row[x * 2] = FDM_DENSITY_4X4;
+                    row[x * 2 + 1] = FDM_DENSITY_4X4;
+                }
+            }
         }
     }
 }
@@ -1097,6 +1230,7 @@ impl DirectStreamBackend {
             main_pipelines: RefCell::new(HashMap::new()),
             inset_pipelines: RefCell::new(HashMap::new()),
             inset_quad_fbs: RefCell::new(HashMap::new()),
+            passthrough_rect_pipes: RefCell::new(HashMap::new()),
             foveation,
             enable_srgb_correction,
             fix_limited_range,
@@ -1409,6 +1543,8 @@ impl DirectStreamBackend {
         fdm_centers_ndc: Option<[Vec2; 2]>,
         inset_quad_targets: Option<([u64; 2], u32)>,
         tone_params: [f32; 4],
+        passthrough_rects: &[PassthroughRectDraw],
+        eye_views: &[ViewParams; 2],
     ) -> Option<[[f32; 4]; 2]> {
         let next_stereo = if per_eye {
             match frames {
@@ -1964,8 +2100,23 @@ impl DirectStreamBackend {
                     // when gaze jitter is smaller than half an FDM texel (~16 px at 80x80).
                     let half_texel = 0.5 / size.x.max(1) as f32;
                     let dirty_thresh_sq = half_texel * half_texel;
+                    let effective_level = if passthrough.is_some() {
+                        level.saturating_add(1).min(4)
+                    } else {
+                        level
+                    };
+                    let (fdm_cutouts, cutout_hash) = if passthrough_rects.is_empty() {
+                        (Vec::new(), 0u64)
+                    } else {
+                        project_opaque_cutouts_for_fdm(
+                            passthrough_rects,
+                            eye_view_projection(&eye_views[view_idx]),
+                        )
+                    };
                     if app_fdm.uploaded[view_idx][ring_slot].is_some_and(|prev| {
                         prev.standalone_quad == use_standalone_quad
+                            && prev.effective_level == effective_level
+                            && prev.cutout_hash == cutout_hash
                             && prev.center.distance_squared(center) < dirty_thresh_sq
                     }) {
                         continue;
@@ -1973,6 +2124,8 @@ impl DirectStreamBackend {
                     app_fdm.uploaded[view_idx][ring_slot] = Some(UploadedFdmKey {
                         center,
                         standalone_quad: use_standalone_quad,
+                        effective_level,
+                        cutout_hash,
                     });
                     let fdm_img = &mut app_fdm.images[view_idx][ring_slot];
                     let byte_len = (size.x as usize) * (size.y as usize) * 2;
@@ -1983,9 +2136,10 @@ impl DirectStreamBackend {
                             &mut scratch[..byte_len],
                             size,
                             center,
-                            level,
+                            effective_level,
                             use_standalone_quad,
                         );
+                        stamp_opaque_cutouts_fdm(&mut scratch[..byte_len], size, &fdm_cutouts);
                         unsafe {
                             fdm_img
                                 .staging_slice_mut()
@@ -1993,13 +2147,15 @@ impl DirectStreamBackend {
                         }
                     } else {
                         unsafe {
+                            let slice = fdm_img.staging_slice_mut();
                             fill_radial_fdm(
-                                fdm_img.staging_slice_mut(),
+                                slice,
                                 size,
                                 center,
-                                level,
+                                effective_level,
                                 use_standalone_quad,
                             );
+                            stamp_opaque_cutouts_fdm(slice, size, &fdm_cutouts);
                         }
                     }
                     copy_pairs[dirty_count] = (fdm_img.staging_buffer, fdm_img.image, size);
@@ -2320,6 +2476,21 @@ impl DirectStreamBackend {
                             );
                             device.cmd_draw(cmd, inset_vert_count, 1, 0, 0);
                         }
+                    }
+                }
+
+                if !passthrough_rects.is_empty() {
+                    let mut pipes = self.passthrough_rect_pipes.borrow_mut();
+                    let pipe = pipes.entry(render_pass).or_insert_with(|| {
+                        InlinePassthroughRectPipelines::new(
+                            device,
+                            self.context.core.pipeline_cache_handle(),
+                            render_pass,
+                        )
+                    });
+                    let vp = eye_view_projection(&eye_views[view_idx]).to_cols_array();
+                    unsafe {
+                        pipe.record(device, cmd, vp, passthrough_rects);
                     }
                 }
 
@@ -2749,6 +2920,9 @@ impl Drop for DirectStreamBackend {
                     }
                 }
             }
+            for pipe in self.passthrough_rect_pipes.get_mut().values() {
+                pipe.destroy(device);
+            }
             for eye in &self.eyes {
                 for slot in &eye.slots {
                     device.destroy_framebuffer(slot.plain_framebuffer, None);
@@ -2844,6 +3018,7 @@ struct StagedStreamBackend {
     // `views_objects`'s `staging_image` handles are freed.
     staging_renderer: Option<StagingRenderer>,
     render_pass: vk::RenderPass,
+    passthrough_rect_pipes: RefCell<Option<InlinePassthroughRectPipelines>>,
     vert_module: vk::ShaderModule,
     frag_module: vk::ShaderModule,
     tex_set_layout: vk::DescriptorSetLayout,
@@ -3240,6 +3415,7 @@ impl StagedStreamBackend {
             target_resolution: target_view_resolution,
             staging_renderer: Some(staging_renderer),
             render_pass,
+            passthrough_rect_pipes: RefCell::new(None),
             vert_module,
             frag_module,
             tex_set_layout,
@@ -3273,6 +3449,8 @@ impl StagedStreamBackend {
         flashlight: [[Option<FlashlightHole>; 2]; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
         _fdm_centers_ndc: Option<[Vec2; 2]>,
+        passthrough_rects: &[PassthroughRectDraw],
+        eye_views: &[ViewParams; 2],
     ) {
         let complete_input = frames[0].as_ref().is_some_and(|f| !f.is_null())
             && (!per_eye || frames[1].as_ref().is_some_and(|f| !f.is_null()));
@@ -3387,6 +3565,19 @@ impl StagedStreamBackend {
                         device.cmd_draw(cmd, 4, 1, 0, 0);
                     }
 
+                    if !passthrough_rects.is_empty() {
+                        let mut pipes = self.passthrough_rect_pipes.borrow_mut();
+                        let pipe = pipes.get_or_insert_with(|| {
+                            InlinePassthroughRectPipelines::new(
+                                device,
+                                self.context.core.pipeline_cache_handle(),
+                                self.render_pass,
+                            )
+                        });
+                        let vp = eye_view_projection(&eye_views[view_idx]).to_cols_array();
+                        pipe.record(device, cmd, vp, passthrough_rects);
+                    }
+
                     device.cmd_end_render_pass(cmd);
                 }
             });
@@ -3401,6 +3592,9 @@ impl Drop for StagedStreamBackend {
         drop(self.staging_renderer.take());
         let device = self.context.ash_device();
         unsafe {
+            if let Some(pipe) = self.passthrough_rect_pipes.get_mut().take() {
+                pipe.destroy(device);
+            }
             for view_obj in &self.views_objects {
                 for &fb in &view_obj.framebuffers {
                     device.destroy_framebuffer(fb, None);

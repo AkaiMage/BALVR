@@ -10,6 +10,7 @@ mod graphics;
 mod interaction;
 mod lobby;
 mod passthrough;
+mod passthrough_shapes;
 mod pc_launcher;
 mod pico_color;
 mod quick_menu;
@@ -329,7 +330,12 @@ impl ActiveStream {
     /// (unless Desktop Dark Room is active with both flashlights off).
     fn wants_passthrough_layer(&self) -> bool {
         match self {
-            Self::Vr { stream, .. } => stream.wants_passthrough_layer(),
+            Self::Vr { stream, overlay } => {
+                stream.wants_passthrough_layer()
+                    || overlay
+                        .as_ref()
+                        .is_some_and(DesktopStreamContext::has_active_passthrough_cutout)
+            }
             Self::Desktop(desktop) => desktop.wants_passthrough_layer(),
         }
     }
@@ -464,6 +470,9 @@ fn try_start_stream<'a>(
     graphics_context: &Rc<GraphicsContext>,
     interaction_context: &Arc<RwLock<InteractionContext>>,
     shared_panel: &Arc<balvr_common::parking_lot::Mutex<desktop_panel::DesktopPanel>>,
+    shared_passthrough_shapes: &Arc<
+        balvr_common::parking_lot::Mutex<passthrough_shapes::PassthroughShapes>,
+    >,
     config: Box<ClientStreamConfig>,
     stream_context: &mut Option<ActiveStream>,
     passthrough: &mut PassthroughState<'a>,
@@ -496,6 +505,7 @@ fn try_start_stream<'a>(
             Rc::clone(graphics_context),
             Arc::clone(interaction_context),
             Arc::clone(shared_panel),
+            Arc::clone(shared_passthrough_shapes),
             &config,
             default_view_resolution,
             max_view_resolution,
@@ -951,7 +961,14 @@ pub fn entry_point() {
             let shared_desktop_panel = Arc::new(balvr_common::parking_lot::Mutex::new(
                 desktop_panel::DesktopPanel::new(16.0 / 9.0),
             ));
+            let shared_passthrough_shapes = Arc::new(balvr_common::parking_lot::Mutex::new(
+                passthrough_shapes::PassthroughShapes::new(
+                    pico_color::app_files_dir().map(|dir| format!("{dir}/passthrough_shapes.json")),
+                ),
+            ));
             let mut passthrough_layer = PassthroughState::Off;
+            let mut configured_gpu_perf_level = None::<PerformanceLevel>;
+            let mut passthrough_gpu_boosted = false;
             let mut last_frame_began = None::<Instant>;
             // Applied once the session is running. Creating swapchains while the
             // session is stopped fails, and a config that arrives before the stream
@@ -1148,6 +1165,7 @@ pub fn entry_point() {
                                     &graphics_context,
                                     &interaction_context,
                                     &shared_desktop_panel,
+                                    &shared_passthrough_shapes,
                                     config,
                                     &mut stream_context,
                                     &mut passthrough_layer,
@@ -1254,12 +1272,15 @@ pub fn entry_point() {
                                 }
 
                                 if let Some(gpu_performance_level) = &config.gpu_performance_level {
-                                    set_performance_level(
-                                        &xr_instance,
-                                        &xr_session,
-                                        xr::PerfSettingsDomainEXT::GPU,
-                                        gpu_performance_level.clone(),
-                                    );
+                                    configured_gpu_perf_level = Some(gpu_performance_level.clone());
+                                    if !passthrough_gpu_boosted {
+                                        set_performance_level(
+                                            &xr_instance,
+                                            &xr_session,
+                                            xr::PerfSettingsDomainEXT::GPU,
+                                            gpu_performance_level.clone(),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1316,6 +1337,7 @@ pub fn entry_point() {
                     &graphics_context,
                     &interaction_context,
                     &shared_desktop_panel,
+                    &shared_passthrough_shapes,
                     platform,
                     &mut stream_context,
                     &mut passthrough_layer,
@@ -1328,6 +1350,7 @@ pub fn entry_point() {
                     &xr_session,
                     platform,
                     &shared_desktop_panel,
+                    &shared_passthrough_shapes,
                     &mut stream_context,
                     &mut passthrough_layer,
                     &lobby.hostname(),
@@ -1345,6 +1368,7 @@ pub fn entry_point() {
                         Rc::clone(&graphics_context),
                         Arc::clone(&interaction_context),
                         Arc::clone(&shared_desktop_panel),
+                        Arc::clone(&shared_passthrough_shapes),
                         default_view_resolution,
                         UVec2::min(max_view_resolution, UVec2::splat(2160)),
                         30.0,
@@ -1365,6 +1389,7 @@ pub fn entry_point() {
                         &graphics_context,
                         &interaction_context,
                         &shared_desktop_panel,
+                        &shared_passthrough_shapes,
                         config,
                         &mut stream_context,
                         &mut passthrough_layer,
@@ -1480,15 +1505,38 @@ pub fn entry_point() {
                     passthrough_layer.schedule_recreate(PASSTHROUGH_RECREATE_FRAMES);
                 }
                 last_frame_began = Some(frame_began);
-                if stream_context.is_none() {
-                    sync_passthrough_layer(
+                let want_passthrough = stream_context.as_ref().map_or(
+                    lobby.wants_passthrough(),
+                    ActiveStream::wants_passthrough_layer,
+                );
+                sync_passthrough_layer(
+                    &xr_session,
+                    platform,
+                    want_passthrough,
+                    &mut passthrough_layer,
+                );
+                passthrough_layer.tick_recreate(&xr_session, platform);
+
+                // Boost GPU clocks while VR + passthrough share the Adreno GPU, and restore the
+                // configured level once passthrough turns off.
+                let want_gpu_boost = passthrough_layer.is_active()
+                    && matches!(stream_context, Some(ActiveStream::Vr { .. }));
+                if want_gpu_boost != passthrough_gpu_boosted {
+                    passthrough_gpu_boosted = want_gpu_boost;
+                    let level = if want_gpu_boost {
+                        PerformanceLevel::Boost
+                    } else {
+                        configured_gpu_perf_level
+                            .clone()
+                            .unwrap_or(PerformanceLevel::SustainedHigh)
+                    };
+                    set_performance_level(
+                        &xr_instance,
                         &xr_session,
-                        platform,
-                        lobby.wants_passthrough(),
-                        &mut passthrough_layer,
+                        xr::PerfSettingsDomainEXT::GPU,
+                        level,
                     );
                 }
-                passthrough_layer.tick_recreate(&xr_session, platform);
 
                 // Even a frame that renders nothing carries the passthrough layer, so no frame
                 // reaches Pico without it.
@@ -1513,7 +1561,12 @@ pub fn entry_point() {
                 // todo: allow rendering lobby and stream layers at the same time and add cross fade
                 let rendered = match &mut stream_context {
                     Some(ActiveStream::Vr { stream, overlay }) => stream
-                        .render_prepared(prepared_vr.unwrap(), vsync_time, overlay.as_mut())
+                        .render_prepared(
+                            prepared_vr.unwrap(),
+                            vsync_time,
+                            overlay.as_mut(),
+                            passthrough_layer.is_active(),
+                        )
                         .map(|(vr_layer, inset_quads, overlay_frame, display_time)| {
                             (
                                 FrameLayers::Projection(vr_layer, inset_quads, overlay_frame),
@@ -1688,6 +1741,9 @@ fn apply_capture_actions<'a>(
     graphics_context: &Rc<GraphicsContext>,
     interaction_context: &Arc<RwLock<InteractionContext>>,
     shared_desktop_panel: &Arc<balvr_common::parking_lot::Mutex<desktop_panel::DesktopPanel>>,
+    shared_passthrough_shapes: &Arc<
+        balvr_common::parking_lot::Mutex<passthrough_shapes::PassthroughShapes>,
+    >,
     platform: Platform,
     stream_context: &mut Option<ActiveStream>,
     passthrough_layer: &mut PassthroughState<'a>,
@@ -1703,6 +1759,7 @@ fn apply_capture_actions<'a>(
                 Rc::clone(graphics_context),
                 Arc::clone(interaction_context),
                 Arc::clone(shared_desktop_panel),
+                Arc::clone(shared_passthrough_shapes),
                 default_view_resolution,
                 UVec2::min(max_view_resolution, UVec2::splat(2160)),
                 90.0,
@@ -1839,6 +1896,9 @@ fn apply_quick_menu_actions<'a>(
     xr_session: &'a xr::Session<xr::Vulkan>,
     platform: Platform,
     shared_desktop_panel: &Arc<balvr_common::parking_lot::Mutex<desktop_panel::DesktopPanel>>,
+    shared_passthrough_shapes: &Arc<
+        balvr_common::parking_lot::Mutex<passthrough_shapes::PassthroughShapes>,
+    >,
     stream_context: &mut Option<ActiveStream>,
     passthrough_layer: &mut PassthroughState<'a>,
     client_hostname: &str,
@@ -1876,6 +1936,17 @@ fn apply_quick_menu_actions<'a>(
                 shared_desktop_panel.lock().spawn_new_panel();
                 close_quick_menu(stream_context);
             }
+            quick_menu::QuickMenuAction::NewPassthroughRectangle => {
+                let head = shared_desktop_panel.lock().head_pose();
+                shared_passthrough_shapes.lock().spawn_rectangle(head);
+                close_quick_menu(stream_context);
+            }
+            quick_menu::QuickMenuAction::ToggleHidePassthroughShapes => {
+                shared_passthrough_shapes.lock().toggle_global_hide();
+                close_quick_menu(stream_context);
+            }
+            quick_menu::QuickMenuAction::OpenPassthroughShapes
+            | quick_menu::QuickMenuAction::BackToMain => {}
             quick_menu::QuickMenuAction::ToggleKeyboard => {
                 shared_desktop_panel.lock().toggle_keyboard();
                 close_quick_menu(stream_context);

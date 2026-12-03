@@ -822,6 +822,8 @@ dependencies = [
  "jni 0.22.4",
  "ndk-context",
  "openxr",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
