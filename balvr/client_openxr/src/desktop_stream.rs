@@ -1247,21 +1247,24 @@ impl PictureSlot {
     }
 
     fn clear_pending(&mut self) {
-        if let Self::Transitioning { shown, .. } = mem::take(self) {
-            *self = Self::Steady(shown);
-        }
+        *self = match mem::take(self) {
+            Self::Transitioning { shown, .. } => Self::Steady(shown),
+            other => other,
+        };
     }
 
     /// Promotes `pending` to `Steady`, carrying over `shown`'s `FrameBlend` rate.
     fn promote_pending(&mut self) {
-        if let Self::Transitioning {
-            mut shown,
-            mut pending,
-        } = mem::take(self)
-        {
-            pending.blend = mem::take(&mut shown.blend);
-            *self = Self::Steady(pending);
-        }
+        *self = match mem::take(self) {
+            Self::Transitioning {
+                mut shown,
+                mut pending,
+            } => {
+                pending.blend = mem::take(&mut shown.blend);
+                Self::Steady(pending)
+            }
+            other => other,
+        };
     }
 
     /// Installs a new layout picture: becomes `Steady` if none was shown yet, or `Transitioning`
