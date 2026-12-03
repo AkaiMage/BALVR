@@ -782,42 +782,45 @@ mod tests {
         let start = Instant::now();
         let mut attempt = WiredAttempt::new();
 
-        // Plugged in: USB only for the window, then give up and leave Wi-Fi alone.
+        // Plugged in while streaming on Wi-Fi: USB only for the window, then give up and leave
+        // Wi-Fi alone.
         assert_eq!(
-            attempt.observe(false, false, false, start),
+            attempt.observe(false, false, false, true, start),
             WiredPreference::Wifi
         );
         assert_eq!(
-            attempt.observe(true, false, false, start),
+            attempt.observe(true, false, false, true, start),
             WiredPreference::Wired
         );
         assert_eq!(
-            attempt.observe(true, false, false, start + Duration::from_secs(11)),
+            attempt.observe(true, false, false, true, start + Duration::from_secs(11)),
             WiredPreference::Wired
         );
         assert_eq!(
-            attempt.observe(true, false, false, start + WIRED_SWITCH_WINDOW),
+            attempt.observe(true, false, false, true, start + WIRED_SWITCH_WINDOW),
             WiredPreference::GaveUp
         );
         assert_eq!(
-            attempt.observe(true, false, false, start + Duration::from_secs(20)),
+            attempt.observe(true, false, false, true, start + Duration::from_secs(20)),
             WiredPreference::Wifi
         );
 
-        // The client on the cable becomes ready later (adb prompt accepted, headset woke up):
+        // The client on the cable becomes ready later (adb prompt accepted, app started):
         // try USB again without a replug.
         let ready = start + Duration::from_secs(30);
         assert_eq!(
-            attempt.observe(true, true, false, ready),
+            attempt.observe(true, true, false, true, ready),
             WiredPreference::Wired
         );
-        // Ready but never connected: one window, then Wi-Fi is left alone again.
+        // Ready against a live Wi-Fi stream, but never connected: one window, then Wi-Fi is left
+        // alone again.
         assert_eq!(
-            attempt.observe(true, true, false, ready + WIRED_SWITCH_WINDOW),
+            attempt.observe(true, true, false, false, ready + WIRED_SWITCH_WINDOW),
             WiredPreference::GaveUp
         );
+        assert!(attempt.exhausted_against_wifi());
         assert_eq!(
-            attempt.observe(true, true, false, ready + Duration::from_secs(20)),
+            attempt.observe(true, true, false, true, ready + Duration::from_secs(20)),
             WiredPreference::Wifi
         );
 
@@ -825,23 +828,73 @@ mod tests {
         // the next window, so Wi-Fi cannot take over first.
         let streamed = start + Duration::from_secs(60);
         assert_eq!(
-            attempt.observe(true, true, true, streamed),
+            attempt.observe(true, true, true, false, streamed),
             WiredPreference::Wifi
         );
         assert_eq!(
-            attempt.observe(true, false, false, streamed + Duration::from_secs(1)),
+            attempt.observe(true, false, false, false, streamed + Duration::from_secs(1)),
             WiredPreference::Wired
         );
 
         // Unplugged: Wi-Fi right away, and the next plug-in opens a new window.
         let unplugged = start + Duration::from_secs(90);
         assert_eq!(
-            attempt.observe(false, false, false, unplugged),
+            attempt.observe(false, false, false, false, unplugged),
             WiredPreference::Wifi
         );
         assert_eq!(
-            attempt.observe(true, false, false, unplugged + Duration::from_secs(1)),
+            attempt.observe(
+                true,
+                false,
+                false,
+                false,
+                unplugged + Duration::from_secs(1)
+            ),
             WiredPreference::Wired
+        );
+    }
+
+    #[test]
+    fn usb_window_exhausted_while_asleep_retries_when_wifi_connects() {
+        use super::{WIRED_SWITCH_WINDOW, WiredAttempt, WiredPreference};
+
+        let start = Instant::now();
+        let mut attempt = WiredAttempt::new();
+
+        // Headset sits asleep on the desk over USB (process running, so wired_ready is true,
+        // nothing streaming on either link). The initial window expires while idle.
+        assert_eq!(
+            attempt.observe(true, true, false, false, start),
+            WiredPreference::Wired
+        );
+        assert_eq!(
+            attempt.observe(true, true, false, false, start + WIRED_SWITCH_WINDOW),
+            WiredPreference::GaveUp
+        );
+        assert!(!attempt.exhausted_against_wifi());
+        assert_eq!(
+            attempt.observe(true, true, false, false, start + Duration::from_secs(20)),
+            WiredPreference::Wifi
+        );
+
+        // User puts on the headset later and Wi-Fi happens to connect first. Because USB was
+        // only ever tried while the headset was asleep, open one switch window to move to USB.
+        let woke = start + Duration::from_secs(120);
+        assert_eq!(
+            attempt.observe(true, true, false, true, woke),
+            WiredPreference::Wired
+        );
+
+        // If USB genuinely fails during this live window (e.g., broken forward or a second
+        // headset on Wi-Fi), exhaust against Wi-Fi so Wi-Fi is left alone after reconnecting.
+        assert_eq!(
+            attempt.observe(true, true, false, false, woke + WIRED_SWITCH_WINDOW),
+            WiredPreference::GaveUp
+        );
+        assert!(attempt.exhausted_against_wifi());
+        assert_eq!(
+            attempt.observe(true, true, false, true, woke + Duration::from_secs(20)),
+            WiredPreference::Wifi
         );
     }
 
@@ -1055,10 +1108,22 @@ enum WiredPreference {
 /// ready, or a USB stream ends while the cable stays in. Each of those opens a window in which
 /// only USB is dialed. A window that ends without a USB stream leaves Wi-Fi alone until USB
 /// becomes available again, so a USB link that never connects does not drop Wi-Fi every pass.
+///
+/// Because `wired_ready` stays true while the headset is asleep with the client process paused,
+/// a window that expired while nothing was streaming (`tried_against_wifi == false`) never tested
+/// USB against an awake headset. If a Wi-Fi stream later appears while USB is still ready, open
+/// one switch window against that live stream before giving up on USB.
 enum WiredAttempt {
     Absent,
-    TryingWindow { was_ready: bool, until: Instant },
-    Exhausted { was_ready: bool },
+    TryingWindow {
+        was_ready: bool,
+        tried_against_wifi: bool,
+        until: Instant,
+    },
+    Exhausted {
+        was_ready: bool,
+        tried_against_wifi: bool,
+    },
 }
 
 impl WiredAttempt {
@@ -1066,11 +1131,22 @@ impl WiredAttempt {
         Self::Absent
     }
 
+    fn exhausted_against_wifi(&self) -> bool {
+        matches!(
+            *self,
+            Self::Exhausted {
+                tried_against_wifi: true,
+                ..
+            }
+        )
+    }
+
     fn observe(
         &mut self,
         device_present: bool,
         wired_ready: bool,
         wired_streaming: bool,
+        other_streaming: bool,
         now: Instant,
     ) -> WiredPreference {
         if wired_streaming || !device_present {
@@ -1080,39 +1156,64 @@ impl WiredAttempt {
             return WiredPreference::Wifi;
         }
 
+        let live_wifi = wired_ready && other_streaming;
         match *self {
             Self::Absent => {
                 *self = Self::TryingWindow {
                     was_ready: wired_ready,
+                    tried_against_wifi: live_wifi,
                     until: now + WIRED_SWITCH_WINDOW,
                 };
                 WiredPreference::Wired
             }
-            Self::TryingWindow { was_ready, .. } | Self::Exhausted { was_ready }
+            Self::TryingWindow { was_ready, .. } | Self::Exhausted { was_ready, .. }
                 if wired_ready && !was_ready =>
             {
                 *self = Self::TryingWindow {
                     was_ready: true,
+                    tried_against_wifi: other_streaming,
                     until: now + WIRED_SWITCH_WINDOW,
                 };
                 WiredPreference::Wired
             }
-            Self::TryingWindow { until, .. } if now < until => {
+            Self::Exhausted {
+                tried_against_wifi: false,
+                ..
+            } if live_wifi => {
+                *self = Self::TryingWindow {
+                    was_ready: true,
+                    tried_against_wifi: true,
+                    until: now + WIRED_SWITCH_WINDOW,
+                };
+                WiredPreference::Wired
+            }
+            Self::TryingWindow {
+                tried_against_wifi,
+                until,
+                ..
+            } if now < until => {
                 *self = Self::TryingWindow {
                     was_ready: wired_ready,
+                    tried_against_wifi: tried_against_wifi || live_wifi,
                     until,
                 };
                 WiredPreference::Wired
             }
-            Self::TryingWindow { .. } => {
+            Self::TryingWindow {
+                tried_against_wifi, ..
+            } => {
                 *self = Self::Exhausted {
                     was_ready: wired_ready,
+                    tried_against_wifi: tried_against_wifi || live_wifi,
                 };
                 WiredPreference::GaveUp
             }
-            Self::Exhausted { .. } => {
+            Self::Exhausted {
+                tried_against_wifi, ..
+            } => {
                 *self = Self::Exhausted {
                     was_ready: wired_ready,
+                    tried_against_wifi,
                 };
                 WiredPreference::Wifi
             }
@@ -1123,7 +1224,8 @@ impl WiredAttempt {
 /// Wired is ADB on localhost (always TCP). Wireless uses the configured stream protocol.
 /// Switching replaces the sockets and leaves the encoder and SteamVR running.
 ///
-/// `wired_ready` means adb reports the client on the cable as resumed with ports forwarded.
+/// `wired_ready` means adb reports the client process on the cable as running with ports
+/// forwarded (it may still be paused while the headset is asleep).
 /// `trying_wired` is the USB window: Wi-Fi is dropped only once USB is ready, but USB is dialed
 /// even while the client still looks paused from leaving the Wi-Fi stream.
 fn transport_step(
@@ -1405,10 +1507,19 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
             }
         }
 
-        let wired_preference =
-            wired_attempt.observe(device_present, wired_ready, wired_streaming, Instant::now());
+        let wired_preference = wired_attempt.observe(
+            device_present,
+            wired_ready,
+            wired_streaming,
+            other_streaming,
+            Instant::now(),
+        );
         if wired_preference == WiredPreference::GaveUp {
-            info!("USB did not connect. Staying on Wi-Fi until USB becomes available again.");
+            if wired_attempt.exhausted_against_wifi() {
+                info!("USB did not connect. Staying on Wi-Fi until USB becomes available again.");
+            } else {
+                debug!("USB window expired while idle; allowing wireless discovery.");
+            }
         }
         let trying_wired = wired_preference == WiredPreference::Wired;
 
@@ -1462,17 +1573,21 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
 
         dbg_connection!("handshake_loop: Try connect to manual IPs");
 
+        let prefer_wired_over_wifi =
+            wired_enabled && wired_ready && !wired_attempt.exhausted_against_wifi();
+
         let available_manual_client_ips = {
+            let session = SESSION_MANAGER.read();
+            let wired_fallback = prefer_wired_over_wifi
+                .then(|| session.session().wired_fallback_hostname.as_deref())
+                .flatten();
             let mut manual_client_ips = HashMap::new();
             for (hostname, connection_info) in
-                SESSION_MANAGER
-                    .read()
-                    .client_list()
-                    .iter()
-                    .filter(|(hostname, info)| {
-                        info.connection_state == ConnectionState::Disconnected
-                            && hostname.as_str() != WIRED_CLIENT_HOSTNAME
-                    })
+                session.client_list().iter().filter(|(hostname, info)| {
+                    info.connection_state == ConnectionState::Disconnected
+                        && hostname.as_str() != WIRED_CLIENT_HOSTNAME
+                        && wired_fallback != Some(hostname.as_str())
+                })
             {
                 for ip in &connection_info.manual_ips {
                     manual_client_ips.insert(*ip, hostname.clone());
@@ -1513,6 +1628,21 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
             };
 
             if clients.is_empty() {
+                thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+                continue;
+            }
+
+            if prefer_wired_over_wifi
+                && try_connect(
+                    Arc::clone(&ctx),
+                    Arc::clone(&lifecycle_state),
+                    HashMap::from([(
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        WIRED_CLIENT_HOSTNAME.to_owned(),
+                    )]),
+                )
+                .is_ok()
+            {
                 thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
                 continue;
             }
