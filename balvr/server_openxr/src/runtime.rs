@@ -690,6 +690,9 @@ struct Runtime {
     curr_skeleton_time: i64,
     enabled_extensions: HashSet<String>,
     graphics_requirements_queried: bool,
+    /// `VkInstance` recorded from `xrCreateVulkanInstanceKHR` or `xrGetVulkanGraphicsDevice{,2}KHR`
+    /// so `xrCreateVulkanDeviceKHR` can resolve `vkCreateDevice` with a non-null `VkInstance`.
+    vulkan_instance: Option<usize>,
     /// The compositor may give games the eye gaze.
     eye_gaze_supported: bool,
     face_tracking_supported: bool,
@@ -1212,6 +1215,7 @@ unsafe extern "system" fn xr_create_instance(
         curr_skeleton_time: 0,
         enabled_extensions,
         graphics_requirements_queried: false,
+        vulkan_instance: None,
         eye_gaze_supported: link_eye_gaze,
         face_tracking_supported: link_face_tracking,
         body_tracking_supported: link_body_tracking,
@@ -5642,7 +5646,11 @@ unsafe extern "system" fn xr_get_vulkan_graphics_device_khr(
     {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let luid = with_runtime(|runtime| runtime.adapter_luid).unwrap_or(0);
+    let luid = with_runtime(|runtime| {
+        runtime.vulkan_instance = Some(vk_instance as usize);
+        runtime.adapter_luid
+    })
+    .unwrap_or(0);
     match crate::vulkan::get_physical_device_by_luid(vk_instance, luid) {
         Ok(dev) => {
             unsafe { *vk_physical_device = dev };
@@ -5699,7 +5707,17 @@ unsafe extern "system" fn xr_create_vulkan_instance_khr(
     if instance.into_raw() != INSTANCE_ID || info.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    unsafe { crate::vulkan::create_vulkan_instance(&*info, vk_instance, vk_result) }
+    let res = unsafe { crate::vulkan::create_vulkan_instance(&*info, vk_instance, vk_result) };
+    if res == xr::Result::SUCCESS && !vk_result.is_null() && !vk_instance.is_null() {
+        let vk_res = unsafe { *vk_result };
+        let inst = unsafe { *vk_instance };
+        if vk_res == 0 && !inst.is_null() {
+            let _ = with_runtime(|runtime| {
+                runtime.vulkan_instance = Some(inst as usize);
+            });
+        }
+    }
+    res
 }
 
 unsafe extern "system" fn xr_create_vulkan_device_khr(
@@ -5711,7 +5729,9 @@ unsafe extern "system" fn xr_create_vulkan_device_khr(
     if instance.into_raw() != INSTANCE_ID || info.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    unsafe { crate::vulkan::create_vulkan_device(&*info, vk_device, vk_result) }
+    let vk_instance = with_runtime(|runtime| runtime.vulkan_instance.unwrap_or(0) as *mut c_void)
+        .unwrap_or(std::ptr::null_mut());
+    unsafe { crate::vulkan::create_vulkan_device(vk_instance, &*info, vk_device, vk_result) }
 }
 
 // --- OpenGL (`XR_KHR_opengl_enable`) ---

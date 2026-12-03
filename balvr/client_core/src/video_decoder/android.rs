@@ -667,9 +667,12 @@ fn decoder_lifecycle(
     let listener_prio_once = Once::new();
     image_reader.set_image_listener(Box::new({
         let image_queue = Arc::downgrade(&image_queue);
+        let reader_keepalive = Arc::downgrade(&reader_keepalive);
         move |image_reader| {
             listener_prio_once.call_once(crate::raise_render_thread_priority);
-            let Some(image_queue) = image_queue.upgrade() else {
+            let (Some(image_queue), Some(reader_keepalive)) =
+                (image_queue.upgrade(), reader_keepalive.upgrade())
+            else {
                 return;
             };
             let decoded_timestamp = {
@@ -1017,6 +1020,9 @@ pub fn video_decoder_split(
                 }
                 frame_notify.notify_all();
             }
+            // Detach the image listener before storing `image_reader` in `reader_keepalive` so
+            // no late callback can acquire new images or retain captured handles after teardown.
+            let _ = image_reader.set_image_listener(Box::new(|_| {}));
             // Move ImageReader into the shared keepalive so it stays alive until every leased
             // AImage (including in-flight Vulkan submits) has been dropped, then destroys cleanly
             // without holding `image_queue`'s lock.

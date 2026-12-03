@@ -2184,17 +2184,22 @@ impl DesktopStreamContext {
 
     fn toggle_panel_or_quick_menu(&mut self) {
         let head = self.current_head_pose();
-        {
+        let (closed_shape_menu, opened_shape_menu) = {
             let mut shapes = self.passthrough_shapes.lock();
             if shapes.is_menu_open() {
                 shapes.close_menu();
-                return;
+                (true, false)
+            } else {
+                (false, shapes.toggle_hovered_menu(head))
             }
-            if shapes.toggle_hovered_menu(head) {
-                self.quick_menu.lock().close();
-                self.panel.lock().close_menu();
-                return;
-            }
+        };
+        if closed_shape_menu {
+            return;
+        }
+        if opened_shape_menu {
+            self.quick_menu.lock().close();
+            self.panel.lock().close_menu();
+            return;
         }
         let (menu_open, aimed_at_panel) = {
             let panel = self.panel.lock();

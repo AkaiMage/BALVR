@@ -1822,11 +1822,12 @@ uint64_t VkFrameRenderer::RecompositePcOverlayFrame(uint64_t targetTimestampNs) 
     preCopy[1] = {
         VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         nullptr,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COPY_BIT,
         VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_IMAGE_LAYOUT_GENERAL,
+        m_composedImg.layout,
         VK_IMAGE_LAYOUT_GENERAL,
         VK_QUEUE_FAMILY_IGNORED,
         VK_QUEUE_FAMILY_IGNORED,
@@ -1838,6 +1839,7 @@ uint64_t VkFrameRenderer::RecompositePcOverlayFrame(uint64_t targetTimestampNs) 
     preCopyDep.imageMemoryBarrierCount = 2;
     preCopyDep.pImageMemoryBarriers = preCopy;
     fn.cmdPipelineBarrier2(cmd, &preCopyDep);
+    m_composedImg.layout = VK_IMAGE_LAYOUT_GENERAL;
 
     VkImageCopy restoreCopy{};
     restoreCopy.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };

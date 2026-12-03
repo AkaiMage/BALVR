@@ -306,17 +306,14 @@ struct VkDeviceCreateInfoRaw {
     p_enabled_features: *const c_void,
 }
 
-fn load_vk_get_instance_proc_addr() -> Option<PfnVkGetInstanceProcAddr> {
+unsafe fn load_vk_proc<T>(name: &CStr) -> Option<T> {
     let module = unsafe { LoadLibraryA(PCSTR(c"vulkan-1.dll".as_ptr() as *const u8)) }.ok()?;
-    let proc = unsafe {
-        GetProcAddress(
-            module,
-            PCSTR(c"vkGetInstanceProcAddr".as_ptr() as *const u8),
-        )
-    }?;
-    Some(unsafe {
-        std::mem::transmute::<unsafe extern "system" fn() -> isize, PfnVkGetInstanceProcAddr>(proc)
-    })
+    let proc = unsafe { GetProcAddress(module, PCSTR(name.as_ptr() as *const u8)) }?;
+    Some(unsafe { std::mem::transmute_copy(&proc) })
+}
+
+fn load_vk_get_instance_proc_addr() -> Option<PfnVkGetInstanceProcAddr> {
+    unsafe { load_vk_proc(c"vkGetInstanceProcAddr") }
 }
 
 unsafe fn get_inst_fn<T>(
@@ -466,6 +463,7 @@ pub unsafe fn create_vulkan_instance(
 
 /// `xrCreateVulkanDeviceKHR` helper: merges required device extensions and invokes `vkCreateDevice`.
 pub unsafe fn create_vulkan_device(
+    vk_instance: *mut c_void,
     info: &xr::VulkanDeviceCreateInfoKHR,
     out_device: *mut *mut c_void,
     out_vk_result: *mut i32,
@@ -484,9 +482,13 @@ pub unsafe fn create_vulkan_device(
             None => return xr::Result::ERROR_RUNTIME_FAILURE,
         },
     };
-    let Some(vk_create_device): Option<PfnVkCreateDevice> =
-        (unsafe { get_inst_fn(gipa, std::ptr::null_mut(), c"vkCreateDevice") })
-    else {
+    let vk_create_device: Option<PfnVkCreateDevice> = if !vk_instance.is_null() {
+        unsafe { get_inst_fn(gipa, vk_instance, c"vkCreateDevice") }
+    } else {
+        None
+    }
+    .or_else(|| unsafe { load_vk_proc(c"vkCreateDevice") });
+    let Some(vk_create_device) = vk_create_device else {
         return xr::Result::ERROR_RUNTIME_FAILURE;
     };
     let orig = unsafe { &*(info.vulkan_create_info as *const VkDeviceCreateInfoRaw) };

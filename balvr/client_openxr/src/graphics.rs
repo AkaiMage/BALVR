@@ -467,14 +467,15 @@ fn create_swapchain_with_foveation(
     Ok(unsafe { xr::Swapchain::from_raw(session.clone(), handle) })
 }
 
-/// Acquires a swapchain image and waits up to 100 ms. On a wait failure the
-/// image is released so the render thread can end the frame and keep going.
+/// Acquires a swapchain image and waits until the compositor finishes reading it.
+///
+/// Uses `xr::Duration::INFINITE` so `openxr::Swapchain::wait_image` (whose `cvt()` treats
+/// positive `XR_TIMEOUT_EXPIRED` as `Ok(())`) can never return while the compositor still owns
+/// the image. On error, `release_image` is not called because OpenXR forbids releasing an
+/// unwaited image and `openxr::Swapchain::release_image` asserts that `wait_image` succeeded.
 pub fn acquire_swapchain_image(swapchain: &mut xr::Swapchain<xr::Vulkan>) -> xr::Result<u32> {
     let index = swapchain.acquire_image()?;
-    if let Err(error) = swapchain.wait_image(xr::Duration::from_nanos(100_000_000)) {
-        swapchain.release_image().ok();
-        return Err(error);
-    }
+    swapchain.wait_image(xr::Duration::INFINITE)?;
     Ok(index)
 }
 
