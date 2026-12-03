@@ -1011,6 +1011,7 @@ pub struct VrPanelDescriptor {
     pub width_m: f32,
     pub height_m: f32,
     pub curve: f32,
+    pub uv: [[f32; 4]; 2],
     pub opacity: f32,
     pub pinned: bool,
     pub in_view: bool,
@@ -1468,6 +1469,7 @@ impl DesktopPanel {
                         width_m,
                         height_m,
                         curve,
+                        uv: look.stereo.eye_regions([0.0, 0.0, 1.0, 1.0]),
                         opacity: look.opacity,
                         pinned: look.pinned,
                         in_view: self.view_fov.is_none_or(|fov| {
@@ -7259,6 +7261,10 @@ mod tests {
             panel.panel_look(PANEL_ID).stereo,
             StereoMode::HalfSideBySide
         );
+        assert_eq!(
+            panel.all_panel_descriptors()[0].uv,
+            [[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 1.0, 1.0]]
+        );
         press_key(&mut panel, STEREO_ROW, RowPart::Plus);
         assert_eq!(
             panel.panel_look(PANEL_ID).stereo,
@@ -7297,6 +7303,10 @@ mod tests {
         assert!((panel.width / panel.height - 3840.0 / 1080.0).abs() < 1e-3);
         let picture = panel.panel_pictures()[0];
         assert_eq!(picture.uv, [[0.0, 0.0, 0.5, 0.5], [0.0, 0.5, 0.5, 1.0]]);
+        assert_eq!(
+            panel.all_panel_descriptors()[0].uv,
+            [[0.0, 0.0, 1.0, 0.5], [0.0, 0.5, 1.0, 1.0]]
+        );
         assert_eq!(panel.source_point(PANEL_ID, 0.5, 0.4), (0.5, 0.2));
         let need = panel.source_needs()[0];
         assert_eq!(need.views, [1, 2]);
@@ -7319,6 +7329,10 @@ mod tests {
         assert_eq!(panel.panel_look(PANEL_ID).stereo, StereoMode::Flat);
         assert!((panel.width / panel.height - 3840.0 / 1080.0).abs() < 1e-3);
         assert_eq!(panel.panel_pictures()[0].uv, [region, region]);
+        assert_eq!(
+            panel.all_panel_descriptors()[0].uv,
+            [[0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]]
+        );
         assert_eq!(panel.source_point(PANEL_ID, 0.5, 0.4), (0.5, 0.4));
     }
 

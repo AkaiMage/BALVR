@@ -391,7 +391,8 @@ pub struct VrPcOverlayPanel {
     pub position: [f32; 3],
     pub orientation: [f32; 4],
     pub size: [f32; 2],
-    pub uv: [f32; 4],
+    /// Per-eye source UV bounds `[left, right]`, each `[u0, v0, u1, v1]`.
+    pub uv: [[f32; 4]; 2],
     pub opacity: f32,
     /// Half the horizontal arc angle in radians (0.0 = flat quad).
     pub curve: f32,

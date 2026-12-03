@@ -1096,7 +1096,7 @@ extern "C" fn get_vr_pc_overlay_quads(timestamp_ns: u64) -> FfiVrPcOverlayMask {
             position: [0.0; 3],
             orientation: [0.0, 0.0, 0.0, 1.0],
             size: [0.0; 2],
-            uv: [0.0, 0.0, 1.0, 1.0],
+            uv: [[0.0, 0.0, 1.0, 1.0]; 2],
             opacity: 1.0,
             curve: 0.0,
             sharedHandle: 0,

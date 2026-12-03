@@ -138,7 +138,7 @@ struct FfiVrPcOverlayQuad {
     float position[3];
     float orientation[4]; // x, y, z, w
     float size[2];        // width, height (meters)
-    float uv[4];          // u0, v0, u1, v1
+    float uv[2][4];       // per-eye [left, right] u0, v0, u1, v1
     float opacity;
     float curve;          // half arc angle in radians (0 = flat)
     unsigned long long sharedHandle;

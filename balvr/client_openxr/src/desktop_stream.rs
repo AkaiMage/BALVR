@@ -1936,7 +1936,7 @@ impl DesktopStreamContext {
                     position: p.pose.position.to_array(),
                     orientation: p.pose.orientation.normalize().to_array(),
                     size: [p.width_m, p.height_m],
-                    uv: [0.0, 0.0, 1.0, 1.0],
+                    uv: p.uv,
                     opacity: p.opacity,
                     curve: p.curve,
                 });
@@ -1951,7 +1951,7 @@ impl DesktopStreamContext {
             || pc_panels
                 .iter()
                 .zip(pc_overlay.last_panels.iter())
-                .any(|(a, b)| a.panel_id != b.panel_id || a.source != b.source);
+                .any(|(a, b)| a.panel_id != b.panel_id || a.source != b.source || a.uv != b.uv);
         let pose_threshold = if any_pc_grabbed {
             0.0005 * 0.0005
         } else {

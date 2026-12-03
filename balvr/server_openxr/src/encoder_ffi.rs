@@ -842,7 +842,7 @@ extern "C" fn GetVrPcOverlayQuads(timestamp_ns: u64) -> bindings::FfiVrPcOverlay
             position: [0.0; 3],
             orientation: [0.0, 0.0, 0.0, 1.0],
             size: [0.0; 2],
-            uv: [0.0, 0.0, 1.0, 1.0],
+            uv: [[0.0, 0.0, 1.0, 1.0]; 2],
             opacity: 1.0,
             curve: 0.0,
             sharedHandle: 0,

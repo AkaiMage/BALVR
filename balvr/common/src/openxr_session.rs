@@ -25,7 +25,7 @@ pub struct VrPcOverlayQuad {
     pub position: [f32; 3],
     pub orientation: [f32; 4],
     pub size: [f32; 2],
-    pub uv: [f32; 4],
+    pub uv: [[f32; 4]; 2],
     pub opacity: f32,
     pub curve: f32,
     pub shared_handle: u64,
@@ -383,8 +383,10 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
         }
         push_f32(&mut out, q.size[0]);
         push_f32(&mut out, q.size[1]);
-        for c in q.uv {
-            push_f32(&mut out, c);
+        for eye_uv in q.uv {
+            for c in eye_uv {
+                push_f32(&mut out, c);
+            }
         }
         push_f32(&mut out, q.opacity);
         push_f32(&mut out, q.curve);
@@ -540,10 +542,18 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
                 ];
                 let size = [take_f32(&mut cursor)?, take_f32(&mut cursor)?];
                 let uv = [
-                    take_f32(&mut cursor)?,
-                    take_f32(&mut cursor)?,
-                    take_f32(&mut cursor)?,
-                    take_f32(&mut cursor)?,
+                    [
+                        take_f32(&mut cursor)?,
+                        take_f32(&mut cursor)?,
+                        take_f32(&mut cursor)?,
+                        take_f32(&mut cursor)?,
+                    ],
+                    [
+                        take_f32(&mut cursor)?,
+                        take_f32(&mut cursor)?,
+                        take_f32(&mut cursor)?,
+                        take_f32(&mut cursor)?,
+                    ],
                 ];
                 let opacity = take_f32(&mut cursor)?;
                 let curve = take_f32(&mut cursor)?;

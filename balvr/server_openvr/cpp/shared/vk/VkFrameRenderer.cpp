@@ -1738,10 +1738,10 @@ void VkFrameRenderer::RecordPcOverlayPasses(
         quatRotate(quad.orientation, localN, worldN);
 
         for (int e = 0; e < 2; ++e) {
-            ubo.uvBounds[e][0] = quad.uv[0];
-            ubo.uvBounds[e][1] = quad.uv[1];
-            ubo.uvBounds[e][2] = quad.uv[2];
-            ubo.uvBounds[e][3] = quad.uv[3];
+            ubo.uvBounds[e][0] = quad.uv[e][0];
+            ubo.uvBounds[e][1] = quad.uv[e][1];
+            ubo.uvBounds[e][2] = quad.uv[e][2];
+            ubo.uvBounds[e][3] = quad.uv[e][3];
 
             const auto& ev = pcOverlayMask.eyes[e];
             ubo.eyeTans[e][0] = std::tan(ev.fov[0]);
