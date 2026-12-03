@@ -109,6 +109,11 @@ const ROW_LABEL_START: usize = MENU_BUTTONS + 4;
 /// toward the viewer. 0 is flat.
 const CURVE_MAX_DEG: f32 = 90.0;
 const CURVE_STEP_DEG: f32 = 5.0;
+/// Eye-to-neck rotation axis offset (meters). Curving around the neck pivot rather than the eye
+/// midpoint keeps head-turn viewing distance constant without over-curving.
+const AUTO_CURVE_NECK_OFFSET_M: f32 = 0.10;
+/// Auto curves below this angle snap to 0° so tiny/distant panels stay flat OpenXR Quad layers.
+const AUTO_CURVE_FLAT_SNAP_DEG: f32 = 3.0;
 /// One setting row: its name and the values its − and + step through.
 struct StepSetting {
     name: &'static str,
@@ -691,6 +696,17 @@ impl PanelAttachment {
     }
 }
 
+/// Panel cylindrical curvature mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum PanelCurve {
+    /// Calculates an optically optimal arc from the panel's width, viewing distance, aspect
+    /// ratio, and per-eye source pixel width.
+    #[default]
+    Auto,
+    /// Fixed total central arc in degrees (`0.0..=CURVE_MAX_DEG`). `0.0` is flat.
+    Fixed(f32),
+}
+
 /// How one picture looks: its color correction, opacity, how often it updates, its effect,
 /// and its VR overlay pin/anchor behavior.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -706,9 +722,9 @@ struct PanelLook {
     crt: CrtEffect,
     /// Changing it changes the panel's aspect, see `StereoMode::panel_aspect`.
     stereo: StereoMode,
-    /// Total arc of the panel, in degrees. 0 is flat. The width is the arc length, and the edges
-    /// come toward the viewer.
-    curve_deg: f32,
+    /// Total arc of the panel (`Auto` or fixed degrees). The width is the arc length, and the
+    /// edges come toward the viewer.
+    curve: PanelCurve,
     /// When true, this panel stays visible in VR gameplay when Overlay Edit Mode is off.
     pinned: bool,
     /// Which space this panel rides along with, and its local offset when anchored.
@@ -724,7 +740,7 @@ impl Default for PanelLook {
             effect: EffectKind::default(),
             crt: CrtEffect::default(),
             stereo: StereoMode::default(),
-            curve_deg: 0.0,
+            curve: PanelCurve::Auto,
             pinned: false,
             attachment: PanelAttachment::Room,
         }
@@ -884,6 +900,9 @@ pub struct DesktopPanel {
     pose: Pose,
     width: f32,
     height: f32,
+    /// Viewing distance (m) captured when the primary panel is placed or moved, so `PanelCurve::Auto`
+    /// stays rigid when leaning in and updates smoothly when repositioning or resizing.
+    auto_distance_m: f32,
     primary_state: PrimaryPanelState,
     /// Grabs may roll the first picture. Otherwise its top edge stays level.
     allow_rotation: bool,
@@ -1136,6 +1155,7 @@ struct CopyPanel {
     pose: Pose,
     width: f32,
     height: f32,
+    auto_distance_m: f32,
     source: StreamSourceId,
     allow_rotation: bool,
     look: PanelLook,
@@ -1245,6 +1265,7 @@ impl DesktopPanel {
             },
             width,
             height: width / aspect,
+            auto_distance_m: DISTANCE_M,
             primary_state: PrimaryPanelState::Unplaced,
             allow_rotation: false,
             grab: None,
@@ -1331,6 +1352,7 @@ impl DesktopPanel {
                 self.pose,
                 self.width,
                 self.height,
+                self.auto_distance_m,
                 self.look,
             ));
         }
@@ -1343,65 +1365,56 @@ impl DesktopPanel {
                 pose,
                 copy.width,
                 copy.height,
+                copy.auto_distance_m,
                 copy.look,
             ));
         }
         let grabbed = self.grab.and_then(|g| g.target.panel_id());
         panels
             .into_iter()
-            .filter_map(|(id, source, pose, width_m, height_m, look)| {
-                let (stream, uv) = self.stream_region(source)?;
-                let pose = Pose {
-                    // OpenXR rejects a layer pose whose rotation is not unit length.
-                    orientation: pose.orientation.normalize(),
-                    position: pose.position,
-                };
-                Some(PanelPicture {
-                    id,
-                    pose,
-                    width_m,
-                    height_m,
-                    stream,
-                    uv: look.stereo.eye_regions(uv),
-                    color: look.color,
-                    effect: look.effect(),
-                    span: long_edge_span(
-                        self.head.position,
+            .filter_map(
+                |(id, source, pose, width_m, height_m, auto_distance_m, look)| {
+                    let (stream, uv) = self.stream_region(source)?;
+                    let pose = Pose {
+                        // OpenXR rejects a layer pose whose rotation is not unit length.
+                        orientation: pose.orientation.normalize(),
+                        position: pose.position,
+                    };
+                    let curve = curve_half_angle(self.resolved_curve_deg(
+                        look,
+                        source,
+                        width_m,
+                        height_m,
+                        auto_distance_m,
+                    ));
+                    Some(PanelPicture {
+                        id,
                         pose,
                         width_m,
                         height_m,
-                        curve_half_angle(look.curve_deg),
-                    ),
-                    gaze_angle: self.gaze.map(|gaze| {
-                        gaze_angle(
-                            gaze,
-                            pose,
-                            width_m,
-                            height_m,
-                            curve_half_angle(look.curve_deg),
-                        )
-                    }),
-                    in_view: self.view_fov.is_none_or(|fov| {
-                        in_view(
-                            self.head,
-                            fov,
-                            pose,
-                            width_m,
-                            height_m,
-                            curve_half_angle(look.curve_deg),
-                        )
-                    }),
-                    curve: curve_half_angle(look.curve_deg),
-                    shade: if self.menu_panel_id() == Some(id) {
-                        0.58
-                    } else {
-                        1.0
-                    },
-                    opacity: look.opacity,
-                    pinned: look.pinned,
-                    stationary: look.attachment.is_room() && grabbed != Some(id),
-                })
-            })
+                        stream,
+                        uv: look.stereo.eye_regions(uv),
+                        color: look.color,
+                        effect: look.effect(),
+                        span: long_edge_span(self.head.position, pose, width_m, height_m, curve),
+                        gaze_angle: self
+                            .gaze
+                            .map(|gaze| gaze_angle(gaze, pose, width_m, height_m, curve)),
+                        in_view: self.view_fov.is_none_or(|fov| {
+                            in_view(self.head, fov, pose, width_m, height_m, curve)
+                        }),
+                        curve,
+                        shade: if self.menu_panel_id() == Some(id) {
+                            0.58
+                        } else {
+                            1.0
+                        },
+                        opacity: look.opacity,
+                        pinned: look.pinned,
+                        stationary: look.attachment.is_room() && grabbed != Some(id),
+                    })
+                },
+            )
             .collect()
     }
 
@@ -1416,6 +1429,7 @@ impl DesktopPanel {
                 self.pose,
                 self.width,
                 self.height,
+                self.auto_distance_m,
                 self.look,
             ));
         }
@@ -1427,37 +1441,46 @@ impl DesktopPanel {
                 pose,
                 copy.width,
                 copy.height,
+                copy.auto_distance_m,
                 copy.look,
             ));
         }
         let grabbed = self.grab.and_then(|g| g.target.panel_id());
         panels
             .into_iter()
-            .map(|(id, source, pose, width_m, height_m, look)| {
-                let pose = Pose {
-                    orientation: pose.orientation.normalize(),
-                    position: pose.position,
-                };
-                let curve = curve_half_angle(look.curve_deg);
-                VrPanelDescriptor {
-                    id,
-                    source,
-                    pose,
-                    width_m,
-                    height_m,
-                    curve,
-                    opacity: look.opacity,
-                    pinned: look.pinned,
-                    in_view: self
-                        .view_fov
-                        .is_none_or(|fov| in_view(self.head, fov, pose, width_m, height_m, curve)),
-                    grabbed: grabbed == Some(id),
-                    gaze_angle: self
-                        .gaze
-                        .map(|gaze| gaze_angle(gaze, pose, width_m, height_m, curve)),
-                    stream: self.stream_region(source).map(|(stream, _)| stream),
-                }
-            })
+            .map(
+                |(id, source, pose, width_m, height_m, auto_distance_m, look)| {
+                    let pose = Pose {
+                        orientation: pose.orientation.normalize(),
+                        position: pose.position,
+                    };
+                    let curve = curve_half_angle(self.resolved_curve_deg(
+                        look,
+                        source,
+                        width_m,
+                        height_m,
+                        auto_distance_m,
+                    ));
+                    VrPanelDescriptor {
+                        id,
+                        source,
+                        pose,
+                        width_m,
+                        height_m,
+                        curve,
+                        opacity: look.opacity,
+                        pinned: look.pinned,
+                        in_view: self.view_fov.is_none_or(|fov| {
+                            in_view(self.head, fov, pose, width_m, height_m, curve)
+                        }),
+                        grabbed: grabbed == Some(id),
+                        gaze_angle: self
+                            .gaze
+                            .map(|gaze| gaze_angle(gaze, pose, width_m, height_m, curve)),
+                        stream: self.stream_region(source).map(|(stream, _)| stream),
+                    }
+                },
+            )
             .collect()
     }
 
@@ -1475,7 +1498,13 @@ impl DesktopPanel {
                 pose,
                 self.width,
                 self.height,
-                curve_half_angle(self.look.curve_deg),
+                curve_half_angle(self.resolved_curve_deg(
+                    self.look,
+                    self.source,
+                    self.width,
+                    self.height,
+                    self.auto_distance_m,
+                )),
                 self.look.opacity,
             ));
         }
@@ -1491,7 +1520,13 @@ impl DesktopPanel {
                     pose,
                     copy.width,
                     copy.height,
-                    curve_half_angle(copy.look.curve_deg),
+                    curve_half_angle(self.resolved_curve_deg(
+                        copy.look,
+                        copy.source,
+                        copy.width,
+                        copy.height,
+                        copy.auto_distance_m,
+                    )),
                     copy.look.opacity,
                 ));
             }
@@ -1642,6 +1677,7 @@ impl DesktopPanel {
             self.pose = base;
             self.width = width;
             self.height = height;
+            self.auto_distance_m = DISTANCE_M;
             self.source = source;
             self.allow_rotation = false;
             self.look = PanelLook::default();
@@ -1651,11 +1687,15 @@ impl DesktopPanel {
             self.next_id = self.next_id.saturating_add(1);
             let step = (self.copies.len() + 1) as f32 * DISTANCE_M * DUPLICATE_FORWARD_FRACTION;
             let pose = drawn_pose(base, step.min(DISTANCE_M - MIN_DISTANCE_M));
+            let auto_distance_m = (self.head.position - pose.position)
+                .length()
+                .clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
             self.copies.push(CopyPanel {
                 id,
                 pose,
                 width,
                 height,
+                auto_distance_m,
                 source,
                 allow_rotation: false,
                 look: PanelLook::default(),
@@ -1697,6 +1737,7 @@ impl DesktopPanel {
         self.last_hands = hands;
         if self.primary_state == PrimaryPanelState::Unplaced {
             self.pose = upright_in_front(head, DISTANCE_M);
+            self.auto_distance_m = DISTANCE_M;
             self.primary_state = PrimaryPanelState::Placed;
             info!(
                 "Desktop panel ready. Squeeze to grab and turn it, thumbstick to move and size it, both hands to scale"
@@ -1904,16 +1945,30 @@ impl DesktopPanel {
             self.pose,
             self.width,
             self.height,
+            self.auto_distance_m,
             self.look,
         ));
-        let copies = self
-            .copies
-            .iter()
-            .map(|copy| (copy.source, copy.pose, copy.width, copy.height, copy.look));
-        for (source, pose, width, height, look) in first.into_iter().chain(copies) {
+        let copies = self.copies.iter().map(|copy| {
+            (
+                copy.source,
+                copy.pose,
+                copy.width,
+                copy.height,
+                copy.auto_distance_m,
+                copy.look,
+            )
+        });
+        for (source, pose, width, height, auto_distance_m, look) in first.into_iter().chain(copies)
+        {
             let frame_limit = look.frame_limit;
             let views = look.stereo.views();
-            let half = curve_half_angle(look.curve_deg);
+            let half = curve_half_angle(self.resolved_curve_deg(
+                look,
+                source,
+                width,
+                height,
+                auto_distance_m,
+            ));
             let span = long_edge_span(self.head.position, pose, width, height, half)
                 * self.long_side_scale(source, look.stereo, width, height);
             let gaze_angle = gaze_angle(gaze, pose, width, height, half);
@@ -2414,11 +2469,16 @@ impl DesktopPanel {
         look.attachment = PanelAttachment::Room;
         let copy_width = (width * DUPLICATE_SCALE).max(MIN_WIDTH_M.min(width));
         let forward = (self.head.position - pose.position).length() * DUPLICATE_FORWARD_FRACTION;
+        let copy_pose = drawn_pose(pose, forward);
+        let auto_distance_m = (self.head.position - copy_pose.position)
+            .length()
+            .clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
         self.copies.push(CopyPanel {
             id,
-            pose: drawn_pose(pose, forward),
+            pose: copy_pose,
             width: copy_width,
             height: height * copy_width / width,
+            auto_distance_m,
             source,
             allow_rotation,
             look,
@@ -2457,6 +2517,7 @@ impl DesktopPanel {
             self.pose = copy.pose;
             self.width = copy.width;
             self.height = copy.height;
+            self.auto_distance_m = copy.auto_distance_m;
             self.source = copy.source;
             self.allow_rotation = copy.allow_rotation;
             self.look = copy.look;
@@ -2502,6 +2563,7 @@ impl DesktopPanel {
                 self.pose = base;
                 self.width = width;
                 self.height = height;
+                self.auto_distance_m = DISTANCE_M;
                 self.source = show.source;
                 self.allow_rotation = false;
                 self.look = look;
@@ -2511,11 +2573,15 @@ impl DesktopPanel {
                 self.next_id = self.next_id.saturating_add(1);
                 let step = (self.copies.len() + 1) as f32 * DISTANCE_M * DUPLICATE_FORWARD_FRACTION;
                 let pose = drawn_pose(base, step.min(DISTANCE_M - MIN_DISTANCE_M));
+                let auto_distance_m = (self.head.position - pose.position)
+                    .length()
+                    .clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
                 self.copies.push(CopyPanel {
                     id,
                     pose,
                     width,
                     height,
+                    auto_distance_m,
                     source: show.source,
                     allow_rotation: false,
                     look,
@@ -3443,7 +3509,15 @@ impl DesktopPanel {
     }
 
     fn curve_label(&self) -> String {
-        format!("Curve  {:.0}°", self.menu_look().curve_deg)
+        match self.menu_look().curve {
+            PanelCurve::Auto => {
+                let deg = self
+                    .menu_panel_id()
+                    .map_or(0.0, |id| self.panel_curve_deg(id));
+                format!("Curve  Auto ({deg:.0}°)")
+            }
+            PanelCurve::Fixed(deg) => format!("Curve  {deg:.0}°"),
+        }
     }
 
     fn curve_hit(&self, u: f32, v: f32) -> Option<RowPart> {
@@ -3471,13 +3545,28 @@ impl DesktopPanel {
         let Some(look) = self.panel_look_mut(id) else {
             return;
         };
-        let now = (look.curve_deg / CURVE_STEP_DEG).round();
-        let next = ((now + steps as f32) * CURVE_STEP_DEG).clamp(0.0, CURVE_MAX_DEG);
-        if next == look.curve_deg {
+        let next = step_panel_curve(look.curve, steps);
+        if next == look.curve {
             return;
         }
-        look.curve_deg = next;
-        info!("Desktop panel {id} curve {next:.0}°");
+        look.curve = next;
+        match next {
+            PanelCurve::Auto => info!("Desktop panel {id} curve Auto"),
+            PanelCurve::Fixed(deg) => info!("Desktop panel {id} curve {deg:.0}°"),
+        }
+    }
+
+    fn reset_curve_auto(&mut self) {
+        let Some(id) = self.menu_panel_id() else {
+            return;
+        };
+        let Some(look) = self.panel_look_mut(id) else {
+            return;
+        };
+        if look.curve != PanelCurve::Auto {
+            look.curve = PanelCurve::Auto;
+            info!("Desktop panel {id} curve Auto");
+        }
     }
 
     fn push_curve_row(&self, quads: &mut Vec<MenuQuad>, pose: Pose, bw: f32, bh: f32) {
@@ -3501,7 +3590,7 @@ impl DesktopPanel {
             [0.0, 1.0],
         ));
         let mut label = self.labeled(pose, 0.0, y, bw * 0.5, bh * 0.5, 0.020, CURVE_LABEL);
-        if self.menu_look().curve_deg > 0.0 {
+        if self.menu_look().curve != PanelCurve::Auto {
             label.color = MENU_ACCENT;
         }
         quads.push(label);
@@ -3935,9 +4024,12 @@ impl DesktopPanel {
                         .as_ref()
                         .filter(|_| on_menu)
                         .and_then(|cast| self.curve_hit(cast.u, cast.v))
-                        .filter(|part| *part != RowPart::Row)
                     {
-                        self.step_curve(if part == RowPart::Plus { 1 } else { -1 });
+                        match part {
+                            RowPart::Plus => self.step_curve(1),
+                            RowPart::Minus => self.step_curve(-1),
+                            RowPart::Row => self.reset_curve_auto(),
+                        }
                     } else if let Some((row, part)) = row_hit {
                         self.press_row(row, part);
                     } else if let Some(row) = row {
@@ -4575,8 +4667,61 @@ impl DesktopPanel {
         Some(hit)
     }
 
+    fn known_source_width_px(&self, source: StreamSourceId, stereo: StereoMode) -> Option<u32> {
+        if !self.catalog_received {
+            return None;
+        }
+        let info = self.sources.iter().find(|info| info.id == source)?;
+        if info.width == 0 {
+            return None;
+        }
+        let horiz_views = u32::from(stereo.views()[0].max(1));
+        Some((info.width / horiz_views).max(1))
+    }
+
+    fn resolved_curve_deg(
+        &self,
+        look: PanelLook,
+        source: StreamSourceId,
+        width_m: f32,
+        height_m: f32,
+        auto_distance_m: f32,
+    ) -> f32 {
+        match look.curve {
+            PanelCurve::Auto => auto_curve_deg(
+                width_m,
+                height_m,
+                auto_distance_m,
+                self.known_source_width_px(source, look.stereo),
+            ),
+            PanelCurve::Fixed(deg) => deg.clamp(0.0, CURVE_MAX_DEG),
+        }
+    }
+
+    fn panel_curve_deg(&self, id: u64) -> f32 {
+        if id == PANEL_ID {
+            self.resolved_curve_deg(
+                self.look,
+                self.source,
+                self.width,
+                self.height,
+                self.auto_distance_m,
+            )
+        } else if let Some(copy) = self.copies.iter().find(|copy| copy.id == id) {
+            self.resolved_curve_deg(
+                copy.look,
+                copy.source,
+                copy.width,
+                copy.height,
+                copy.auto_distance_m,
+            )
+        } else {
+            0.0
+        }
+    }
+
     fn panel_half_angle(&self, id: u64) -> f32 {
-        curve_half_angle(self.panel_look(id).curve_deg)
+        curve_half_angle(self.panel_curve_deg(id))
     }
 
     fn raycast_rect(
@@ -4782,10 +4927,15 @@ impl DesktopPanel {
             orientation,
             position: pose.position,
         };
+        let auto_distance_m = (self.head.position - pose.position)
+            .length()
+            .clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
         if id == PANEL_ID {
             self.pose = pose;
+            self.auto_distance_m = auto_distance_m;
         } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
             copy.pose = pose;
+            copy.auto_distance_m = auto_distance_m;
         }
     }
 
@@ -4954,6 +5104,64 @@ impl DesktopPanel {
         };
         let aspect = current_height / current_width;
         self.set_grab_size(target, width, width * aspect);
+    }
+}
+
+/// Steps `curve` along `[Auto, 0°, 5°, ..., CURVE_MAX_DEG]`.
+fn step_panel_curve(curve: PanelCurve, steps: i32) -> PanelCurve {
+    let max_idx = (CURVE_MAX_DEG / CURVE_STEP_DEG).round() as i32;
+    let current_idx = match curve {
+        PanelCurve::Auto => -1,
+        PanelCurve::Fixed(deg) => (deg / CURVE_STEP_DEG).round().clamp(0.0, max_idx as f32) as i32,
+    };
+    let next_idx = (current_idx + steps).clamp(-1, max_idx);
+    if next_idx < 0 {
+        PanelCurve::Auto
+    } else {
+        PanelCurve::Fixed(next_idx as f32 * CURVE_STEP_DEG)
+    }
+}
+
+/// Computes an optically optimal cylindrical total arc (degrees) for a panel of physical size
+/// `width_m × height_m` at viewing distance `distance_m`, optionally refined by the per-eye
+/// source horizontal resolution `source_width_px`.
+///
+/// - Base arc matches the panel's horizontal angular span around the neck pivot
+///   (`distance_m + AUTO_CURVE_NECK_OFFSET_M`) so head turns keep edge distance constant.
+/// - Higher horizontal pixel density (PPD) nudges the wrap factor closer to exact constant
+///   distance (`0.82..=0.92`) to suppress edge foreshortening on sharp 1440p/4K/ultrawide text.
+/// - Portrait/narrow panels (`aspect < 1.0`) damp curvature to avoid vertical border bowing.
+fn auto_curve_deg(
+    width_m: f32,
+    height_m: f32,
+    distance_m: f32,
+    source_width_px: Option<u32>,
+) -> f32 {
+    if !width_m.is_finite() || !height_m.is_finite() || !distance_m.is_finite() || width_m <= 0.0 {
+        return 0.0;
+    }
+    let effective_distance =
+        distance_m.clamp(MIN_DISTANCE_M, MAX_DISTANCE_M) + AUTO_CURVE_NECK_OFFSET_M;
+    let horiz_deg = (width_m / effective_distance).to_degrees();
+    let wrap = match source_width_px {
+        Some(px) if px > 0 && horiz_deg > 1.0 => {
+            let source_ppd = px as f32 / horiz_deg;
+            let t = ((source_ppd - 15.0) / 45.0).clamp(0.0, 1.0);
+            0.82 + 0.10 * t
+        }
+        _ => 0.86,
+    };
+    let aspect = width_m / height_m.max(1e-3);
+    let aspect_factor = if aspect < 1.0 {
+        aspect.clamp(0.35, 1.0)
+    } else {
+        1.0
+    };
+    let deg = (horiz_deg * wrap * aspect_factor).clamp(0.0, CURVE_MAX_DEG);
+    if deg < AUTO_CURVE_FLAT_SNAP_DEG {
+        0.0
+    } else {
+        deg
     }
 }
 
@@ -5547,7 +5755,8 @@ mod tests {
 
     #[test]
     fn aim_at_the_corners_matches_the_picture() {
-        let panel = DesktopPanel::new(16.0 / 9.0);
+        let mut panel = DesktopPanel::new(16.0 / 9.0);
+        panel.look.curve = PanelCurve::Fixed(0.0);
         let origin = Vec3::new(0.0, 1.6, 0.2);
         let right = panel.pose.orientation * Vec3::X;
         let up = panel.pose.orientation * Vec3::Y;
@@ -5563,7 +5772,7 @@ mod tests {
     #[test]
     fn a_curved_panel_is_hit_on_the_arc_not_the_flat_edge() {
         let mut panel = placed_panel();
-        panel.look.curve_deg = 90.0;
+        panel.look.curve = PanelCurve::Fixed(90.0);
         let half = curve_half_angle(90.0);
         let origin = panel.pose.position + panel.pose.orientation * Vec3::Z * 1.5;
         let center = surface_point(panel.pose, panel.width, panel.height, half, 0.0, 0.0);
@@ -5586,10 +5795,57 @@ mod tests {
         let plus = panel.key_x(RowPart::Plus);
         let y = panel.curve_row_y();
         click_menu_at(&mut panel, minus, y);
-        assert_eq!(panel.look.curve_deg, 85.0);
+        assert_eq!(panel.look.curve, PanelCurve::Fixed(85.0));
         click_menu_at(&mut panel, plus, y);
-        assert_eq!(panel.look.curve_deg, 90.0);
+        assert_eq!(panel.look.curve, PanelCurve::Fixed(90.0));
         assert!((panel.panel_half_angle(PANEL_ID) - half).abs() < 1e-5);
+        // Clicking the middle of the Curve row returns to Auto.
+        click_menu_at(&mut panel, 0.0, y);
+        assert_eq!(panel.look.curve, PanelCurve::Auto);
+    }
+
+    #[test]
+    fn auto_curve_adapts_to_width_distance_aspect_and_resolution() {
+        // Default panel look is Auto.
+        assert_eq!(PanelLook::default().curve, PanelCurve::Auto);
+
+        // Step track: Auto <-> 0° <-> 5° <-> ... <-> 90°.
+        assert_eq!(step_panel_curve(PanelCurve::Auto, -1), PanelCurve::Auto);
+        assert_eq!(
+            step_panel_curve(PanelCurve::Auto, 1),
+            PanelCurve::Fixed(0.0)
+        );
+        assert_eq!(
+            step_panel_curve(PanelCurve::Fixed(0.0), -1),
+            PanelCurve::Auto
+        );
+        assert_eq!(
+            step_panel_curve(PanelCurve::Fixed(0.0), 1),
+            PanelCurve::Fixed(5.0)
+        );
+        assert_eq!(
+            step_panel_curve(PanelCurve::Fixed(90.0), 1),
+            PanelCurve::Fixed(90.0)
+        );
+
+        // Standard 16:9 1080p at default 1.35 m distance lands in the ~40–50° sweet spot.
+        let deg_1080p = auto_curve_deg(1.28, 0.72, DISTANCE_M, Some(1920));
+        assert!((40.0..=50.0).contains(&deg_1080p), "1080p={deg_1080p}");
+
+        // Higher horizontal resolution (4K) nudges the wrap closer to exact constant distance.
+        let deg_4k = auto_curve_deg(1.28, 0.72, DISTANCE_M, Some(3840));
+        assert!(deg_4k > deg_1080p && deg_4k <= 52.0, "4k={deg_4k}");
+
+        // Ultrawide 21:9 curves more than 16:9 at the same distance; pushing farther flattens it.
+        let deg_ultrawide = auto_curve_deg(1.72, 0.72, DISTANCE_M, Some(3440));
+        assert!(deg_ultrawide > deg_4k, "ultrawide={deg_ultrawide}");
+        let deg_far = auto_curve_deg(1.28, 0.72, 4.0, Some(1920));
+        assert!(deg_far < deg_1080p * 0.5, "far={deg_far}");
+
+        // Portrait windows damp curvature; tiny/distant panels snap cleanly to flat (0°).
+        let deg_portrait = auto_curve_deg(0.405, 0.72, DISTANCE_M, Some(1080));
+        assert!(deg_portrait < 12.0, "portrait={deg_portrait}");
+        assert_eq!(auto_curve_deg(0.20, 0.40, 6.0, Some(640)), 0.0);
     }
     #[test]
     fn aim_past_the_edge_does_not_hit() {
@@ -5990,6 +6246,7 @@ mod tests {
     #[test]
     fn a_source_spans_the_angle_of_its_widest_panel() {
         let mut panel = placed_panel();
+        panel.look.curve = PanelCurve::Fixed(0.0);
         duplicate(&mut panel);
         let distance = (panel.pose.position - panel.head.position).length();
         let facing = 2.0 * (panel.width * 0.5 / distance).atan();
@@ -7025,7 +7282,7 @@ mod tests {
             panel.pose,
             panel.width,
             panel.height,
-            0.0,
+            panel.panel_half_angle(PANEL_ID),
         );
         assert!(
             (need.span - span * 2.0).abs() < 1e-4,
@@ -7321,7 +7578,15 @@ mod tests {
         // Scrubbing halfway seeks to 50 s; closing stops the video and removes its panel.
         let bar = BarLayout::new(copy_w, copy_h, false);
         let mid = (bar.scrub_left + bar.scrub_right) * 0.5;
-        let scrub_pt = video_pose.position + video_pose.orientation * Vec3::new(mid, bar.y, 0.0);
+        let video_half = panel.panel_half_angle(copy_id);
+        let scrub_pt = surface_point(
+            video_pose,
+            copy_w,
+            copy_h,
+            video_half,
+            mid / (copy_w * 0.5),
+            bar.y / (copy_h * 0.5),
+        );
         let scrub_aim = aim_through(Vec3::ZERO, scrub_pt);
         panel.poll_pointer([None, Some(scrub_aim)], [false, true], [false, false]);
         panel.poll_pointer([None, Some(scrub_aim)], [false, false], [false, false]);
@@ -7331,8 +7596,14 @@ mod tests {
             _ => false,
         }));
 
-        let close_pt =
-            video_pose.position + video_pose.orientation * Vec3::new(bar.close_x, bar.y, 0.0);
+        let close_pt = surface_point(
+            video_pose,
+            copy_w,
+            copy_h,
+            video_half,
+            bar.close_x / (copy_w * 0.5),
+            bar.y / (copy_h * 0.5),
+        );
         let close_aim = aim_through(Vec3::ZERO, close_pt);
         panel.poll_pointer([None, Some(close_aim)], [false, true], [false, false]);
         assert_eq!(
@@ -7356,7 +7627,7 @@ mod tests {
                 [Vec2::ZERO; 2],
                 0.01,
             );
-            panel.look.curve_deg = curve_deg;
+            panel.look.curve = PanelCurve::Fixed(curve_deg);
             let half = curve_half_angle(curve_deg);
 
             // Gaze 3 degrees below and outside the bottom-left and bottom-right corners:
