@@ -214,10 +214,13 @@ pub struct TrackingManager {
     last_head_pose: Pose,             // client's reference space
     inverse_recentering_origin: Pose, // client's reference space
     recentering_origin: Pose,         // cached inverse of inverse_recentering_origin
+    recenter_epoch: u64,
     device_motions_slots: [SoaRing<DeviceMotion>; NUM_DEVICE_SLOTS],
     extra_motions_history: Vec<(u64, SoaRing<DeviceMotion>)>,
     hand_skeletons_history: [SoaRing<[Pose; 26]>; 2],
     eye_history: SoaRing<EyeSample>,
+    latest_face: Option<FaceData>,
+    latest_body: Option<balvr_common::BodySkeleton>,
     max_history_size: usize,
 }
 
@@ -227,6 +230,7 @@ impl TrackingManager {
             last_head_pose: Pose::IDENTITY,
             inverse_recentering_origin: Pose::IDENTITY,
             recentering_origin: Pose::IDENTITY,
+            recenter_epoch: 0,
             device_motions_slots: std::array::from_fn(|_| SoaRing::new(max_history_size)),
             extra_motions_history: Vec::new(),
             hand_skeletons_history: [
@@ -234,6 +238,8 @@ impl TrackingManager {
                 SoaRing::new(max_history_size),
             ],
             eye_history: SoaRing::new(max_history_size),
+            latest_face: None,
+            latest_body: None,
             max_history_size,
         }
     }
@@ -284,6 +290,34 @@ impl TrackingManager {
             orientation,
         };
         self.inverse_recentering_origin = self.recentering_origin.inverse();
+        self.recenter_epoch = self.recenter_epoch.wrapping_add(1).max(1);
+    }
+
+    #[inline]
+    pub fn recenter_epoch(&self) -> u64 {
+        self.recenter_epoch
+    }
+
+    pub fn latest_face(&self) -> Option<&FaceData> {
+        self.latest_face.as_ref()
+    }
+
+    pub fn latest_body(&self) -> Option<&balvr_common::BodySkeleton> {
+        self.latest_body.as_ref()
+    }
+
+    pub fn latest_tracker_motions(&self) -> Vec<(u64, DeviceMotion)> {
+        let mut out = Vec::new();
+        for (slot, &id) in DEVICE_SLOT_IDS.iter().enumerate() {
+            if matches!(
+                slot_motion_class(slot),
+                DeviceMotionClass::Body | DeviceMotionClass::Other
+            ) && let Some((_, motion)) = self.get_latest_device_motion(id)
+            {
+                out.push((id, motion));
+            }
+        }
+        out
     }
 
     #[inline]
@@ -876,6 +910,8 @@ pub fn tracking_loop(
 
             tracking_manager_lock
                 .report_eye_sample(timestamp, EyeSample::from_face(&tracking.face));
+            tracking_manager_lock.latest_face = Some(tracking.face.clone());
+            tracking_manager_lock.latest_body = tracking.body.clone();
 
             if record_trace {
                 trace_hands = (

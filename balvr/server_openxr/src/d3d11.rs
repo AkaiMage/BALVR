@@ -13,8 +13,9 @@ use windows::{
             Direct3D11::{
                 D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
                 D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
-                D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-                ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+                D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_RESOURCE_MISC_TEXTURECUBE,
+                D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext,
+                ID3D11Texture2D,
             },
             Dxgi::{
                 Common::{
@@ -24,8 +25,9 @@ use windows::{
                     DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8G8B8A8_TYPELESS,
                     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                     DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM,
-                    DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R24G8_TYPELESS,
+                    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16_TYPELESS,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_TYPELESS,
+                    DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R24G8_TYPELESS,
                     DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_SAMPLE_DESC,
                 },
                 DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIDevice,
@@ -129,8 +131,11 @@ fn typeless_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
             Some(DXGI_FORMAT_B8G8R8A8_TYPELESS)
         }
-        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(DXGI_FORMAT_R16G16B16A16_TYPELESS),
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_UNORM => {
+            Some(DXGI_FORMAT_R16G16B16A16_TYPELESS)
+        }
         DXGI_FORMAT_R10G10B10A2_UNORM => Some(DXGI_FORMAT_R10G10B10A2_TYPELESS),
+        DXGI_FORMAT_R11G11B10_FLOAT => Some(DXGI_FORMAT_R11G11B10_FLOAT),
         DXGI_FORMAT_D32_FLOAT => Some(DXGI_FORMAT_R32_TYPELESS),
         DXGI_FORMAT_D24_UNORM_S8_UINT => Some(DXGI_FORMAT_R24G8_TYPELESS),
         DXGI_FORMAT_D32_FLOAT_S8X24_UINT => Some(DXGI_FORMAT_R32G8X24_TYPELESS),
@@ -187,13 +192,17 @@ impl GpuDevice {
         height: u32,
         format: i64,
         sample_count: u32,
+        face_count: u32,
         array_size: u32,
         mip_count: u32,
         usage: xr::SwapchainUsageFlags,
         static_image: bool,
     ) -> Result<Vec<SharedImage>, String> {
         let sample_count = sample_count.max(1);
-        let array_size = array_size.max(1);
+        let is_cube = face_count == 6;
+        let array_size = array_size
+            .max(1)
+            .saturating_mul(if is_cube { 6 } else { 1 });
         let mip_count = if sample_count > 1 {
             1
         } else {
@@ -251,11 +260,17 @@ impl GpuDevice {
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: bind,
             CPUAccessFlags: 0,
-            MiscFlags: if depth || msaa_color {
-                0
-            } else {
-                D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 as u32
-                    | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32
+            MiscFlags: {
+                let mut misc = if depth || msaa_color {
+                    0
+                } else {
+                    D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 as u32
+                        | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32
+                };
+                if is_cube {
+                    misc |= D3D11_RESOURCE_MISC_TEXTURECUBE.0 as u32;
+                }
+                misc
             },
         };
 
@@ -341,6 +356,10 @@ impl GpuDevice {
             width: desc.Width,
             height: desc.Height,
         })
+    }
+
+    pub fn raw_device_ptr(&self) -> *mut c_void {
+        self.device.as_raw()
     }
 
     pub fn flush(&self) {

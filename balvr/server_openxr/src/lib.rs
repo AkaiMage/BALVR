@@ -5,10 +5,20 @@ mod d3d11;
 #[cfg(windows)]
 mod d3d12;
 #[cfg(windows)]
+mod debug_utils;
+#[cfg(windows)]
+mod input_ext;
+#[cfg(windows)]
 mod ipc;
+#[cfg(windows)]
+mod opengl;
 pub mod protocol;
 #[cfg(windows)]
 mod runtime;
+#[cfg(windows)]
+mod tracking_ext;
+#[cfg(windows)]
+mod vulkan;
 #[cfg(windows)]
 pub mod xr_api;
 

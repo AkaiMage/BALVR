@@ -27,9 +27,22 @@ use crate::xr_api as xr;
 use crate::{
     d3d11::{GpuDevice, ImageWait, SharedImage},
     d3d12::{D3D12Device, D3D12Image, D3D12ImageWait},
+    debug_utils::{DebugMessengerRec, DebugUtilsState},
+    input_ext::{
+        AnalogThresholdConfig, DpadBindingConfig, HAND_JOINT_RADII_M, compute_hand_interaction,
+        compute_hand_joint_velocities, eval_analog_threshold, eval_dpad_direction,
+        fallback_palm_pose_and_vel, format_localized_source_name, parse_dpad_binding_path,
+    },
     ipc::CompositorLink,
+    opengl::{OPENGL_SWAPCHAIN_FORMATS, OpenGLDevice, OpenGLImage},
     protocol::{
-        EyeViews, HapticsMsg, PoseMsg, ProjectionLayerMsg, QuadLayerMsg, SharedImageHandle, Submit,
+        EyeViews, HapticsMsg, PoseMsg, ProjectionLayerMsg, QUAD_KIND_CUBE, QUAD_KIND_CYLINDER,
+        QUAD_KIND_EQUIRECT2, QUAD_KIND_QUAD, QuadLayerMsg, SharedImageHandle, Submit,
+    },
+    tracking_ext::{BodySkeletonMsg, FaceExpressionsMsg, ViveTrackerRec, vive_tracker_role_path},
+    vulkan::{
+        VULKAN_DEVICE_EXTENSIONS, VULKAN_INSTANCE_EXTENSIONS, VULKAN_SWAPCHAIN_FORMATS,
+        VulkanDevice, VulkanImage,
     },
 };
 
@@ -132,6 +145,9 @@ struct SyncedInput {
 enum SessionDevice {
     D3D11(GpuDevice),
     D3D12(D3D12Device),
+    Vulkan(VulkanDevice),
+    OpenGL(OpenGLDevice),
+    Headless,
 }
 
 impl SessionDevice {
@@ -139,6 +155,9 @@ impl SessionDevice {
         match self {
             Self::D3D11(dev) => Self::D3D11(dev.share()),
             Self::D3D12(dev) => Self::D3D12(dev.share()),
+            Self::Vulkan(dev) => Self::Vulkan(dev.share()),
+            Self::OpenGL(dev) => Self::OpenGL(dev.share()),
+            Self::Headless => Self::Headless,
         }
     }
 
@@ -146,6 +165,17 @@ impl SessionDevice {
         match self {
             Self::D3D11(dev) => dev.adapter_luid(),
             Self::D3D12(dev) => Some(dev.adapter_luid()),
+            Self::Vulkan(dev) => dev.adapter_luid(),
+            Self::OpenGL(dev) => dev.adapter_luid(),
+            Self::Headless => None,
+        }
+    }
+
+    fn swapchain_formats(&self) -> &'static [i64] {
+        match self {
+            Self::D3D11(_) | Self::D3D12(_) | Self::Headless => &SWAPCHAIN_FORMATS,
+            Self::Vulkan(_) => &VULKAN_SWAPCHAIN_FORMATS,
+            Self::OpenGL(_) => &OPENGL_SWAPCHAIN_FORMATS,
         }
     }
 
@@ -156,6 +186,7 @@ impl SessionDevice {
         height: u32,
         format: i64,
         sample_count: u32,
+        face_count: u32,
         array_size: u32,
         mip_count: u32,
         usage: xr::SwapchainUsageFlags,
@@ -168,6 +199,7 @@ impl SessionDevice {
                     height,
                     format,
                     sample_count,
+                    face_count,
                     array_size,
                     mip_count,
                     usage,
@@ -180,12 +212,40 @@ impl SessionDevice {
                     height,
                     format,
                     sample_count,
+                    face_count,
                     array_size,
                     mip_count,
                     usage,
                     static_image,
                 )
                 .map(|v| v.into_iter().map(SwapchainImage::D3D12).collect()),
+            Self::Vulkan(dev) => dev
+                .create_images(
+                    width,
+                    height,
+                    format,
+                    sample_count,
+                    face_count,
+                    array_size,
+                    mip_count,
+                    usage,
+                    static_image,
+                )
+                .map(|v| v.into_iter().map(SwapchainImage::Vulkan).collect()),
+            Self::OpenGL(dev) => dev
+                .create_images(
+                    width,
+                    height,
+                    format,
+                    sample_count,
+                    face_count,
+                    array_size,
+                    mip_count,
+                    usage,
+                    static_image,
+                )
+                .map(|v| v.into_iter().map(SwapchainImage::OpenGL).collect()),
+            Self::Headless => Err("headless session cannot create swapchains".to_owned()),
         }
     }
 
@@ -199,6 +259,16 @@ impl SessionDevice {
 enum SwapchainImage {
     D3D11(SharedImage),
     D3D12(D3D12Image),
+    Vulkan(VulkanImage),
+    OpenGL(OpenGLImage),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwapchainImageApi {
+    D3D11,
+    D3D12,
+    Vulkan,
+    OpenGL,
 }
 
 impl SwapchainImage {
@@ -206,6 +276,8 @@ impl SwapchainImage {
         match self {
             Self::D3D11(img) => img.width,
             Self::D3D12(img) => img.width,
+            Self::Vulkan(img) => img.width,
+            Self::OpenGL(img) => img.width,
         }
     }
 
@@ -213,17 +285,39 @@ impl SwapchainImage {
         match self {
             Self::D3D11(img) => img.height,
             Self::D3D12(img) => img.height,
+            Self::Vulkan(img) => img.height,
+            Self::OpenGL(img) => img.height,
         }
     }
 
-    fn is_d3d12(&self) -> bool {
-        matches!(self, Self::D3D12(_))
+    fn api(&self) -> SwapchainImageApi {
+        match self {
+            Self::D3D11(_) => SwapchainImageApi::D3D11,
+            Self::D3D12(_) => SwapchainImageApi::D3D12,
+            Self::Vulkan(_) => SwapchainImageApi::Vulkan,
+            Self::OpenGL(_) => SwapchainImageApi::OpenGL,
+        }
     }
 
     fn texture_ptr(&self) -> *mut c_void {
         match self {
             Self::D3D11(img) => img.texture_ptr(),
             Self::D3D12(img) => img.texture_ptr(),
+            Self::Vulkan(_) | Self::OpenGL(_) => std::ptr::null_mut(),
+        }
+    }
+
+    fn vk_image(&self) -> u64 {
+        match self {
+            Self::Vulkan(img) => img.vk_image(),
+            _ => 0,
+        }
+    }
+
+    fn gl_texture(&self) -> u32 {
+        match self {
+            Self::OpenGL(img) => img.gl_texture(),
+            _ => 0,
         }
     }
 
@@ -231,6 +325,8 @@ impl SwapchainImage {
         match self {
             Self::D3D11(img) => img.shared_handle(),
             Self::D3D12(img) => img.shared_handle(),
+            Self::Vulkan(img) => img.shared_handle(),
+            Self::OpenGL(img) => img.shared_handle(),
         }
     }
 
@@ -238,8 +334,8 @@ impl SwapchainImage {
         Some(SharedImageHandle {
             texture: self.shared_handle()?,
             fence: match self {
-                Self::D3D11(_) => 0,
                 Self::D3D12(img) => img.fence_handle().unwrap_or(0),
+                Self::D3D11(_) | Self::Vulkan(_) | Self::OpenGL(_) => 0,
             },
         })
     }
@@ -248,13 +344,16 @@ impl SwapchainImage {
         match self {
             Self::D3D11(img) => ImageWaiter::D3D11(img.waiter()),
             Self::D3D12(img) => ImageWaiter::D3D12(img.waiter()),
+            Self::Vulkan(img) => ImageWaiter::D3D11(img.waiter()),
+            Self::OpenGL(img) => ImageWaiter::D3D11(img.waiter()),
         }
     }
 
     fn on_wait_ready(&mut self) -> windows::core::Result<()> {
         match self {
-            Self::D3D11(_) => Ok(()),
+            Self::D3D11(_) | Self::Vulkan(_) => Ok(()),
             Self::D3D12(img) => img.on_wait_ready(),
+            Self::OpenGL(img) => img.on_wait_ready(),
         }
     }
 
@@ -262,13 +361,15 @@ impl SwapchainImage {
         match self {
             Self::D3D11(img) => img.release(),
             Self::D3D12(img) => img.release(),
+            Self::Vulkan(img) => img.release(),
+            Self::OpenGL(img) => img.release(),
         }
     }
 
     fn prepare_submit(&mut self, is_static: bool) -> (u64, u64) {
         match self {
-            Self::D3D11(_) => (0, 0),
             Self::D3D12(img) => img.prepare_submit(is_static),
+            Self::D3D11(_) | Self::Vulkan(_) | Self::OpenGL(_) => (0, 0),
         }
     }
 
@@ -325,16 +426,43 @@ enum ImageWaitState {
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 enum RuntimeEvent {
     SessionState(xr::SessionState),
     ProfileChanged,
+    ReferenceSpaceChangePending {
+        space_type: xr::ReferenceSpaceType,
+        change_time: i64,
+    },
+    InstanceLossPending {
+        loss_time: i64,
+    },
+    EventsLost {
+        count: u32,
+    },
+    DisplayRefreshRateChanged {
+        from_hz: f32,
+        to_hz: f32,
+    },
+    VisibilityMaskChanged {
+        view_index: u32,
+    },
+    UserPresenceChanged {
+        is_present: bool,
+    },
+    ViveTrackerConnected {
+        persistent_path: u64,
+        role_path: u64,
+    },
 }
+
+const MAX_PENDING_EVENTS: usize = 128;
 
 enum ActionSetState {
     Detached,
     Attached {
         attached: HashSet<u64>,
-        active: Vec<(u64, u64)>,
+        active: Vec<(u64, u64, u32)>,
     },
 }
 
@@ -485,6 +613,7 @@ struct SessionRec {
     phase: SessionPhase,
     frame_period: Duration,
     wait_timer: Arc<WaitTimer>,
+    frame_in_progress: bool,
 }
 
 const TRACKING_HISTORY_CAPACITY: usize = 32;
@@ -522,7 +651,12 @@ struct Runtime {
     spaces: HashMap<u64, SpaceRec>,
     swapchains: HashMap<u64, SwapchainRec>,
     hand_trackers: HashMap<u64, HandTrackerRec>,
+    face_trackers: HashSet<u64>,
+    facial_trackers: HashMap<u64, i32>,
+    eye_trackers: HashSet<u64>,
+    body_trackers: HashMap<u64, i32>,
     action_sets: HashSet<u64>,
+    action_set_priorities: HashMap<u64, u32>,
     actions: HashMap<u64, ActionRec>,
     action_set_state: ActionSetState,
     paths: HashMap<u64, String>,
@@ -540,6 +674,8 @@ struct Runtime {
     /// Eye-level yaw-only origin captured on the first non-identity head pose for `LOCAL` space.
     local_origin: Option<balvr_common::Pose>,
     bindings: Vec<Binding>,
+    dpad_bindings: Vec<DpadBindingConfig>,
+    analog_thresholds: Vec<AnalogThresholdConfig>,
     cached_left_profile: Option<u64>,
     cached_right_profile: Option<u64>,
     grip: [Option<TrackedMotion>; 2],
@@ -548,17 +684,31 @@ struct Runtime {
     controllers_target_time: i64,
     left_skeleton: Option<[PoseMsg; 26]>,
     right_skeleton: Option<[PoseMsg; 26]>,
-    /// The game enabled XR_KHR_D3D12_enable.
-    d3d12_extension: bool,
-    /// The game enabled XR_EXT_eye_gaze_interaction.
-    eye_gaze_extension: bool,
-    /// The game enabled XR_EXT_hand_tracking.
-    hand_tracking_extension: bool,
+    prev_left_skeleton: Option<[PoseMsg; 26]>,
+    prev_right_skeleton: Option<[PoseMsg; 26]>,
+    prev_skeleton_time: i64,
+    curr_skeleton_time: i64,
+    enabled_extensions: HashSet<String>,
+    graphics_requirements_queried: bool,
     /// The compositor may give games the eye gaze.
     eye_gaze_supported: bool,
+    face_tracking_supported: bool,
+    body_tracking_supported: bool,
+    passthrough_supported: bool,
     /// In the head's tracking space, -Z along the gaze. `None` while the eyes are closed or
     /// untracked.
     gaze: Option<GazeSample>,
+    eyes_social: [PoseMsg; 2],
+    face_expressions: FaceExpressionsMsg,
+    body_skeleton: Option<BodySkeletonMsg>,
+    vive_trackers: Vec<ViveTrackerRec>,
+    vive_tracker_event_storage: Vec<Box<xr::ViveTrackerPathsHTCX>>,
+    play_area_bounds: Option<[f32; 2]>,
+    user_present: bool,
+    last_recenter_epoch: u64,
+    color_space: i32,
+    simultaneous_hands_active: bool,
+    debug_utils: DebugUtilsState,
     buttons: HashMap<u64, f32>,
     last_input: HashMap<(u64, u64), (f32, f32, i64)>,
     synced_inputs: HashMap<(u64, u64), SyncedInput>,
@@ -736,6 +886,59 @@ fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
         "xrCreateHandTrackerEXT" => xr_create_hand_tracker_ext as *const (),
         "xrDestroyHandTrackerEXT" => xr_destroy_hand_tracker_ext as *const (),
         "xrLocateHandJointsEXT" => xr_locate_hand_joints_ext as *const (),
+        // OpenXR 1.1 / XR_KHR_locate_spaces
+        "xrLocateSpaces" | "xrLocateSpacesKHR" => xr_locate_spaces as *const (),
+        // Vulkan & OpenGL graphics APIs
+        "xrGetVulkanInstanceExtensionsKHR" => xr_get_vulkan_instance_extensions_khr as *const (),
+        "xrGetVulkanDeviceExtensionsKHR" => xr_get_vulkan_device_extensions_khr as *const (),
+        "xrGetVulkanGraphicsDeviceKHR" => xr_get_vulkan_graphics_device_khr as *const (),
+        "xrGetVulkanGraphicsRequirementsKHR" | "xrGetVulkanGraphicsRequirements2KHR" => {
+            xr_get_vulkan_graphics_requirements_khr as *const ()
+        }
+        "xrCreateVulkanInstanceKHR" => xr_create_vulkan_instance_khr as *const (),
+        "xrGetVulkanGraphicsDevice2KHR" => xr_get_vulkan_graphics_device2_khr as *const (),
+        "xrCreateVulkanDeviceKHR" => xr_create_vulkan_device_khr as *const (),
+        "xrGetOpenGLGraphicsRequirementsKHR" => {
+            xr_get_opengl_graphics_requirements_khr as *const ()
+        }
+        // Color space
+        "xrEnumerateColorSpacesFB" => xr_enumerate_color_spaces_fb as *const (),
+        "xrSetColorSpaceFB" => xr_set_color_space_fb as *const (),
+        // Debug utils
+        "xrSetDebugUtilsObjectNameEXT" => xr_set_debug_utils_object_name_ext as *const (),
+        "xrCreateDebugUtilsMessengerEXT" => xr_create_debug_utils_messenger_ext as *const (),
+        "xrDestroyDebugUtilsMessengerEXT" => xr_destroy_debug_utils_messenger_ext as *const (),
+        "xrSubmitDebugUtilsMessageEXT" => xr_submit_debug_utils_message_ext as *const (),
+        "xrSessionBeginDebugUtilsLabelRegionEXT" => {
+            xr_session_begin_debug_utils_label_region_ext as *const ()
+        }
+        "xrSessionEndDebugUtilsLabelRegionEXT" => {
+            xr_session_end_debug_utils_label_region_ext as *const ()
+        }
+        "xrSessionInsertDebugUtilsLabelEXT" => xr_session_insert_debug_utils_label_ext as *const (),
+        // Simultaneous hands & controllers
+        "xrResumeSimultaneousHandsAndControllersTrackingMETA" => {
+            xr_resume_simultaneous_hands_and_controllers_meta as *const ()
+        }
+        "xrPauseSimultaneousHandsAndControllersTrackingMETA" => {
+            xr_pause_simultaneous_hands_and_controllers_meta as *const ()
+        }
+        // Vive tracker
+        "xrEnumerateViveTrackerPathsHTCX" => xr_enumerate_vive_tracker_paths_htcx as *const (),
+        // Face, facial, social eye, & body tracking
+        "xrCreateFaceTracker2FB" => xr_create_face_tracker2_fb as *const (),
+        "xrDestroyFaceTracker2FB" => xr_destroy_face_tracker2_fb as *const (),
+        "xrGetFaceExpressionWeights2FB" => xr_get_face_expression_weights2_fb as *const (),
+        "xrCreateFacialTrackerHTC" => xr_create_facial_tracker_htc as *const (),
+        "xrDestroyFacialTrackerHTC" => xr_destroy_facial_tracker_htc as *const (),
+        "xrGetFacialExpressionsHTC" => xr_get_facial_expressions_htc as *const (),
+        "xrCreateEyeTrackerFB" => xr_create_eye_tracker_fb as *const (),
+        "xrDestroyEyeTrackerFB" => xr_destroy_eye_tracker_fb as *const (),
+        "xrGetEyeGazesFB" => xr_get_eye_gazes_fb as *const (),
+        "xrCreateBodyTrackerFB" => xr_create_body_tracker_fb as *const (),
+        "xrDestroyBodyTrackerFB" => xr_destroy_body_tracker_fb as *const (),
+        "xrLocateBodyJointsFB" => xr_locate_body_joints_fb as *const (),
+        "xrGetBodySkeletonFB" => xr_get_body_skeleton_fb as *const (),
         _ => return None,
     };
     // SAFETY: every entry is an `extern "system"` function; the loader casts it back to the
@@ -779,19 +982,76 @@ fn write_array(dst: &mut [c_char], text: &str) {
 }
 
 const EXTENSIONS: &[(&str, u32)] = &[
-    ("XR_KHR_D3D11_enable", 9),
+    // Graphics APIs
+    (D3D11_EXTENSION, 9),
     (D3D12_EXTENSION, 9),
+    (VULKAN_EXTENSION, 8),
+    (VULKAN2_EXTENSION, 2),
+    (OPENGL_EXTENSION, 10),
+    (HEADLESS_EXTENSION, 2),
+    ("XR_KHR_swapchain_usage_input_attachment_bit", 3),
+    // Timing, Core 1.1, & Spaces
     ("XR_KHR_win32_convert_performance_counter_time", 1),
-    ("XR_KHR_composition_layer_depth", 6),
-    ("XR_KHR_visibility_mask", 2),
+    ("XR_KHR_locate_spaces", 1),
+    ("XR_KHR_maintenance1", 1),
     ("XR_EXT_local_floor", 1),
-    (EYE_GAZE_EXTENSION, 2),
-    (HAND_TRACKING_EXTENSION, 4),
+    ("XR_EXT_uuid", 1),
+    ("XR_MSFT_unbounded_reference_space", 1),
+    // Composition & Rendering
+    ("XR_KHR_composition_layer_depth", 6),
+    ("XR_KHR_composition_layer_cylinder", 4),
+    ("XR_KHR_composition_layer_equirect", 3),
+    ("XR_KHR_composition_layer_equirect2", 1),
+    ("XR_KHR_composition_layer_cube", 8),
+    ("XR_KHR_composition_layer_color_scale_bias", 5),
+    ("XR_FB_composition_layer_alpha_blend", 2),
+    ("XR_FB_composition_layer_image_layout", 1),
+    ("XR_EXT_composition_layer_inverted_alpha", 1),
+    ("XR_KHR_visibility_mask", 2),
     ("XR_FB_display_refresh_rate", 1),
+    ("XR_FB_color_space", 3),
+    // Input, Controllers, Presence, & Trackers
     ("XR_BD_controller_interaction", 2),
+    ("XR_EXT_palm_pose", 3),
+    ("XR_META_touch_controller_plus", 1),
+    ("XR_FB_touch_controller_pro", 1),
+    ("XR_FB_touch_controller_proximity", 1),
+    ("XR_EXT_dpad_binding", 1),
+    ("XR_KHR_binding_modification", 1),
+    ("XR_VALVE_analog_threshold", 2),
+    ("XR_EXT_active_action_set_priority", 1),
+    ("XR_EXT_user_presence", 1),
+    ("XR_EXT_hp_mixed_reality_controller", 1),
+    ("XR_EXT_samsung_odyssey_controller", 1),
+    ("XR_HTC_vive_cosmos_controller_interaction", 1),
+    ("XR_HTC_vive_focus3_controller_interaction", 2),
+    ("XR_ML_ml2_controller_interaction", 1),
+    ("XR_HTCX_vive_tracker_interaction", 3),
+    // Hand Tracking & Hand Interaction
+    (HAND_TRACKING_EXTENSION, 4),
+    ("XR_EXT_hand_interaction", 1),
+    ("XR_MSFT_hand_interaction", 1),
+    ("XR_EXT_hand_tracking_data_source", 1),
+    ("XR_FB_hand_tracking_aim", 2),
+    ("XR_EXT_hand_joints_motion_range", 1),
+    ("XR_META_simultaneous_hands_and_controllers", 1),
+    // Eye, Face, & Body Tracking
+    (EYE_GAZE_EXTENSION, 2),
+    ("XR_FB_eye_tracking_social", 1),
+    ("XR_FB_face_tracking2", 1),
+    ("XR_HTC_facial_tracking", 3),
+    ("XR_FB_body_tracking", 1),
+    ("XR_META_body_tracking_full_body", 1),
+    // Diagnostics
+    ("XR_EXT_debug_utils", 5),
 ];
 
+const D3D11_EXTENSION: &str = "XR_KHR_D3D11_enable";
 const D3D12_EXTENSION: &str = "XR_KHR_D3D12_enable";
+const VULKAN_EXTENSION: &str = "XR_KHR_vulkan_enable";
+const VULKAN2_EXTENSION: &str = "XR_KHR_vulkan_enable2";
+const OPENGL_EXTENSION: &str = "XR_KHR_opengl_enable";
+const HEADLESS_EXTENSION: &str = "XR_MND_headless";
 const EYE_GAZE_EXTENSION: &str = "XR_EXT_eye_gaze_interaction";
 const HAND_TRACKING_EXTENSION: &str = "XR_EXT_hand_tracking";
 const EYE_GAZE_PROFILE: &str = "/interaction_profiles/ext/eye_gaze_interaction";
@@ -857,9 +1117,7 @@ unsafe extern "system" fn xr_create_instance(
     if requested.major() != 1 {
         return xr::Result::ERROR_API_VERSION_UNSUPPORTED;
     }
-    let mut d3d12_extension = false;
-    let mut eye_gaze_extension = false;
-    let mut hand_tracking_extension = false;
+    let mut enabled_extensions = HashSet::new();
     if info.enabled_extension_count > 0 {
         if info.enabled_extension_names.is_null() {
             return xr::Result::ERROR_VALIDATION_FAILURE;
@@ -875,9 +1133,7 @@ unsafe extern "system" fn xr_create_instance(
             if !extension_supported(name) {
                 return xr::Result::ERROR_EXTENSION_NOT_PRESENT;
             }
-            d3d12_extension |= name == D3D12_EXTENSION;
-            eye_gaze_extension |= name == EYE_GAZE_EXTENSION;
-            hand_tracking_extension |= name == HAND_TRACKING_EXTENSION;
+            enabled_extensions.insert(name.to_owned());
         }
     }
     // Display and input startup both call xrCreateInstance. The second must not open another
@@ -901,6 +1157,9 @@ unsafe extern "system" fn xr_create_instance(
         }
     };
     let link_eye_gaze = link.ack.eye_gaze;
+    let link_face_tracking = link.ack.face_tracking;
+    let link_body_tracking = link.ack.body_tracking;
+    let link_passthrough = link.ack.passthrough;
     let offered_refresh_rates = if link.ack.offered_refresh_rates.is_empty() {
         vec![link.ack.refresh_hz.max(1.0)]
     } else {
@@ -921,7 +1180,12 @@ unsafe extern "system" fn xr_create_instance(
         spaces: HashMap::new(),
         swapchains: HashMap::new(),
         hand_trackers: HashMap::new(),
+        face_trackers: HashSet::new(),
+        facial_trackers: HashMap::new(),
+        eye_trackers: HashSet::new(),
+        body_trackers: HashMap::new(),
         action_sets: HashSet::new(),
+        action_set_priorities: HashMap::new(),
         actions: HashMap::new(),
         action_set_state: ActionSetState::Detached,
         paths: HashMap::new(),
@@ -933,6 +1197,8 @@ unsafe extern "system" fn xr_create_instance(
         tracking: VecDeque::with_capacity(TRACKING_HISTORY_CAPACITY),
         local_origin: None,
         bindings: Vec::new(),
+        dpad_bindings: Vec::new(),
+        analog_thresholds: Vec::new(),
         cached_left_profile: None,
         cached_right_profile: None,
         grip: [None; 2],
@@ -940,11 +1206,28 @@ unsafe extern "system" fn xr_create_instance(
         controllers_target_time: 0,
         left_skeleton: None,
         right_skeleton: None,
-        d3d12_extension,
-        eye_gaze_extension,
-        hand_tracking_extension,
+        prev_left_skeleton: None,
+        prev_right_skeleton: None,
+        prev_skeleton_time: 0,
+        curr_skeleton_time: 0,
+        enabled_extensions,
+        graphics_requirements_queried: false,
         eye_gaze_supported: link_eye_gaze,
+        face_tracking_supported: link_face_tracking,
+        body_tracking_supported: link_body_tracking,
+        passthrough_supported: link_passthrough,
         gaze: None,
+        eyes_social: [PoseMsg::INVALID; 2],
+        face_expressions: FaceExpressionsMsg::default(),
+        body_skeleton: None,
+        vive_trackers: Vec::new(),
+        vive_tracker_event_storage: Vec::new(),
+        play_area_bounds: None,
+        user_present: true,
+        last_recenter_epoch: 0,
+        color_space: xr::COLOR_SPACE_REC709_FB,
+        simultaneous_hands_active: true,
+        debug_utils: DebugUtilsState::default(),
         buttons: HashMap::new(),
         last_input: HashMap::new(),
         synced_inputs: HashMap::new(),
@@ -995,10 +1278,21 @@ unsafe extern "system" fn xr_result_to_string(
     if buffer.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let text = format!("{result:?}");
+    let fallback;
+    let text = match result.to_xr_string() {
+        Some(name) => name,
+        None => {
+            fallback = if result.0 >= 0 {
+                format!("XR_UNKNOWN_SUCCESS_{}", result.0)
+            } else {
+                format!("XR_UNKNOWN_FAILURE_{}", result.0)
+            };
+            &fallback
+        }
+    };
     // XR_MAX_RESULT_STRING_SIZE is 64
     let mut small = [0 as c_char; 64];
-    write_array(&mut small, &text);
+    write_array(&mut small, text);
     unsafe { std::ptr::copy_nonoverlapping(small.as_ptr(), buffer, small.len()) };
     xr::Result::SUCCESS
 }
@@ -1011,9 +1305,16 @@ unsafe extern "system" fn xr_structure_type_to_string(
     if buffer.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let text = format!("{ty:?}");
+    let fallback;
+    let text = match ty.to_xr_string() {
+        Some(name) => name,
+        None => {
+            fallback = format!("XR_UNKNOWN_STRUCTURE_TYPE_{}", ty.0);
+            &fallback
+        }
+    };
     let mut small = [0 as c_char; 64];
-    write_array(&mut small, &text);
+    write_array(&mut small, text);
     unsafe { std::ptr::copy_nonoverlapping(small.as_ptr(), buffer, small.len()) };
     xr::Result::SUCCESS
 }
@@ -1052,9 +1353,34 @@ unsafe extern "system" fn xr_get_system_properties(
     properties.graphics_properties.max_layer_count = 16;
     properties.tracking_properties.orientation_tracking = xr::TRUE;
     properties.tracking_properties.position_tracking = xr::TRUE;
-    let (supports_gaze, supports_hand_tracking) =
-        with_runtime(|runtime| (runtime.gaze_available(), runtime.hand_tracking_extension))
-            .unwrap_or((false, false));
+    let (
+        supports_gaze,
+        supports_hand_tracking,
+        supports_face,
+        supports_body,
+        supports_user_presence,
+        supports_simultaneous,
+        color_space,
+    ) = with_runtime(|runtime| {
+        (
+            runtime.gaze_available(),
+            runtime.has_ext(HAND_TRACKING_EXTENSION),
+            runtime.face_tracking_supported,
+            runtime.body_tracking_supported,
+            runtime.has_ext("XR_EXT_user_presence"),
+            runtime.has_ext("XR_META_simultaneous_hands_and_controllers"),
+            runtime.color_space,
+        )
+    })
+    .unwrap_or((
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        xr::COLOR_SPACE_REC709_FB,
+    ));
     let mut next = properties.next as *mut xr::BaseOutStructure;
     while !next.is_null() {
         let structure = unsafe { &mut *next };
@@ -1068,6 +1394,41 @@ unsafe extern "system" fn xr_get_system_properties(
             } else {
                 xr::FALSE
             };
+        } else if structure.ty == xr::StructureType::SYSTEM_USER_PRESENCE_PROPERTIES_EXT {
+            let pres = unsafe { &mut *(next as *mut xr::SystemUserPresencePropertiesEXT) };
+            pres.supports_user_presence = if supports_user_presence {
+                xr::TRUE
+            } else {
+                xr::FALSE
+            };
+        } else if structure.ty == xr::StructureType::SYSTEM_COLOR_SPACE_PROPERTIES_FB {
+            let cs = unsafe { &mut *(next as *mut xr::SystemColorSpacePropertiesFB) };
+            cs.color_space = color_space;
+        } else if structure.ty
+            == xr::StructureType::SYSTEM_SIMULTANEOUS_HANDS_AND_CONTROLLERS_PROPERTIES_META
+        {
+            let sim = unsafe {
+                &mut *(next as *mut xr::SystemSimultaneousHandsAndControllersPropertiesMETA)
+            };
+            sim.supports_simultaneous_hands_and_controllers = if supports_simultaneous {
+                xr::TRUE
+            } else {
+                xr::FALSE
+            };
+        } else if structure.ty == xr::StructureType::SYSTEM_FACE_TRACKING_PROPERTIES2_FB {
+            let face = unsafe { &mut *(next as *mut xr::SystemFaceTrackingProperties2FB) };
+            face.supports_visual_face_tracking = if supports_face { xr::TRUE } else { xr::FALSE };
+            face.supports_audio_face_tracking = xr::FALSE;
+        } else if structure.ty == xr::StructureType::SYSTEM_FACIAL_TRACKING_PROPERTIES_HTC {
+            let htc = unsafe { &mut *(next as *mut xr::SystemFacialTrackingPropertiesHTC) };
+            htc.support_eye_facial_tracking = if supports_face { xr::TRUE } else { xr::FALSE };
+            htc.support_lip_facial_tracking = if supports_face { xr::TRUE } else { xr::FALSE };
+        } else if structure.ty == xr::StructureType::SYSTEM_EYE_TRACKING_PROPERTIES_FB {
+            let eye = unsafe { &mut *(next as *mut xr::SystemEyeTrackingPropertiesFB) };
+            eye.supports_eye_tracking = if supports_gaze { xr::TRUE } else { xr::FALSE };
+        } else if structure.ty == xr::StructureType::SYSTEM_BODY_TRACKING_PROPERTIES_FB {
+            let body = unsafe { &mut *(next as *mut xr::SystemBodyTrackingPropertiesFB) };
+            body.supports_body_tracking = if supports_body { xr::TRUE } else { xr::FALSE };
         }
         next = structure.next;
     }
@@ -1161,17 +1522,29 @@ unsafe extern "system" fn xr_enumerate_environment_blend_modes(
     if view_type != xr::ViewConfigurationType::PRIMARY_STEREO {
         return xr::Result::ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
     }
-    unsafe { *count = 1 };
+    let passthrough = with_runtime(|runtime| runtime.passthrough_supported).unwrap_or(false);
+    let supported_count = if passthrough { 2u32 } else { 1u32 };
+    unsafe { *count = supported_count };
     if capacity == 0 || modes.is_null() {
         return xr::Result::SUCCESS;
     }
-    unsafe { *modes = xr::EnvironmentBlendMode::OPAQUE };
+    if capacity < supported_count {
+        return xr::Result::ERROR_SIZE_INSUFFICIENT;
+    }
+    unsafe {
+        *modes = xr::EnvironmentBlendMode::OPAQUE;
+        if passthrough {
+            *modes.add(1) = xr::EnvironmentBlendMode::ALPHA_BLEND;
+        }
+    }
     xr::Result::SUCCESS
 }
 
 enum GraphicsBinding {
     D3D11(*mut c_void),
     D3D12(*mut c_void, *mut c_void),
+    Vulkan(*const xr::GraphicsBindingVulkanKHR),
+    OpenGL(*const xr::GraphicsBindingOpenGLWin32KHR),
 }
 
 fn find_graphics_binding(next: *const c_void) -> Option<GraphicsBinding> {
@@ -1185,6 +1558,16 @@ fn find_graphics_binding(next: *const c_void) -> Option<GraphicsBinding> {
         if header.ty == xr::StructureType::GRAPHICS_BINDING_D3D12_KHR {
             let binding = unsafe { &*(cursor as *const xr::GraphicsBindingD3D12KHR) };
             return Some(GraphicsBinding::D3D12(binding.device, binding.queue));
+        }
+        if header.ty == xr::StructureType::GRAPHICS_BINDING_VULKAN_KHR {
+            return Some(GraphicsBinding::Vulkan(
+                cursor as *const xr::GraphicsBindingVulkanKHR,
+            ));
+        }
+        if header.ty == xr::StructureType::GRAPHICS_BINDING_OPENGL_WIN32_KHR {
+            return Some(GraphicsBinding::OpenGL(
+                cursor as *const xr::GraphicsBindingOpenGLWin32KHR,
+            ));
         }
         cursor = header.next;
     }
@@ -1203,34 +1586,85 @@ unsafe extern "system" fn xr_create_session(
     if info.system_id.into_raw() != 1 {
         return xr::Result::ERROR_SYSTEM_INVALID;
     }
-    let Some(binding) = find_graphics_binding(info.next) else {
-        return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
-    };
-    let is_d3d12 = matches!(binding, GraphicsBinding::D3D12(_, _));
+    let binding = find_graphics_binding(info.next);
+    let (adapter_luid, headless_enabled, reqs_queried, d3d12_ext, vk_ext, gl_ext) =
+        match with_runtime(|runtime| {
+            (
+                runtime.adapter_luid,
+                runtime.has_ext(HEADLESS_EXTENSION),
+                runtime.graphics_requirements_queried,
+                runtime.has_ext(D3D12_EXTENSION),
+                runtime.has_ext(VULKAN_EXTENSION) || runtime.has_ext(VULKAN2_EXTENSION),
+                runtime.has_ext(OPENGL_EXTENSION),
+            )
+        }) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
     let device = match binding {
-        GraphicsBinding::D3D11(dev) => GpuDevice::from_raw(dev).map(SessionDevice::D3D11),
-        GraphicsBinding::D3D12(dev, queue) => {
-            D3D12Device::from_raw(dev, queue).map(SessionDevice::D3D12)
+        None => {
+            if headless_enabled {
+                SessionDevice::Headless
+            } else {
+                return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
+            }
         }
-    };
-    let Some(device) = device else {
-        return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
+        Some(b) => {
+            if !reqs_queried {
+                return xr::Result::ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING;
+            }
+            match b {
+                GraphicsBinding::D3D11(dev) => match GpuDevice::from_raw(dev) {
+                    Some(d) => SessionDevice::D3D11(d),
+                    None => return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID,
+                },
+                GraphicsBinding::D3D12(dev, queue) => {
+                    if !d3d12_ext {
+                        return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
+                    }
+                    match D3D12Device::from_raw(dev, queue) {
+                        Some(d) => SessionDevice::D3D12(d),
+                        None => return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID,
+                    }
+                }
+                GraphicsBinding::Vulkan(ptr) => {
+                    if !vk_ext {
+                        return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
+                    }
+                    match VulkanDevice::from_binding(unsafe { &*ptr }, adapter_luid) {
+                        Ok(d) => SessionDevice::Vulkan(d),
+                        Err(err) => {
+                            eprintln!("BALVR OpenXR Vulkan binding failed: {err}");
+                            return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
+                        }
+                    }
+                }
+                GraphicsBinding::OpenGL(ptr) => {
+                    if !gl_ext {
+                        return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
+                    }
+                    match OpenGLDevice::from_binding(unsafe { &*ptr }, adapter_luid) {
+                        Ok(d) => SessionDevice::OpenGL(d),
+                        Err(err) => {
+                            eprintln!("BALVR OpenXR OpenGL binding failed: {err}");
+                            return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
+                        }
+                    }
+                }
+            }
+        }
     };
     let device_luid = device.adapter_luid();
     let result = with_runtime(|runtime| {
         if runtime.session.is_some() {
             return xr::Result::ERROR_LIMIT_REACHED;
         }
-        if is_d3d12 && !runtime.d3d12_extension {
-            return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
-        }
         if runtime.adapter_luid != 0
             && let Some(luid) = device_luid
             && luid != runtime.adapter_luid
         {
             eprintln!(
-                "BALVR OpenXR: {} device adapter LUID {luid:#x} does not match compositor LUID {:#x}",
-                if is_d3d12 { "D3D12" } else { "D3D11" },
+                "BALVR OpenXR: device adapter LUID {luid:#x} does not match compositor LUID {:#x}",
                 runtime.adapter_luid
             );
             return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
@@ -1242,13 +1676,10 @@ unsafe extern "system" fn xr_create_session(
                 (1_000_000_000.0 / runtime.refresh_hz.max(1.0)) as u64,
             ),
             wait_timer: Arc::new(WaitTimer::new()),
+            frame_in_progress: false,
         });
-        runtime
-            .events
-            .push_back(RuntimeEvent::SessionState(xr::SessionState::IDLE));
-        runtime
-            .events
-            .push_back(RuntimeEvent::SessionState(xr::SessionState::READY));
+        runtime.push_event(RuntimeEvent::SessionState(xr::SessionState::IDLE));
+        runtime.push_event(RuntimeEvent::SessionState(xr::SessionState::READY));
         xr::Result::SUCCESS
     });
     if result == Ok(xr::Result::SUCCESS) {
@@ -1270,6 +1701,11 @@ unsafe extern "system" fn xr_destroy_session(session: xr::Session) -> xr::Result
         runtime.last_input.clear();
         runtime.synced_inputs.clear();
         runtime.hand_trackers.clear();
+        runtime.face_trackers.clear();
+        runtime.facial_trackers.clear();
+        runtime.eye_trackers.clear();
+        runtime.body_trackers.clear();
+        runtime.debug_utils.session_labels.clear();
         Some((
             Arc::clone(&runtime.link),
             std::mem::take(&mut runtime.swapchains),
@@ -1289,14 +1725,29 @@ unsafe extern "system" fn xr_destroy_session(session: xr::Session) -> xr::Result
 }
 
 fn profile_priority(path: &str) -> u32 {
-    if path.contains("oculus/touch") {
+    if path.contains("meta/touch_controller_plus") || path.contains("facebook/touch_controller_pro")
+    {
+        105
+    } else if path.contains("oculus/touch") {
         100
     } else if path.contains("bytedance/pico4") || path.contains("bytedance/pico_neo3") {
         90
     } else if path.contains("valve/index") {
         80
+    } else if path.contains("htc/vive_focus3") || path.contains("htc/vive_cosmos") {
+        75
+    } else if path.contains("htc/vive_tracker") {
+        72
     } else if path.contains("htc/vive") {
         70
+    } else if path.contains("hp/mixed_reality")
+        || path.contains("samsung/odyssey")
+        || path.contains("microsoft/motion_controller")
+        || path.contains("ml/ml2_controller")
+    {
+        65
+    } else if path.contains("ext/hand_interaction") || path.contains("microsoft/hand_interaction") {
+        62
     } else if path.contains("khr/simple") {
         60
     } else {
@@ -1416,6 +1867,23 @@ impl Runtime {
         id
     }
 
+    fn has_ext(&self, name: &str) -> bool {
+        self.enabled_extensions.contains(name)
+    }
+
+    fn push_event(&mut self, event: RuntimeEvent) {
+        if self.events.len() >= MAX_PENDING_EVENTS {
+            if let Some(RuntimeEvent::EventsLost { count }) = self.events.back_mut() {
+                *count = count.saturating_add(1);
+            } else {
+                self.events.pop_back();
+                self.events.push_back(RuntimeEvent::EventsLost { count: 1 });
+            }
+            return;
+        }
+        self.events.push_back(event);
+    }
+
     fn apply_controllers(&mut self, msg: crate::protocol::ControllersMsg) {
         let now = self.qpc_to_time(qpc_now());
         self.grip = [
@@ -1441,18 +1909,82 @@ impl Runtime {
             .unwrap_or(0)
             .clamp(0, 250_000_000);
         self.controllers_target_time = now.saturating_sub(age_ns).saturating_add(latency_ns);
+        self.prev_left_skeleton = self.left_skeleton;
+        self.prev_right_skeleton = self.right_skeleton;
+        self.prev_skeleton_time = self.curr_skeleton_time;
+        self.curr_skeleton_time = now;
         self.left_skeleton = msg.left_skeleton;
         self.right_skeleton = msg.right_skeleton;
         self.gaze = msg.gaze.valid.then_some(GazeSample {
             pose: msg.gaze,
             time: now,
         });
+        self.eyes_social = msg.eyes_social;
+        self.face_expressions = FaceExpressionsMsg {
+            fb: msg.face_fb,
+            arkit52: msg.face_arkit52,
+            htc_eye: msg.face_htc_eye,
+            htc_lip: msg.face_htc_lip,
+        };
+        self.body_skeleton = msg.body_joints.map(|joints| BodySkeletonMsg {
+            joints,
+            confidence: msg.body_confidence,
+        });
+        if msg.play_area_bounds.is_some() {
+            self.play_area_bounds = msg.play_area_bounds;
+        }
+        if msg.user_present != self.user_present {
+            self.user_present = msg.user_present;
+            if self.has_ext("XR_EXT_user_presence") {
+                self.push_event(RuntimeEvent::UserPresenceChanged {
+                    is_present: msg.user_present,
+                });
+            }
+        }
+        if msg.recenter_epoch != 0 && msg.recenter_epoch != self.last_recenter_epoch {
+            self.last_recenter_epoch = msg.recenter_epoch;
+            self.local_origin = None;
+            for space_type in [
+                xr::ReferenceSpaceType::LOCAL,
+                xr::ReferenceSpaceType::LOCAL_FLOOR,
+                xr::ReferenceSpaceType::STAGE,
+            ] {
+                self.push_event(RuntimeEvent::ReferenceSpaceChangePending {
+                    space_type,
+                    change_time: now,
+                });
+            }
+        }
+        // Update Vive trackers and emit connected events for newly discovered trackers.
+        let prev_count = self.vive_trackers.len();
+        let mut next_trackers = Vec::with_capacity(msg.trackers.len());
+        for (idx, (role_id, pose, linear_vel, angular_vel)) in msg.trackers.into_iter().enumerate()
+        {
+            let persistent_path = format!("/devices/htc/vive_tracker_balvr_{idx}");
+            let role_path = vive_tracker_role_path(role_id).to_owned();
+            if idx >= prev_count && self.has_ext("XR_HTCX_vive_tracker_interaction") {
+                let p_id = self.intern_path(&persistent_path);
+                let r_id = self.intern_path(&role_path);
+                self.push_event(RuntimeEvent::ViveTrackerConnected {
+                    persistent_path: p_id,
+                    role_path: r_id,
+                });
+            }
+            next_trackers.push(ViveTrackerRec {
+                persistent_path,
+                role_path,
+                pose,
+                linear_vel,
+                angular_vel,
+            });
+        }
+        self.vive_trackers = next_trackers;
         self.buttons.clear();
         self.buttons.extend(msg.buttons);
     }
 
     fn gaze_available(&self) -> bool {
-        self.eye_gaze_extension && self.eye_gaze_supported
+        self.has_ext(EYE_GAZE_EXTENSION) && self.eye_gaze_supported
     }
 
     fn intern_path(&mut self, path: &str) -> u64 {
@@ -1516,23 +2048,86 @@ impl Runtime {
         })
     }
 
-    fn is_action_set_active(&self, action: u64, subaction: u64) -> bool {
-        let Some(rec) = self.actions.get(&action) else {
-            return true;
-        };
+    fn active_action_set_priority(&self, action: u64, subaction: u64) -> Option<u32> {
+        let rec = self.actions.get(&action)?;
         let ActionSetState::Attached { active, .. } = &self.action_set_state else {
-            return false;
+            return None;
         };
-        if active.is_empty() {
-            return false;
+        active
+            .iter()
+            .filter(|&&(set_id, active_sub, _)| {
+                set_id == rec.action_set
+                    && (active_sub == 0 || subaction == 0 || active_sub == subaction)
+            })
+            .map(|&(_, _, prio)| prio)
+            .max()
+    }
+
+    fn is_action_set_active(&self, action: u64, subaction: u64) -> bool {
+        if !self.actions.contains_key(&action) {
+            return true;
         }
-        active.iter().any(|&(set_id, active_sub)| {
-            set_id == rec.action_set
-                && (active_sub == 0 || subaction == 0 || active_sub == subaction)
-        })
+        self.active_action_set_priority(action, subaction).is_some()
     }
 
     fn scalar(&self, binding: &Binding) -> f32 {
+        // Virtual D-pad binding (`XR_EXT_dpad_binding`)
+        if let Some((base, dir)) = parse_dpad_binding_path(&binding.path) {
+            let h = balvr_common::hash_string;
+            let x = self
+                .buttons
+                .get(&h(&format!("{base}/x")))
+                .copied()
+                .unwrap_or(0.0);
+            let y = self
+                .buttons
+                .get(&h(&format!("{base}/y")))
+                .copied()
+                .unwrap_or(0.0);
+            let force = self
+                .buttons
+                .get(&h(&format!("{base}/click")))
+                .or_else(|| self.buttons.get(&h(&format!("{base}/force"))))
+                .copied();
+            let cfg = self.dpad_bindings.iter().find(|d| {
+                d.profile == binding.profile
+                    && self
+                        .paths
+                        .get(&d.binding_path_id)
+                        .is_some_and(|p| p == base)
+            });
+            let was_active = self
+                .last_input
+                .get(&(binding.action, 0))
+                .is_some_and(|&(px, _, _)| px > 0.5);
+            return if eval_dpad_direction(dir, x, y, force, was_active, cfg) {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        // Hand interaction pinch / grasp (`XR_EXT_hand_interaction` / `XR_MSFT_hand_interaction`)
+        if binding.path.contains("/pinch_ext/")
+            || binding.path.contains("/grasp_ext/")
+            || binding.path.contains("/input/select/")
+        {
+            let is_right = binding.path.contains("/right");
+            let skel = if is_right {
+                self.right_skeleton
+            } else {
+                self.left_skeleton
+            };
+            if let Some(joints) = skel {
+                let head = glam_pose(self.tracking_at(xr::Time::from_nanos(0)).head);
+                if let Some(hi) = compute_hand_interaction(&joints, head, is_right) {
+                    if binding.path.contains("/pinch_ext/") {
+                        return hi.pinch_index;
+                    } else if binding.path.contains("/grasp_ext/") {
+                        return hi.grasp_value;
+                    }
+                }
+            }
+        }
         binding
             .scalar
             .iter()
@@ -1574,17 +2169,34 @@ impl Runtime {
                 keys.insert((binding.action, sub));
             }
         }
+        // Track highest active priority per bound input path so higher-priority action sets
+        // suppress lower-priority actions sharing the same physical input.
+        let mut winning_priority_by_path: HashMap<u64, u32> = HashMap::new();
+        for binding in &self.bindings {
+            if let Some(prio) = self.active_action_set_priority(binding.action, 0) {
+                winning_priority_by_path
+                    .entry(binding.path_id)
+                    .and_modify(|p| *p = (*p).max(prio))
+                    .or_insert(prio);
+            }
+        }
         let mut next_synced = std::mem::take(&mut self.synced_inputs);
         next_synced.clear();
         next_synced.reserve(keys.len());
         for &(action, subaction) in &keys {
             let mut active = false;
-            let (x, y) = if self.is_action_set_active(action, subaction) {
+            let (x, y) = if let Some(my_prio) = self.active_action_set_priority(action, subaction) {
                 let action_type = self.actions.get(&action).map(|a| a.action_type);
                 if action_type == Some(ActionType::Vector2fInput) {
                     let mut best = (0.0f32, 0.0f32);
                     let mut best_len2 = -1.0f32;
                     for binding in self.active_bindings(action, subaction) {
+                        if winning_priority_by_path
+                            .get(&binding.path_id)
+                            .is_some_and(|&win| win > my_prio)
+                        {
+                            continue;
+                        }
                         active = true;
                         let (vx, vy) = self.vector(binding);
                         let len2 = vx * vx + vy * vy;
@@ -1596,18 +2208,35 @@ impl Runtime {
                     best
                 } else {
                     let mut max_val = 0.0f32;
+                    let mut best_cfg: Option<&AnalogThresholdConfig> = None;
                     for binding in self.active_bindings(action, subaction) {
+                        if winning_priority_by_path
+                            .get(&binding.path_id)
+                            .is_some_and(|&win| win > my_prio)
+                        {
+                            continue;
+                        }
                         active = true;
                         let v = self.scalar(binding);
                         if v.abs() > max_val.abs() {
                             max_val = v;
+                            best_cfg = self.analog_thresholds.iter().find(|t| {
+                                t.profile == binding.profile
+                                    && t.action == binding.action
+                                    && t.binding_path_id == binding.path_id
+                            });
                         }
                     }
                     if active {
                         // Quantize boolean inputs before change detection so sub-threshold analog
                         // jitter never flips `changed_since_last_sync`.
                         if action_type == Some(ActionType::BooleanInput) {
-                            (if max_val > 0.5 { 1.0 } else { 0.0 }, 0.0)
+                            let was_active = self
+                                .last_input
+                                .get(&(action, subaction))
+                                .is_some_and(|&(px, _, _)| px > 0.5);
+                            let pressed = eval_analog_threshold(max_val, was_active, best_cfg);
+                            (if pressed { 1.0 } else { 0.0 }, 0.0)
                         } else {
                             (max_val, 0.0)
                         }
@@ -1655,11 +2284,69 @@ impl Runtime {
                 .flatten()
                 .map(|gaze| (gaze.pose, Vec3::ZERO, Vec3::ZERO));
         }
+        // Vive tracker pose (`XR_HTCX_vive_tracker_interaction`)
+        if path.starts_with("/user/vive_tracker_htcx") {
+            let tracker = self
+                .vive_trackers
+                .iter()
+                .find(|t| path.starts_with(&t.role_path) || path.starts_with(&t.persistent_path))
+                .or_else(|| self.vive_trackers.first())?;
+            if !tracker.pose.valid {
+                return None;
+            }
+            return Some((
+                tracker.pose,
+                Vec3::from_array(tracker.linear_vel),
+                Vec3::from_array(tracker.angular_vel),
+            ));
+        }
         let hand = usize::from(path.contains("/right"));
-        if path.contains("aim")
-            && let Some(aim) = self.aim[hand]
-        {
-            return Some((aim.pose, aim.linear_vel, aim.angular_vel));
+        let is_right = hand == 1;
+        // Hand interaction poses (`XR_EXT_hand_interaction` / `XR_MSFT_hand_interaction`)
+        if path.contains("/pinch_ext/") || path.contains("/poke_ext/") {
+            let skel = if is_right {
+                self.right_skeleton
+            } else {
+                self.left_skeleton
+            }?;
+            let head = glam_pose(self.tracking_at(xr::Time::from_nanos(0)).head);
+            let hi = compute_hand_interaction(&skel, head, is_right)?;
+            let pose = if path.contains("/poke_ext/") {
+                hi.poke_pose
+            } else {
+                hi.pinch_pose
+            };
+            return Some((msg_from_glam(pose), Vec3::ZERO, Vec3::ZERO));
+        }
+        // Palm pose (`XR_EXT_palm_pose` / OpenXR 1.1)
+        if path.contains("/palm") {
+            if let Some(skel) = if is_right {
+                self.right_skeleton
+            } else {
+                self.left_skeleton
+            } && skel[0].valid
+            {
+                return Some((skel[0], Vec3::ZERO, Vec3::ZERO));
+            }
+            let grip = self.grip[hand]?;
+            let (palm_pose, palm_lin, palm_ang) =
+                fallback_palm_pose_and_vel(grip.pose, grip.linear_vel, grip.angular_vel);
+            return Some((msg_from_glam(palm_pose), palm_lin, palm_ang));
+        }
+        if path.contains("aim") {
+            if let Some(aim) = self.aim[hand] {
+                return Some((aim.pose, aim.linear_vel, aim.angular_vel));
+            }
+            if let Some(skel) = if is_right {
+                self.right_skeleton
+            } else {
+                self.left_skeleton
+            } {
+                let head = glam_pose(self.tracking_at(xr::Time::from_nanos(0)).head);
+                if let Some(hi) = compute_hand_interaction(&skel, head, is_right) {
+                    return Some((msg_from_glam(hi.aim_pose), Vec3::ZERO, Vec3::ZERO));
+                }
+            }
         }
         let grip = self.grip[hand]?;
         if path.contains("aim") {
@@ -1710,6 +2397,22 @@ impl Runtime {
             }
             SpaceKind::Reference(xr::ReferenceSpaceType::LOCAL) => {
                 let origin = self.local_origin.unwrap_or(balvr_common::Pose::IDENTITY);
+                Ok(Some((
+                    origin * rec.offset,
+                    Vec3::ZERO,
+                    Vec3::ZERO,
+                    posed,
+                    None,
+                )))
+            }
+            SpaceKind::Reference(xr::ReferenceSpaceType::LOCAL_FLOOR) => {
+                let origin = self
+                    .local_origin
+                    .map(|p| balvr_common::Pose {
+                        position: Vec3::new(p.position.x, 0.0, p.position.z),
+                        orientation: p.orientation,
+                    })
+                    .unwrap_or(balvr_common::Pose::IDENTITY);
                 Ok(Some((
                     origin * rec.offset,
                     Vec3::ZERO,
@@ -1896,6 +2599,125 @@ unsafe extern "system" fn xr_poll_event(
             unsafe {
                 std::ptr::write_unaligned(
                     event as *mut xr::EventDataInteractionProfileChanged,
+                    data,
+                );
+            }
+            return xr::Result::SUCCESS;
+        }
+        RuntimeEvent::ReferenceSpaceChangePending {
+            space_type,
+            change_time,
+        } => {
+            let data = xr::EventDataReferenceSpaceChangePending {
+                ty: xr::StructureType::EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING,
+                next: std::ptr::null(),
+                session: xr::Session::from_raw(SESSION_ID),
+                reference_space_type: space_type,
+                change_time: xr::Time::from_nanos(change_time),
+                pose_valid: xr::TRUE,
+                pose_in_previous_space: pose_from_msg(PoseMsg::IDENTITY),
+            };
+            unsafe {
+                std::ptr::write_unaligned(
+                    event as *mut xr::EventDataReferenceSpaceChangePending,
+                    data,
+                );
+            }
+            return xr::Result::SUCCESS;
+        }
+        RuntimeEvent::InstanceLossPending { loss_time } => {
+            let data = xr::EventDataInstanceLossPending {
+                ty: xr::StructureType::EVENT_DATA_INSTANCE_LOSS_PENDING,
+                next: std::ptr::null(),
+                loss_time: xr::Time::from_nanos(loss_time),
+            };
+            unsafe {
+                std::ptr::write_unaligned(event as *mut xr::EventDataInstanceLossPending, data);
+            }
+            return xr::Result::SUCCESS;
+        }
+        RuntimeEvent::EventsLost { count } => {
+            let data = xr::EventDataEventsLost {
+                ty: xr::StructureType::EVENT_DATA_EVENTS_LOST,
+                next: std::ptr::null(),
+                lost_event_count: count,
+            };
+            unsafe {
+                std::ptr::write_unaligned(event as *mut xr::EventDataEventsLost, data);
+            }
+            return xr::Result::SUCCESS;
+        }
+        RuntimeEvent::DisplayRefreshRateChanged { from_hz, to_hz } => {
+            let data = xr::EventDataDisplayRefreshRateChangedFB {
+                ty: xr::StructureType::EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB,
+                next: std::ptr::null(),
+                from_display_refresh_rate: from_hz,
+                to_display_refresh_rate: to_hz,
+            };
+            unsafe {
+                std::ptr::write_unaligned(
+                    event as *mut xr::EventDataDisplayRefreshRateChangedFB,
+                    data,
+                );
+            }
+            return xr::Result::SUCCESS;
+        }
+        RuntimeEvent::VisibilityMaskChanged { view_index } => {
+            let data = xr::EventDataVisibilityMaskChangedKHR {
+                ty: xr::StructureType::EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR,
+                next: std::ptr::null(),
+                session: xr::Session::from_raw(SESSION_ID),
+                view_configuration_type: xr::ViewConfigurationType::PRIMARY_STEREO,
+                view_index,
+            };
+            unsafe {
+                std::ptr::write_unaligned(
+                    event as *mut xr::EventDataVisibilityMaskChangedKHR,
+                    data,
+                );
+            }
+            return xr::Result::SUCCESS;
+        }
+        RuntimeEvent::UserPresenceChanged { is_present } => {
+            let data = xr::EventDataUserPresenceChangedEXT {
+                ty: xr::StructureType::EVENT_DATA_USER_PRESENCE_CHANGED_EXT,
+                next: std::ptr::null(),
+                session: xr::Session::from_raw(SESSION_ID),
+                is_user_present: if is_present { xr::TRUE } else { xr::FALSE },
+            };
+            unsafe {
+                std::ptr::write_unaligned(event as *mut xr::EventDataUserPresenceChangedEXT, data);
+            }
+            return xr::Result::SUCCESS;
+        }
+        RuntimeEvent::ViveTrackerConnected {
+            persistent_path,
+            role_path,
+        } => {
+            let ptr = with_runtime(|runtime| {
+                let boxed = Box::new(xr::ViveTrackerPathsHTCX {
+                    ty: xr::StructureType::VIVE_TRACKER_PATHS_HTCX,
+                    next: std::ptr::null_mut(),
+                    persistent_path: xr::Path::from_raw(persistent_path),
+                    role_path: xr::Path::from_raw(role_path),
+                });
+                let raw =
+                    (&*boxed as *const xr::ViveTrackerPathsHTCX) as *mut xr::ViveTrackerPathsHTCX;
+                if runtime.vive_tracker_event_storage.len() > 64 {
+                    runtime.vive_tracker_event_storage.remove(0);
+                }
+                runtime.vive_tracker_event_storage.push(boxed);
+                raw
+            })
+            .unwrap_or(std::ptr::null_mut());
+            let data = xr::EventDataViveTrackerConnectedHTCX {
+                ty: xr::StructureType::EVENT_DATA_VIVE_TRACKER_CONNECTED_HTCX,
+                next: std::ptr::null(),
+                paths: ptr,
+            };
+            unsafe {
+                std::ptr::write_unaligned(
+                    event as *mut xr::EventDataViveTrackerConnectedHTCX,
                     data,
                 );
             }
@@ -2163,11 +2985,12 @@ unsafe extern "system" fn xr_get_reference_space_bounds_rect(
     {
         return xr::Result::SPACE_BOUNDS_UNAVAILABLE;
     }
+    let [width, height] = with_runtime(|runtime| runtime.play_area_bounds)
+        .ok()
+        .flatten()
+        .unwrap_or([2.0, 2.0]);
     unsafe {
-        *bounds = xr::Extent2Df {
-            width: 2.0,
-            height: 2.0,
-        };
+        *bounds = xr::Extent2Df { width, height };
     }
     xr::Result::SUCCESS
 }
@@ -2303,13 +3126,15 @@ unsafe extern "system" fn xr_destroy_space(space: xr::Space) -> xr::Result {
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
 }
 
-const SWAPCHAIN_FORMATS: [i64; 10] = [
+const SWAPCHAIN_FORMATS: [i64; 12] = [
     29, // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
     91, // DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
     28, // DXGI_FORMAT_R8G8B8A8_UNORM
     87, // DXGI_FORMAT_B8G8R8A8_UNORM
     10, // DXGI_FORMAT_R16G16B16A16_FLOAT
+    11, // DXGI_FORMAT_R16G16B16A16_UNORM
     24, // DXGI_FORMAT_R10G10B10A2_UNORM
+    26, // DXGI_FORMAT_R11G11B10_FLOAT
     40, // DXGI_FORMAT_D32_FLOAT
     45, // DXGI_FORMAT_D24_UNORM_S8_UINT
     20, // DXGI_FORMAT_D32_FLOAT_S8X24_UINT
@@ -2325,15 +3150,22 @@ unsafe extern "system" fn xr_enumerate_swapchain_formats(
     if session.into_raw() != SESSION_ID || count.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    unsafe { *count = SWAPCHAIN_FORMATS.len() as u32 };
+    let list = with_runtime(|runtime| {
+        runtime
+            .session
+            .as_ref()
+            .map_or(&SWAPCHAIN_FORMATS[..], |s| s.device.swapchain_formats())
+    })
+    .unwrap_or(&SWAPCHAIN_FORMATS[..]);
+    unsafe { *count = list.len() as u32 };
     if capacity == 0 || formats.is_null() {
         return xr::Result::SUCCESS;
     }
-    if capacity < SWAPCHAIN_FORMATS.len() as u32 {
+    if capacity < list.len() as u32 {
         return xr::Result::ERROR_SIZE_INSUFFICIENT;
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(SWAPCHAIN_FORMATS.as_ptr(), formats, SWAPCHAIN_FORMATS.len())
+        std::ptr::copy_nonoverlapping(list.as_ptr(), formats, list.len());
     };
     xr::Result::SUCCESS
 }
@@ -2366,6 +3198,7 @@ unsafe extern "system" fn xr_create_swapchain(
         info.height,
         info.format,
         info.sample_count,
+        info.face_count,
         info.array_size,
         info.mip_count,
         info.usage_flags,
@@ -2459,44 +3292,74 @@ unsafe extern "system" fn xr_enumerate_swapchain_images(
     if count.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let textures = with_runtime(|runtime| {
+    let enumerated = with_runtime(|runtime| {
         runtime.swapchains.get(&swapchain.into_raw()).map(|chain| {
-            let is_d3d12 = chain.images.first().is_some_and(SwapchainImage::is_d3d12);
-            let ptrs = chain
+            let api = chain
+                .images
+                .first()
+                .map_or(SwapchainImageApi::D3D11, SwapchainImage::api);
+            let entries = chain
                 .images
                 .iter()
-                .map(|image| image.texture_ptr())
+                .map(|image| (image.texture_ptr(), image.vk_image(), image.gl_texture()))
                 .collect::<Vec<_>>();
-            (is_d3d12, ptrs)
+            (api, entries)
         })
     });
-    let Ok(Some((is_d3d12, textures))) = textures else {
+    let Ok(Some((api, entries))) = enumerated else {
         return xr::Result::ERROR_HANDLE_INVALID;
     };
-    unsafe { *count = textures.len() as u32 };
+    unsafe { *count = entries.len() as u32 };
     if capacity == 0 || images.is_null() {
         return xr::Result::SUCCESS;
     }
-    if capacity < textures.len() as u32 {
+    if capacity < entries.len() as u32 {
         return xr::Result::ERROR_SIZE_INSUFFICIENT;
     }
-    if is_d3d12 {
-        let stride = std::mem::size_of::<xr::SwapchainImageD3D12KHR>();
-        for (index, texture) in textures.iter().enumerate() {
-            let image = unsafe {
-                &mut *((images as *mut u8).add(index * stride) as *mut xr::SwapchainImageD3D12KHR)
-            };
-            image.ty = xr::StructureType::SWAPCHAIN_IMAGE_D3D12_KHR;
-            image.texture = *texture;
+    match api {
+        SwapchainImageApi::D3D12 => {
+            let stride = std::mem::size_of::<xr::SwapchainImageD3D12KHR>();
+            for (index, &(texture, _, _)) in entries.iter().enumerate() {
+                let image = unsafe {
+                    &mut *((images as *mut u8).add(index * stride)
+                        as *mut xr::SwapchainImageD3D12KHR)
+                };
+                image.ty = xr::StructureType::SWAPCHAIN_IMAGE_D3D12_KHR;
+                image.texture = texture;
+            }
         }
-    } else {
-        let stride = std::mem::size_of::<xr::SwapchainImageD3D11KHR>();
-        for (index, texture) in textures.iter().enumerate() {
-            let image = unsafe {
-                &mut *((images as *mut u8).add(index * stride) as *mut xr::SwapchainImageD3D11KHR)
-            };
-            image.ty = xr::StructureType::SWAPCHAIN_IMAGE_D3D11_KHR;
-            image.texture = *texture;
+        SwapchainImageApi::D3D11 => {
+            let stride = std::mem::size_of::<xr::SwapchainImageD3D11KHR>();
+            for (index, &(texture, _, _)) in entries.iter().enumerate() {
+                let image = unsafe {
+                    &mut *((images as *mut u8).add(index * stride)
+                        as *mut xr::SwapchainImageD3D11KHR)
+                };
+                image.ty = xr::StructureType::SWAPCHAIN_IMAGE_D3D11_KHR;
+                image.texture = texture;
+            }
+        }
+        SwapchainImageApi::Vulkan => {
+            let stride = std::mem::size_of::<xr::SwapchainImageVulkanKHR>();
+            for (index, &(_, vk_image, _)) in entries.iter().enumerate() {
+                let image = unsafe {
+                    &mut *((images as *mut u8).add(index * stride)
+                        as *mut xr::SwapchainImageVulkanKHR)
+                };
+                image.ty = xr::StructureType::SWAPCHAIN_IMAGE_VULKAN_KHR;
+                image.image = vk_image;
+            }
+        }
+        SwapchainImageApi::OpenGL => {
+            let stride = std::mem::size_of::<xr::SwapchainImageOpenGLKHR>();
+            for (index, &(_, _, gl_tex)) in entries.iter().enumerate() {
+                let image = unsafe {
+                    &mut *((images as *mut u8).add(index * stride)
+                        as *mut xr::SwapchainImageOpenGLKHR)
+                };
+                image.ty = xr::StructureType::SWAPCHAIN_IMAGE_OPENGL_KHR;
+                image.image = gl_tex;
+            }
         }
     }
     xr::Result::SUCCESS
@@ -2722,7 +3585,19 @@ unsafe extern "system" fn xr_wait_frame(
             paced.next_vsync_ns,
             deadline,
         )));
-        runtime.refresh_hz = 1_000_000_000.0 / period_ns as f32;
+        let next_hz = 1_000_000_000.0 / period_ns as f32;
+        if (next_hz - runtime.refresh_hz).abs() > 0.5
+            && runtime.has_ext("XR_FB_display_refresh_rate")
+        {
+            let from_hz = runtime.refresh_hz;
+            runtime.refresh_hz = next_hz;
+            runtime.push_event(RuntimeEvent::DisplayRefreshRateChanged {
+                from_hz,
+                to_hz: next_hz,
+            });
+        } else {
+            runtime.refresh_hz = next_hz;
+        }
         if runtime.local_origin.is_none() {
             let head = glam_pose(paced.views.head);
             if head.position.length_squared() > 1e-4 {
@@ -2771,15 +3646,17 @@ unsafe extern "system" fn xr_begin_frame(
         return xr::Result::ERROR_HANDLE_INVALID;
     }
     with_runtime(|runtime| {
-        if runtime
-            .session
-            .as_ref()
-            .is_some_and(|session| session.phase.is_running())
-        {
-            xr::Result::SUCCESS
-        } else {
-            xr::Result::ERROR_SESSION_NOT_RUNNING
+        let Some(session) = runtime.session.as_mut() else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        if !session.phase.is_running() {
+            return xr::Result::ERROR_SESSION_NOT_RUNNING;
         }
+        if session.frame_in_progress {
+            return xr::Result::FRAME_DISCARDED;
+        }
+        session.frame_in_progress = true;
+        xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
 }
@@ -2795,6 +3672,69 @@ fn uv_bounds(rect: xr::Rect2Di, width: u32, height: u32) -> [f32; 4] {
     [u0, v0, u1, v1]
 }
 
+fn extract_layer_extras(next: *const c_void) -> ([f32; 4], [f32; 4], [i32; 4], bool) {
+    let mut color_scale = [1.0f32; 4];
+    let mut color_bias = [0.0f32; 4];
+    let mut blend_factors = [-1i32; 4];
+    let mut vertical_flip = false;
+    let mut cursor = next;
+    while !cursor.is_null() {
+        let header = unsafe { &*(cursor as *const xr::BaseInStructure) };
+        if header.ty == xr::StructureType::COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR {
+            let csb = unsafe { &*(cursor as *const xr::CompositionLayerColorScaleBiasKHR) };
+            color_scale = [
+                csb.color_scale.r,
+                csb.color_scale.g,
+                csb.color_scale.b,
+                csb.color_scale.a,
+            ];
+            color_bias = [
+                csb.color_bias.r,
+                csb.color_bias.g,
+                csb.color_bias.b,
+                csb.color_bias.a,
+            ];
+        } else if header.ty == xr::StructureType::COMPOSITION_LAYER_ALPHA_BLEND_FB {
+            let ab = unsafe { &*(cursor as *const xr::CompositionLayerAlphaBlendFB) };
+            blend_factors = [
+                ab.src_factor_color,
+                ab.dst_factor_color,
+                ab.src_factor_alpha,
+                ab.dst_factor_alpha,
+            ];
+        } else if header.ty == xr::StructureType::COMPOSITION_LAYER_IMAGE_LAYOUT_FB {
+            let layout = unsafe { &*(cursor as *const xr::CompositionLayerImageLayoutFB) };
+            vertical_flip =
+                (layout.flags & xr::COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB) != 0;
+        }
+        cursor = header.next;
+    }
+    (color_scale, color_bias, blend_factors, vertical_flip)
+}
+
+fn find_depth_info(next: *const c_void) -> Option<(u64, [f32; 4])> {
+    let mut cursor = next;
+    while !cursor.is_null() {
+        let header = unsafe { &*(cursor as *const xr::BaseInStructure) };
+        if header.ty == xr::StructureType::COMPOSITION_LAYER_DEPTH_INFO_KHR {
+            let depth = unsafe { &*(cursor as *const xr::CompositionLayerDepthInfoKHR) };
+            return Some((
+                depth.sub_image.swapchain.into_raw(),
+                [depth.min_depth, depth.max_depth, depth.near_z, depth.far_z],
+            ));
+        }
+        cursor = header.next;
+    }
+    None
+}
+
+fn flip_uv_v(mut bounds: [f32; 4], flip: bool) -> [f32; 4] {
+    if flip {
+        bounds.swap(1, 3);
+    }
+    bounds
+}
+
 unsafe extern "system" fn xr_end_frame(
     session: xr::Session,
     info: *const xr::FrameEndInfo,
@@ -2803,6 +3743,16 @@ unsafe extern "system" fn xr_end_frame(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let info = unsafe { &*info };
+    if info.environment_blend_mode != xr::EnvironmentBlendMode::OPAQUE
+        && info.environment_blend_mode != xr::EnvironmentBlendMode::ALPHA_BLEND
+    {
+        return xr::Result::ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED;
+    }
+    let _ = with_runtime(|runtime| {
+        if let Some(session) = runtime.session.as_mut() {
+            session.frame_in_progress = false;
+        }
+    });
     if info.layer_count == 0 || info.layers.is_null() {
         return xr::Result::SUCCESS;
     }
@@ -2982,7 +3932,37 @@ unsafe extern "system" fn xr_end_frame(
                             ));
                         }
                     }
+                    let (color_scale, color_bias, blend_factors, v_flip) =
+                        extract_layer_extras(projection.next);
+                    let (left_depth_handle, depth_range) = find_depth_info(left.next)
+                        .map(|(cid, range)| {
+                            let h = runtime
+                                .swapchains
+                                .get(&cid)
+                                .and_then(|c| {
+                                    c.last_released.and_then(|idx| {
+                                        c.images
+                                            .get(idx as usize)
+                                            .and_then(SwapchainImage::shared_handle)
+                                    })
+                                })
+                                .unwrap_or(0);
+                            (h, range)
+                        })
+                        .unwrap_or((0, [0.0, 1.0, 0.1, 100.0]));
+                    let right_depth_handle = find_depth_info(right.next)
+                        .and_then(|(cid, _)| {
+                            runtime.swapchains.get(&cid).and_then(|c| {
+                                c.last_released.and_then(|idx| {
+                                    c.images
+                                        .get(idx as usize)
+                                        .and_then(SwapchainImage::shared_handle)
+                                })
+                            })
+                        })
+                        .unwrap_or(0);
                     projections.push(ProjectionLayerMsg {
+                        z_order: index,
                         left_handle,
                         right_handle,
                         left_fence_wait,
@@ -2991,8 +3971,34 @@ unsafe extern "system" fn xr_end_frame(
                         right_fence_signal,
                         left_slice: left.sub_image.image_array_index,
                         right_slice: right.sub_image.image_array_index,
-                        left_bounds: uv_bounds(left.sub_image.image_rect, left_w, left_h),
-                        right_bounds: uv_bounds(right.sub_image.image_rect, right_w, right_h),
+                        left_bounds: flip_uv_v(
+                            uv_bounds(left.sub_image.image_rect, left_w, left_h),
+                            v_flip,
+                        ),
+                        right_bounds: flip_uv_v(
+                            uv_bounds(right.sub_image.image_rect, right_w, right_h),
+                            v_flip,
+                        ),
+                        left_pose: msg_from_glam(pose_from_xr(left.pose)),
+                        right_pose: msg_from_glam(pose_from_xr(right.pose)),
+                        left_fov: [
+                            left.fov.angle_left,
+                            left.fov.angle_right,
+                            left.fov.angle_up,
+                            left.fov.angle_down,
+                        ],
+                        right_fov: [
+                            right.fov.angle_left,
+                            right.fov.angle_right,
+                            right.fov.angle_up,
+                            right.fov.angle_down,
+                        ],
+                        color_scale,
+                        color_bias,
+                        blend_factors,
+                        left_depth_handle,
+                        right_depth_handle,
+                        depth_range,
                         layer_flags: projection.layer_flags,
                     });
                 } else if ty == xr::StructureType::COMPOSITION_LAYER_QUAD {
@@ -3026,6 +4032,8 @@ unsafe extern "system" fn xr_end_frame(
                     };
                     let (fence_wait, fence_signal) =
                         get_fence_sync(&mut runtime.swapchains, chain_id, image_index);
+                    let (color_scale, color_bias, blend_factors, v_flip) =
+                        extract_layer_extras(quad.next);
                     let quad_in_stage = space_stage * pose_from_xr(quad.pose);
                     let pose_in_head = msg_from_glam(head_inv * quad_in_stage);
                     let eye_visibility = match quad.eye_visibility {
@@ -3034,15 +4042,253 @@ unsafe extern "system" fn xr_end_frame(
                         _ => 0,
                     };
                     quads.push(QuadLayerMsg {
+                        z_order: index,
+                        kind: QUAD_KIND_QUAD,
                         handle,
                         fence_wait,
                         fence_signal,
                         slice: quad.sub_image.image_array_index,
-                        bounds: uv_bounds(quad.sub_image.image_rect, chain_w, chain_h),
+                        bounds: flip_uv_v(
+                            uv_bounds(quad.sub_image.image_rect, chain_w, chain_h),
+                            v_flip,
+                        ),
                         pose_in_head,
                         size: [quad.size.width, quad.size.height],
+                        extra: [0.0; 4],
+                        color_scale,
+                        color_bias,
+                        blend_factors,
                         eye_visibility,
                         layer_flags: quad.layer_flags,
+                    });
+                } else if ty == xr::StructureType::COMPOSITION_LAYER_CYLINDER_KHR {
+                    if quads.len() >= 16 {
+                        continue;
+                    }
+                    let cyl = unsafe { &*(candidate as *const xr::CompositionLayerCylinderKHR) };
+                    if cyl.radius <= 0.0 || cyl.central_angle <= 0.0 || cyl.aspect_ratio <= 0.0 {
+                        continue;
+                    }
+                    let Some((space_stage, _, _, _, _)) =
+                        runtime.space_in_stage(cyl.space.into_raw(), info.display_time)?
+                    else {
+                        continue;
+                    };
+                    let chain_id = cyl.sub_image.swapchain.into_raw();
+                    let (image_index, handle, chain_w, chain_h) = {
+                        let chain = runtime
+                            .swapchains
+                            .get(&chain_id)
+                            .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        let Some(idx) = chain.last_released else {
+                            continue;
+                        };
+                        let handle = chain
+                            .images
+                            .get(idx as usize)
+                            .and_then(SwapchainImage::shared_handle)
+                            .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        (idx, handle, chain.width, chain.height)
+                    };
+                    let (fence_wait, fence_signal) =
+                        get_fence_sync(&mut runtime.swapchains, chain_id, image_index);
+                    let (color_scale, color_bias, blend_factors, v_flip) =
+                        extract_layer_extras(cyl.next);
+                    let cyl_pose = pose_from_xr(cyl.pose);
+                    // Approximate equivalent quad center at front of cylinder (`-Z * radius`)
+                    // while preserving exact cylinder parameters in `extra`.
+                    let arc_w = cyl.radius * cyl.central_angle;
+                    let arc_h = arc_w / cyl.aspect_ratio.max(1e-4);
+                    let front_offset = balvr_common::Pose {
+                        orientation: Quat::IDENTITY,
+                        position: Vec3::new(0.0, 0.0, -cyl.radius),
+                    };
+                    let pose_in_head = msg_from_glam(head_inv * (space_stage * cyl_pose * front_offset));
+                    quads.push(QuadLayerMsg {
+                        z_order: index,
+                        kind: QUAD_KIND_CYLINDER,
+                        handle,
+                        fence_wait,
+                        fence_signal,
+                        slice: cyl.sub_image.image_array_index,
+                        bounds: flip_uv_v(
+                            uv_bounds(cyl.sub_image.image_rect, chain_w, chain_h),
+                            v_flip,
+                        ),
+                        pose_in_head,
+                        size: [arc_w, arc_h],
+                        extra: [cyl.radius, cyl.central_angle, cyl.aspect_ratio, 0.0],
+                        color_scale,
+                        color_bias,
+                        blend_factors,
+                        eye_visibility: match cyl.eye_visibility {
+                            1 => 1,
+                            2 => 2,
+                            _ => 0,
+                        },
+                        layer_flags: cyl.layer_flags,
+                    });
+                } else if ty == xr::StructureType::COMPOSITION_LAYER_EQUIRECT2_KHR
+                    || ty == xr::StructureType::COMPOSITION_LAYER_EQUIRECT_KHR
+                {
+                    if quads.len() >= 16 {
+                        continue;
+                    }
+                    let (
+                        next_ptr,
+                        layer_flags,
+                        space,
+                        eye_vis,
+                        sub_image,
+                        pose,
+                        extra,
+                    ) = if ty == xr::StructureType::COMPOSITION_LAYER_EQUIRECT2_KHR {
+                        let eq = unsafe { &*(candidate as *const xr::CompositionLayerEquirect2KHR) };
+                        (
+                            eq.next,
+                            eq.layer_flags,
+                            eq.space,
+                            eq.eye_visibility,
+                            eq.sub_image,
+                            eq.pose,
+                            [
+                                eq.radius,
+                                eq.central_horizontal_angle,
+                                eq.upper_vertical_angle,
+                                eq.lower_vertical_angle,
+                            ],
+                        )
+                    } else {
+                        let eq = unsafe { &*(candidate as *const xr::CompositionLayerEquirectKHR) };
+                        (
+                            eq.next,
+                            eq.layer_flags,
+                            eq.space,
+                            eq.eye_visibility,
+                            eq.sub_image,
+                            eq.pose,
+                            [
+                                eq.radius,
+                                std::f32::consts::TAU * eq.scale.x.abs().max(0.01),
+                                std::f32::consts::FRAC_PI_2 * eq.scale.y.abs().max(0.01),
+                                -std::f32::consts::FRAC_PI_2 * eq.scale.y.abs().max(0.01),
+                            ],
+                        )
+                    };
+                    let Some((space_stage, _, _, _, _)) =
+                        runtime.space_in_stage(space.into_raw(), info.display_time)?
+                    else {
+                        continue;
+                    };
+                    let chain_id = sub_image.swapchain.into_raw();
+                    let (image_index, handle, chain_w, chain_h) = {
+                        let chain = runtime
+                            .swapchains
+                            .get(&chain_id)
+                            .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        let Some(idx) = chain.last_released else {
+                            continue;
+                        };
+                        let handle = chain
+                            .images
+                            .get(idx as usize)
+                            .and_then(SwapchainImage::shared_handle)
+                            .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        (idx, handle, chain.width, chain.height)
+                    };
+                    let (fence_wait, fence_signal) =
+                        get_fence_sync(&mut runtime.swapchains, chain_id, image_index);
+                    let (color_scale, color_bias, blend_factors, v_flip) =
+                        extract_layer_extras(next_ptr);
+                    let pose_in_head =
+                        msg_from_glam(head_inv * (space_stage * pose_from_xr(pose)));
+                    quads.push(QuadLayerMsg {
+                        z_order: index,
+                        kind: QUAD_KIND_EQUIRECT2,
+                        handle,
+                        fence_wait,
+                        fence_signal,
+                        slice: sub_image.image_array_index,
+                        bounds: flip_uv_v(
+                            uv_bounds(sub_image.image_rect, chain_w, chain_h),
+                            v_flip,
+                        ),
+                        pose_in_head,
+                        size: [extra[0].max(1.0) * 2.0, extra[0].max(1.0) * 2.0],
+                        extra,
+                        color_scale,
+                        color_bias,
+                        blend_factors,
+                        eye_visibility: match eye_vis {
+                            1 => 1,
+                            2 => 2,
+                            _ => 0,
+                        },
+                        layer_flags,
+                    });
+                } else if ty == xr::StructureType::COMPOSITION_LAYER_CUBE_KHR {
+                    if quads.len() >= 16 {
+                        continue;
+                    }
+                    let cube = unsafe { &*(candidate as *const xr::CompositionLayerCubeKHR) };
+                    let Some((space_stage, _, _, _, _)) =
+                        runtime.space_in_stage(cube.space.into_raw(), info.display_time)?
+                    else {
+                        continue;
+                    };
+                    let chain_id = cube.swapchain.into_raw();
+                    let (image_index, handle) = {
+                        let chain = runtime
+                            .swapchains
+                            .get(&chain_id)
+                            .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        let Some(idx) = chain.last_released else {
+                            continue;
+                        };
+                        let handle = chain
+                            .images
+                            .get(idx as usize)
+                            .and_then(SwapchainImage::shared_handle)
+                            .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        (idx, handle)
+                    };
+                    let (fence_wait, fence_signal) =
+                        get_fence_sync(&mut runtime.swapchains, chain_id, image_index);
+                    let (color_scale, color_bias, blend_factors, _v_flip) =
+                        extract_layer_extras(cube.next);
+                    let cube_pose = balvr_common::Pose {
+                        orientation: pose_from_xr(xr::Posef {
+                            orientation: cube.orientation,
+                            position: xr::Vector3f {
+                                x: 0.0,
+                                y: 0.0,
+                                z: 0.0,
+                            },
+                        })
+                        .orientation,
+                        position: Vec3::ZERO,
+                    };
+                    let pose_in_head = msg_from_glam(head_inv * (space_stage * cube_pose));
+                    quads.push(QuadLayerMsg {
+                        z_order: index,
+                        kind: QUAD_KIND_CUBE,
+                        handle,
+                        fence_wait,
+                        fence_signal,
+                        slice: cube.image_array_index,
+                        bounds: [0.0, 0.0, 1.0, 1.0],
+                        pose_in_head,
+                        size: [2.0, 2.0],
+                        extra: [0.0; 4],
+                        color_scale,
+                        color_bias,
+                        blend_factors,
+                        eye_visibility: match cube.eye_visibility {
+                            1 => 1,
+                            2 => 2,
+                            _ => 0,
+                        },
+                        layer_flags: cube.layer_flags,
                     });
                 } else {
                     skipped_unsupported = true;
@@ -3081,6 +4327,7 @@ unsafe extern "system" fn xr_end_frame(
             Submit {
                 time_ns: i64::try_from(tracking.stamp_ns).unwrap_or(i64::MAX),
                 pose: tracking.head,
+                environment_blend_mode: info.environment_blend_mode.0,
                 projections,
                 quads,
             },
@@ -3192,9 +4439,11 @@ unsafe extern "system" fn xr_create_action_set(
     if instance.into_raw() != INSTANCE_ID || info.is_null() || action_set.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
+    let priority = unsafe { (*info).priority };
     let id = with_runtime(|runtime| {
         let id = runtime.alloc_id();
         runtime.action_sets.insert(id);
+        runtime.action_set_priorities.insert(id, priority);
         id
     })
     .unwrap_or(0);
@@ -3211,9 +4460,10 @@ unsafe extern "system" fn xr_destroy_action_set(action_set: xr::ActionSet) -> xr
         if !runtime.action_sets.remove(&set_id) {
             return xr::Result::ERROR_HANDLE_INVALID;
         }
+        runtime.action_set_priorities.remove(&set_id);
         if let ActionSetState::Attached { attached, active } = &mut runtime.action_set_state {
             attached.remove(&set_id);
-            active.retain(|&(id, _)| id != set_id);
+            active.retain(|&(id, _, _)| id != set_id);
         }
         let removed_actions: HashSet<u64> = runtime
             .actions
@@ -3308,17 +4558,69 @@ unsafe extern "system" fn xr_suggest_interaction_profile_bindings(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let profile = info.interaction_profile.into_raw();
+    // Parse optional `XR_KHR_binding_modification` chain (`XR_EXT_dpad_binding`,
+    // `XR_VALVE_analog_threshold`).
+    let mut new_dpads = Vec::new();
+    let mut new_thresholds = Vec::new();
+    let mut cursor = info.next;
+    while !cursor.is_null() {
+        let header = unsafe { &*(cursor as *const xr::BaseInStructure) };
+        if header.ty == xr::StructureType::BINDING_MODIFICATIONS_KHR {
+            let mods = unsafe { &*(cursor as *const xr::BindingModificationsKHR) };
+            if !mods.binding_modifications.is_null() {
+                for i in 0..mods.binding_modification_count as usize {
+                    let mod_ptr = unsafe { *mods.binding_modifications.add(i) };
+                    if mod_ptr.is_null() {
+                        continue;
+                    }
+                    let mod_ty = unsafe { &*mod_ptr }.ty;
+                    if mod_ty == xr::StructureType::INTERACTION_PROFILE_DPAD_BINDING_EXT {
+                        let dpad =
+                            unsafe { &*(mod_ptr as *const xr::InteractionProfileDpadBindingEXT) };
+                        new_dpads.push(DpadBindingConfig {
+                            profile,
+                            action_set: dpad.action_set.into_raw(),
+                            binding_path_id: dpad.binding.into_raw(),
+                            force_threshold: dpad.force_threshold,
+                            force_threshold_released: dpad.force_threshold_released,
+                            center_region: dpad.center_region,
+                            wedge_angle: dpad.wedge_angle,
+                            is_sticky: dpad.is_sticky == xr::TRUE,
+                        });
+                    } else if mod_ty
+                        == xr::StructureType::INTERACTION_PROFILE_ANALOG_THRESHOLD_VALVE
+                    {
+                        let th = unsafe {
+                            &*(mod_ptr as *const xr::InteractionProfileAnalogThresholdVALVE)
+                        };
+                        new_thresholds.push(AnalogThresholdConfig {
+                            profile,
+                            action: th.action.into_raw(),
+                            binding_path_id: th.binding.into_raw(),
+                            on_threshold: th.on_threshold,
+                            off_threshold: th.off_threshold,
+                        });
+                    }
+                }
+            }
+        }
+        cursor = header.next;
+    }
     with_runtime(|runtime| {
         let gaze_profile = runtime
             .paths
             .get(&profile)
             .is_some_and(|path| path == EYE_GAZE_PROFILE);
-        if gaze_profile && !runtime.eye_gaze_extension {
+        if gaze_profile && !runtime.has_ext(EYE_GAZE_EXTENSION) {
             return xr::Result::ERROR_PATH_UNSUPPORTED;
         }
         runtime
             .bindings
             .retain(|binding| binding.profile != profile);
+        runtime.dpad_bindings.retain(|d| d.profile != profile);
+        runtime.dpad_bindings.extend(new_dpads);
+        runtime.analog_thresholds.retain(|t| t.profile != profile);
+        runtime.analog_thresholds.extend(new_thresholds);
         for index in 0..info.count_suggested_bindings as usize {
             let suggested = unsafe { &*info.suggested_bindings.add(index) };
             let path_id = suggested.binding.into_raw();
@@ -3436,6 +4738,21 @@ unsafe extern "system" fn xr_sync_actions(
     if info.count_active_action_sets > 0 && info.active_action_sets.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
+    let mut priority_overrides: HashMap<u64, u32> = HashMap::new();
+    let mut cursor = info.next;
+    while !cursor.is_null() {
+        let header = unsafe { &*(cursor as *const xr::BaseInStructure) };
+        if header.ty == xr::StructureType::ACTIVE_ACTION_SET_PRIORITIES_EXT {
+            let prios = unsafe { &*(cursor as *const xr::ActiveActionSetPrioritiesEXT) };
+            if !prios.action_set_priorities.is_null() {
+                for i in 0..prios.action_set_priority_count as usize {
+                    let entry = unsafe { *prios.action_set_priorities.add(i) };
+                    priority_overrides.insert(entry.action_set.into_raw(), entry.priority_override);
+                }
+            }
+        }
+        cursor = header.next;
+    }
     let mut active_sets = Vec::with_capacity(info.count_active_action_sets as usize);
     for index in 0..info.count_active_action_sets as usize {
         let entry = unsafe { *info.active_action_sets.add(index) };
@@ -3466,8 +4783,19 @@ unsafe extern "system" fn xr_sync_actions(
         .ok()
         .and_then(Result::ok);
     with_runtime(|runtime| {
+        let resolved: Vec<(u64, u64, u32)> = active_sets
+            .into_iter()
+            .map(|(set_id, sub)| {
+                let prio = priority_overrides
+                    .get(&set_id)
+                    .copied()
+                    .or_else(|| runtime.action_set_priorities.get(&set_id).copied())
+                    .unwrap_or(0);
+                (set_id, sub, prio)
+            })
+            .collect();
         if let ActionSetState::Attached { active, .. } = &mut runtime.action_set_state {
-            *active = active_sets;
+            *active = resolved;
         }
         if let Some(msg) = controllers {
             runtime.apply_controllers(msg);
@@ -3640,18 +4968,27 @@ unsafe extern "system" fn xr_get_input_source_localized_name(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let info = unsafe { &*info };
-    let path_str = with_runtime(|runtime| {
-        runtime
+    let (path_str, active_profile) = with_runtime(|runtime| {
+        let path = runtime
             .paths
             .get(&info.source_path.into_raw())
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let profile_id = if path.starts_with("/user/hand/left") {
+            runtime.cached_left_profile
+        } else if path.starts_with("/user/hand/right") {
+            runtime.cached_right_profile
+        } else {
+            None
+        };
+        let profile = profile_id.and_then(|id| runtime.paths.get(&id).cloned());
+        (path, profile)
     })
     .unwrap_or_default();
     let name = if path_str.is_empty() {
         "BALVR".to_owned()
     } else {
-        path_str
+        format_localized_source_name(&path_str, active_profile.as_deref(), info.which_components)
     };
     let required = name.len() as u32 + 1;
     unsafe { *count = required };
@@ -3737,7 +5074,11 @@ unsafe extern "system" fn xr_get_d3d11_graphics_requirements_khr(
     if instance.into_raw() != INSTANCE_ID || system_id.into_raw() != 1 || requirements.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let luid = with_runtime(|runtime| runtime.adapter_luid).unwrap_or(0);
+    let luid = with_runtime(|runtime| {
+        runtime.graphics_requirements_queried = true;
+        runtime.adapter_luid
+    })
+    .unwrap_or(0);
     let requirements = unsafe { &mut *requirements };
     requirements.ty = xr::StructureType::GRAPHICS_REQUIREMENTS_D3D11_KHR;
     requirements.adapter_luid = luid_from_u64(luid);
@@ -3753,7 +5094,11 @@ unsafe extern "system" fn xr_get_d3d12_graphics_requirements_khr(
     if instance.into_raw() != INSTANCE_ID || system_id.into_raw() != 1 || requirements.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let luid = with_runtime(|runtime| runtime.adapter_luid).unwrap_or(0);
+    let luid = with_runtime(|runtime| {
+        runtime.graphics_requirements_queried = true;
+        runtime.adapter_luid
+    })
+    .unwrap_or(0);
     let requirements = unsafe { &mut *requirements };
     requirements.ty = xr::StructureType::GRAPHICS_REQUIREMENTS_D3D12_KHR;
     requirements.adapter_luid = luid_from_u64(luid);
@@ -3880,7 +5225,17 @@ unsafe extern "system" fn xr_request_display_refresh_rate_fb(
     match call_pipe(|link| link.request_refresh_rate(rate)) {
         Ok(Ok(true)) => {
             if rate > 0.0 {
-                with_runtime(|runtime| runtime.refresh_hz = rate).ok();
+                with_runtime(|runtime| {
+                    let prev = runtime.refresh_hz;
+                    runtime.refresh_hz = rate;
+                    if (prev - rate).abs() > 0.5 && runtime.has_ext("XR_FB_display_refresh_rate") {
+                        runtime.push_event(RuntimeEvent::DisplayRefreshRateChanged {
+                            from_hz: prev,
+                            to_hz: rate,
+                        });
+                    }
+                })
+                .ok();
             }
             xr::Result::SUCCESS
         }
@@ -3909,7 +5264,7 @@ unsafe extern "system" fn xr_create_hand_tracker_ext(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let result = with_runtime(|runtime| {
-        if !runtime.hand_tracking_extension {
+        if !runtime.has_ext(HAND_TRACKING_EXTENSION) {
             return Err(xr::Result::ERROR_FUNCTION_UNSUPPORTED);
         }
         let id = runtime.alloc_id();
@@ -3961,15 +5316,32 @@ unsafe extern "system" fn xr_locate_hand_joints_ext(
             return Err(xr::Result::ERROR_HANDLE_INVALID);
         };
         let base = runtime.space_in_stage(locate_info.base_space.into_raw(), locate_info.time)?;
-        let skeleton = match rec.hand {
-            HandSide::Left => runtime.left_skeleton,
-            HandSide::Right => runtime.right_skeleton,
+        let (skeleton, prev_skeleton, is_right) = match rec.hand {
+            HandSide::Left => (runtime.left_skeleton, runtime.prev_left_skeleton, false),
+            HandSide::Right => (runtime.right_skeleton, runtime.prev_right_skeleton, true),
         };
-        Ok((base, skeleton))
+        let head = glam_pose(runtime.tracking_at(locate_info.time).head);
+        let dt_s = if runtime.prev_skeleton_time > 0
+            && runtime.curr_skeleton_time > runtime.prev_skeleton_time
+        {
+            (runtime.curr_skeleton_time - runtime.prev_skeleton_time) as f32 * 1e-9
+        } else {
+            0.0
+        };
+        let curr_time = runtime.curr_skeleton_time;
+        Ok((
+            base,
+            skeleton,
+            prev_skeleton,
+            is_right,
+            head,
+            dt_s,
+            curr_time,
+        ))
     })
     .and_then(|r| r);
-    let (base, skeleton) = match located {
-        Ok(pair) => pair,
+    let (base, skeleton, prev_skeleton, is_right, head, dt_s, curr_time) = match located {
+        Ok(data) => data,
         Err(error) => return error,
     };
     locations.ty = xr::StructureType::HAND_JOINT_LOCATIONS_EXT;
@@ -3977,22 +5349,125 @@ unsafe extern "system" fn xr_locate_hand_joints_ext(
         | xr::SpaceLocationFlags::POSITION_VALID
         | xr::SpaceLocationFlags::ORIENTATION_TRACKED
         | xr::SpaceLocationFlags::POSITION_TRACKED;
+    let vels = match (&prev_skeleton, &skeleton) {
+        (Some(prev), Some(curr)) => compute_hand_joint_velocities(prev, curr, dt_s),
+        _ => [(Vec3::ZERO, Vec3::ZERO, false); 26],
+    };
     match (base, skeleton) {
-        (Some((base_pose, _, _, _, _)), Some(joints)) => {
+        (Some((base_pose, base_lin, base_ang, _, _)), Some(joints)) => {
             let base_inv = base_pose.inverse();
             locations.is_active = xr::TRUE;
             for (index, joint) in joints.iter().enumerate() {
                 let slot = unsafe { &mut *locations.joint_locations.add(index) };
                 if joint.valid {
-                    let rel = base_inv * glam_pose(*joint);
+                    let mut stage_pose = glam_pose(*joint);
+                    let (j_lin, j_ang, v_ok) = vels[index];
+                    if v_ok && curr_time > 0 && locate_info.time.as_nanos() > 0 {
+                        stage_pose = extrapolate_action_pose(
+                            stage_pose,
+                            j_lin,
+                            j_ang,
+                            curr_time,
+                            locate_info.time.as_nanos(),
+                        );
+                    }
+                    let rel = base_inv * stage_pose;
                     slot.location_flags = tracked;
                     slot.pose = pose_from_msg(msg_from_glam(rel));
-                    slot.radius = 0.01;
+                    slot.radius = HAND_JOINT_RADII_M[index];
                 } else {
                     slot.location_flags = xr::SpaceLocationFlags::EMPTY;
                     slot.pose = pose_from_msg(PoseMsg::IDENTITY);
                     slot.radius = 0.0;
                 }
+            }
+            // Populate optional chained output structures (`HandJointVelocitiesEXT`,
+            // `HandTrackingAimStateFB`, `HandTrackingDataSourceStateEXT`).
+            let mut next = locations.next as *mut xr::BaseOutStructure;
+            while !next.is_null() {
+                let st = unsafe { &mut *next };
+                if st.ty == xr::StructureType::HAND_JOINT_VELOCITIES_EXT {
+                    let hv = unsafe { &mut *(next as *mut xr::HandJointVelocitiesEXT) };
+                    if !hv.joint_velocities.is_null() && hv.joint_count >= 26 {
+                        for index in 0..26 {
+                            let out = unsafe { &mut *hv.joint_velocities.add(index) };
+                            let (j_lin, j_ang, v_ok) = vels[index];
+                            if joints[index].valid && v_ok {
+                                let (_, rel_lin, rel_ang) = relative_pose_and_velocity(
+                                    glam_pose(joints[index]),
+                                    j_lin,
+                                    j_ang,
+                                    base_pose,
+                                    base_lin,
+                                    base_ang,
+                                );
+                                out.velocity_flags = xr::SpaceVelocityFlags::LINEAR_VALID
+                                    | xr::SpaceVelocityFlags::ANGULAR_VALID;
+                                out.linear_velocity = xr::Vector3f {
+                                    x: rel_lin.x,
+                                    y: rel_lin.y,
+                                    z: rel_lin.z,
+                                };
+                                out.angular_velocity = xr::Vector3f {
+                                    x: rel_ang.x,
+                                    y: rel_ang.y,
+                                    z: rel_ang.z,
+                                };
+                            } else {
+                                out.velocity_flags = xr::SpaceVelocityFlags::EMPTY;
+                                out.linear_velocity = xr::Vector3f {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    z: 0.0,
+                                };
+                                out.angular_velocity = xr::Vector3f {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    z: 0.0,
+                                };
+                            }
+                        }
+                    }
+                } else if st.ty == xr::StructureType::HAND_TRACKING_AIM_STATE_FB {
+                    let aim = unsafe { &mut *(next as *mut xr::HandTrackingAimStateFB) };
+                    if let Some(hi) = compute_hand_interaction(&joints, head, is_right) {
+                        let mut status = xr::HAND_TRACKING_AIM_COMPUTED_BIT_FB;
+                        if hi.aim_valid {
+                            status |= xr::HAND_TRACKING_AIM_VALID_BIT_FB;
+                        }
+                        if hi.pinch_index > 0.75 {
+                            status |= xr::HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB;
+                        }
+                        if hi.pinch_middle > 0.75 {
+                            status |= xr::HAND_TRACKING_AIM_MIDDLE_PINCHING_BIT_FB;
+                        }
+                        if hi.pinch_ring > 0.75 {
+                            status |= xr::HAND_TRACKING_AIM_RING_PINCHING_BIT_FB;
+                        }
+                        if hi.pinch_little > 0.75 {
+                            status |= xr::HAND_TRACKING_AIM_LITTLE_PINCHING_BIT_FB;
+                        }
+                        if hi.system_gesture {
+                            status |= xr::HAND_TRACKING_AIM_SYSTEM_GESTURE_BIT_FB;
+                        }
+                        if is_right {
+                            status |= xr::HAND_TRACKING_AIM_DOMINANT_HAND_BIT_FB;
+                        }
+                        aim.status = status;
+                        aim.aim_pose = pose_from_msg(msg_from_glam(base_inv * hi.aim_pose));
+                        aim.pinch_strength_index = hi.pinch_index;
+                        aim.pinch_strength_middle = hi.pinch_middle;
+                        aim.pinch_strength_ring = hi.pinch_ring;
+                        aim.pinch_strength_little = hi.pinch_little;
+                    } else {
+                        aim.status = 0;
+                    }
+                } else if st.ty == xr::StructureType::HAND_TRACKING_DATA_SOURCE_STATE_EXT {
+                    let ds = unsafe { &mut *(next as *mut xr::HandTrackingDataSourceStateEXT) };
+                    ds.is_active = xr::TRUE;
+                    ds.data_source = xr::HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT;
+                }
+                next = st.next;
             }
         }
         _ => {
@@ -4002,6 +5477,966 @@ unsafe extern "system" fn xr_locate_hand_joints_ext(
                 slot.location_flags = xr::SpaceLocationFlags::EMPTY;
                 slot.pose = pose_from_msg(PoseMsg::IDENTITY);
                 slot.radius = 0.0;
+            }
+            let mut next = locations.next as *mut xr::BaseOutStructure;
+            while !next.is_null() {
+                let st = unsafe { &mut *next };
+                if st.ty == xr::StructureType::HAND_TRACKING_DATA_SOURCE_STATE_EXT {
+                    let ds = unsafe { &mut *(next as *mut xr::HandTrackingDataSourceStateEXT) };
+                    ds.is_active = xr::FALSE;
+                } else if st.ty == xr::StructureType::HAND_TRACKING_AIM_STATE_FB {
+                    let aim = unsafe { &mut *(next as *mut xr::HandTrackingAimStateFB) };
+                    aim.status = 0;
+                }
+                next = st.next;
+            }
+        }
+    }
+    xr::Result::SUCCESS
+}
+
+// ============================================================================
+// OpenXR 1.1 Core (`xrLocateSpaces`) & Extension Entry Points
+// ============================================================================
+
+unsafe extern "system" fn xr_locate_spaces(
+    session: xr::Session,
+    locate_info: *const xr::SpacesLocateInfo,
+    space_locations: *mut xr::SpaceLocations,
+) -> xr::Result {
+    if session.into_raw() != SESSION_ID || locate_info.is_null() || space_locations.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let info = unsafe { &*locate_info };
+    let locs = unsafe { &mut *space_locations };
+    if info.space_count > 0 && (info.spaces.is_null() || locs.locations.is_null()) {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    if locs.location_count < info.space_count {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let mut vel_out: *mut xr::SpaceVelocities = std::ptr::null_mut();
+    let mut next = locs.next as *mut xr::BaseOutStructure;
+    while !next.is_null() {
+        let st = unsafe { &mut *next };
+        if st.ty == xr::StructureType::SPACE_VELOCITIES {
+            vel_out = next as *mut xr::SpaceVelocities;
+            break;
+        }
+        next = st.next;
+    }
+    for i in 0..info.space_count as usize {
+        let space = unsafe { *info.spaces.add(i) };
+        let mut single_vel = xr::SpaceVelocity {
+            ty: xr::StructureType::SPACE_VELOCITY,
+            next: std::ptr::null_mut(),
+            velocity_flags: xr::SpaceVelocityFlags::EMPTY,
+            linear_velocity: xr::Vector3f {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            angular_velocity: xr::Vector3f {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        };
+        let mut single_loc = xr::SpaceLocation {
+            ty: xr::StructureType::SPACE_LOCATION,
+            next: if vel_out.is_null() {
+                std::ptr::null_mut()
+            } else {
+                (&mut single_vel as *mut xr::SpaceVelocity).cast()
+            },
+            location_flags: xr::SpaceLocationFlags::EMPTY,
+            pose: pose_from_msg(PoseMsg::IDENTITY),
+        };
+        let res = unsafe { xr_locate_space(space, info.base_space, info.time, &mut single_loc) };
+        if res != xr::Result::SUCCESS {
+            return res;
+        }
+        unsafe {
+            *locs.locations.add(i) = xr::SpaceLocationData {
+                location_flags: single_loc.location_flags,
+                pose: single_loc.pose,
+            };
+        }
+        if !vel_out.is_null() {
+            let v = unsafe { &mut *vel_out };
+            if !v.velocities.is_null() && (i as u32) < v.velocity_count {
+                unsafe {
+                    *v.velocities.add(i) = xr::SpaceVelocityData {
+                        velocity_flags: single_vel.velocity_flags,
+                        linear_velocity: single_vel.linear_velocity,
+                        angular_velocity: single_vel.angular_velocity,
+                    };
+                }
+            }
+        }
+    }
+    xr::Result::SUCCESS
+}
+
+// --- Vulkan (`XR_KHR_vulkan_enable` / `XR_KHR_vulkan_enable2`) ---
+
+fn write_string_buffer(
+    text: &str,
+    capacity: u32,
+    count: *mut u32,
+    buffer: *mut c_char,
+) -> xr::Result {
+    if count.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let required = text.len() as u32 + 1;
+    unsafe { *count = required };
+    if capacity == 0 || buffer.is_null() {
+        return xr::Result::SUCCESS;
+    }
+    if capacity < required {
+        return xr::Result::ERROR_SIZE_INSUFFICIENT;
+    }
+    let mut bytes = vec![0 as c_char; capacity as usize];
+    write_array(&mut bytes, text);
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, capacity as usize) };
+    xr::Result::SUCCESS
+}
+
+unsafe extern "system" fn xr_get_vulkan_instance_extensions_khr(
+    instance: xr::Instance,
+    system_id: xr::SystemId,
+    capacity: u32,
+    count: *mut u32,
+    buffer: *mut c_char,
+) -> xr::Result {
+    if instance.into_raw() != INSTANCE_ID || system_id.into_raw() != 1 {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    write_string_buffer(VULKAN_INSTANCE_EXTENSIONS, capacity, count, buffer)
+}
+
+unsafe extern "system" fn xr_get_vulkan_device_extensions_khr(
+    instance: xr::Instance,
+    system_id: xr::SystemId,
+    capacity: u32,
+    count: *mut u32,
+    buffer: *mut c_char,
+) -> xr::Result {
+    if instance.into_raw() != INSTANCE_ID || system_id.into_raw() != 1 {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    write_string_buffer(VULKAN_DEVICE_EXTENSIONS, capacity, count, buffer)
+}
+
+unsafe extern "system" fn xr_get_vulkan_graphics_device_khr(
+    instance: xr::Instance,
+    system_id: xr::SystemId,
+    vk_instance: *mut c_void,
+    vk_physical_device: *mut *mut c_void,
+) -> xr::Result {
+    if instance.into_raw() != INSTANCE_ID
+        || system_id.into_raw() != 1
+        || vk_instance.is_null()
+        || vk_physical_device.is_null()
+    {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let luid = with_runtime(|runtime| runtime.adapter_luid).unwrap_or(0);
+    match crate::vulkan::get_physical_device_by_luid(vk_instance, luid) {
+        Ok(dev) => {
+            unsafe { *vk_physical_device = dev };
+            xr::Result::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("BALVR OpenXR: xrGetVulkanGraphicsDeviceKHR: {err}");
+            xr::Result::ERROR_RUNTIME_FAILURE
+        }
+    }
+}
+
+unsafe extern "system" fn xr_get_vulkan_graphics_device2_khr(
+    instance: xr::Instance,
+    info: *const xr::VulkanGraphicsDeviceGetInfoKHR,
+    vk_physical_device: *mut *mut c_void,
+) -> xr::Result {
+    if info.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let info = unsafe { &*info };
+    unsafe {
+        xr_get_vulkan_graphics_device_khr(
+            instance,
+            info.system_id,
+            info.vulkan_instance,
+            vk_physical_device,
+        )
+    }
+}
+
+unsafe extern "system" fn xr_get_vulkan_graphics_requirements_khr(
+    instance: xr::Instance,
+    system_id: xr::SystemId,
+    requirements: *mut xr::GraphicsRequirementsVulkanKHR,
+) -> xr::Result {
+    if instance.into_raw() != INSTANCE_ID || system_id.into_raw() != 1 || requirements.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let _ = with_runtime(|runtime| runtime.graphics_requirements_queried = true);
+    let req = unsafe { &mut *requirements };
+    req.ty = xr::StructureType::GRAPHICS_REQUIREMENTS_VULKAN_KHR;
+    req.min_api_version_supported = xr::Version::from_raw((1u64 << 48) | (1u64 << 32)); // Vulkan 1.1
+    req.max_api_version_supported = xr::Version::from_raw((1u64 << 48) | (4u64 << 32)); // Vulkan 1.4
+    xr::Result::SUCCESS
+}
+
+unsafe extern "system" fn xr_create_vulkan_instance_khr(
+    instance: xr::Instance,
+    info: *const xr::VulkanInstanceCreateInfoKHR,
+    vk_instance: *mut *mut c_void,
+    vk_result: *mut i32,
+) -> xr::Result {
+    if instance.into_raw() != INSTANCE_ID || info.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    unsafe { crate::vulkan::create_vulkan_instance(&*info, vk_instance, vk_result) }
+}
+
+unsafe extern "system" fn xr_create_vulkan_device_khr(
+    instance: xr::Instance,
+    info: *const xr::VulkanDeviceCreateInfoKHR,
+    vk_device: *mut *mut c_void,
+    vk_result: *mut i32,
+) -> xr::Result {
+    if instance.into_raw() != INSTANCE_ID || info.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    unsafe { crate::vulkan::create_vulkan_device(&*info, vk_device, vk_result) }
+}
+
+// --- OpenGL (`XR_KHR_opengl_enable`) ---
+
+unsafe extern "system" fn xr_get_opengl_graphics_requirements_khr(
+    instance: xr::Instance,
+    system_id: xr::SystemId,
+    requirements: *mut xr::GraphicsRequirementsOpenGLKHR,
+) -> xr::Result {
+    if instance.into_raw() != INSTANCE_ID || system_id.into_raw() != 1 || requirements.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let _ = with_runtime(|runtime| runtime.graphics_requirements_queried = true);
+    let req = unsafe { &mut *requirements };
+    req.ty = xr::StructureType::GRAPHICS_REQUIREMENTS_OPENGL_KHR;
+    req.min_api_version_supported = xr::Version::from_raw((4u64 << 48) | (3u64 << 32)); // OpenGL 4.3
+    req.max_api_version_supported = xr::Version::from_raw((4u64 << 48) | (6u64 << 32)); // OpenGL 4.6
+    xr::Result::SUCCESS
+}
+
+// --- Color space (`XR_FB_color_space`) ---
+
+const SUPPORTED_COLOR_SPACES: [i32; 4] = [
+    xr::COLOR_SPACE_REC709_FB,
+    xr::COLOR_SPACE_REC2020_FB,
+    xr::COLOR_SPACE_QUEST_FB,
+    xr::COLOR_SPACE_P3_FB,
+];
+
+unsafe extern "system" fn xr_enumerate_color_spaces_fb(
+    session: xr::Session,
+    capacity: u32,
+    count: *mut u32,
+    color_spaces: *mut i32,
+) -> xr::Result {
+    if session.into_raw() != SESSION_ID || count.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    unsafe { *count = SUPPORTED_COLOR_SPACES.len() as u32 };
+    if capacity == 0 || color_spaces.is_null() {
+        return xr::Result::SUCCESS;
+    }
+    if capacity < SUPPORTED_COLOR_SPACES.len() as u32 {
+        return xr::Result::ERROR_SIZE_INSUFFICIENT;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            SUPPORTED_COLOR_SPACES.as_ptr(),
+            color_spaces,
+            SUPPORTED_COLOR_SPACES.len(),
+        );
+    }
+    xr::Result::SUCCESS
+}
+
+unsafe extern "system" fn xr_set_color_space_fb(
+    session: xr::Session,
+    color_space: i32,
+) -> xr::Result {
+    if session.into_raw() != SESSION_ID {
+        return xr::Result::ERROR_HANDLE_INVALID;
+    }
+    if !SUPPORTED_COLOR_SPACES.contains(&color_space) && color_space != xr::COLOR_SPACE_UNMANAGED_FB
+    {
+        return xr::Result::ERROR_COLOR_SPACE_UNSUPPORTED_FB;
+    }
+    with_runtime(|runtime| {
+        runtime.color_space = color_space;
+        xr::Result::SUCCESS
+    })
+    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
+}
+
+// --- Debug utils (`XR_EXT_debug_utils`) ---
+
+unsafe extern "system" fn xr_set_debug_utils_object_name_ext(
+    instance: xr::Instance,
+    info: *const xr::DebugUtilsObjectNameInfoEXT,
+) -> xr::Result {
+    if instance.into_raw() != INSTANCE_ID || info.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let info = unsafe { &*info };
+    let name = unsafe { crate::debug_utils::cstr_opt(info.object_name) };
+    with_runtime(|runtime| {
+        runtime
+            .debug_utils
+            .set_object_name(info.object_type, info.object_handle, name);
+        xr::Result::SUCCESS
+    })
+    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
+}
+
+unsafe extern "system" fn xr_create_debug_utils_messenger_ext(
+    instance: xr::Instance,
+    info: *const xr::DebugUtilsMessengerCreateInfoEXT,
+    messenger: *mut xr::DebugUtilsMessengerEXT,
+) -> xr::Result {
+    if instance.into_raw() != INSTANCE_ID || info.is_null() || messenger.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let info = unsafe { &*info };
+    let Some(callback) = info.user_callback else {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    };
+    let id = with_runtime(|runtime| {
+        let id = runtime.alloc_id();
+        runtime.debug_utils.messengers.insert(
+            id,
+            DebugMessengerRec {
+                severities: info.message_severities,
+                types: info.message_types,
+                callback,
+                user_data: info.user_data as usize,
+            },
+        );
+        id
+    })
+    .unwrap_or(0);
+    if id == 0 {
+        return xr::Result::ERROR_HANDLE_INVALID;
+    }
+    unsafe { *messenger = xr::DebugUtilsMessengerEXT::from_raw(id) };
+    xr::Result::SUCCESS
+}
+
+unsafe extern "system" fn xr_destroy_debug_utils_messenger_ext(
+    messenger: xr::DebugUtilsMessengerEXT,
+) -> xr::Result {
+    with_runtime(|runtime| {
+        if runtime
+            .debug_utils
+            .messengers
+            .remove(&messenger.into_raw())
+            .is_some()
+        {
+            xr::Result::SUCCESS
+        } else {
+            xr::Result::ERROR_HANDLE_INVALID
+        }
+    })
+    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
+}
+
+unsafe extern "system" fn xr_submit_debug_utils_message_ext(
+    instance: xr::Instance,
+    severity: u64,
+    types: u64,
+    callback_data: *const xr::DebugUtilsMessengerCallbackDataEXT,
+) -> xr::Result {
+    if instance.into_raw() != INSTANCE_ID || callback_data.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let (callbacks, labels) = match with_runtime(|runtime| {
+        (
+            runtime.debug_utils.matching_messengers(severity, types),
+            runtime.debug_utils.session_label_cstrings(),
+        )
+    }) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
+    if callbacks.is_empty() {
+        return xr::Result::SUCCESS;
+    }
+    let orig = unsafe { &*callback_data };
+    let mut xr_labels: Vec<xr::DebugUtilsLabelEXT> = labels
+        .iter()
+        .map(|s| xr::DebugUtilsLabelEXT {
+            ty: xr::StructureType::DEBUG_UTILS_LABEL_EXT,
+            next: std::ptr::null(),
+            label_name: s.as_ptr(),
+        })
+        .collect();
+    let enriched = xr::DebugUtilsMessengerCallbackDataEXT {
+        session_label_count: if orig.session_label_count > 0 {
+            orig.session_label_count
+        } else {
+            xr_labels.len() as u32
+        },
+        session_labels: if orig.session_label_count > 0 {
+            orig.session_labels
+        } else if xr_labels.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            xr_labels.as_mut_ptr()
+        },
+        ..*orig
+    };
+    for (cb, user_data) in callbacks {
+        unsafe {
+            cb(severity, types, &enriched, user_data);
+        }
+    }
+    xr::Result::SUCCESS
+}
+
+unsafe extern "system" fn xr_session_begin_debug_utils_label_region_ext(
+    session: xr::Session,
+    label_info: *const xr::DebugUtilsLabelEXT,
+) -> xr::Result {
+    if session.into_raw() != SESSION_ID || label_info.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let label =
+        unsafe { crate::debug_utils::cstr_opt((*label_info).label_name) }.unwrap_or_default();
+    with_runtime(|runtime| {
+        runtime.debug_utils.push_label(label);
+        xr::Result::SUCCESS
+    })
+    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
+}
+
+unsafe extern "system" fn xr_session_end_debug_utils_label_region_ext(
+    session: xr::Session,
+) -> xr::Result {
+    if session.into_raw() != SESSION_ID {
+        return xr::Result::ERROR_HANDLE_INVALID;
+    }
+    with_runtime(|runtime| {
+        runtime.debug_utils.pop_label();
+        xr::Result::SUCCESS
+    })
+    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
+}
+
+unsafe extern "system" fn xr_session_insert_debug_utils_label_ext(
+    session: xr::Session,
+    label_info: *const xr::DebugUtilsLabelEXT,
+) -> xr::Result {
+    if session.into_raw() != SESSION_ID || label_info.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    xr::Result::SUCCESS
+}
+
+// --- Simultaneous hands & controllers (`XR_META_simultaneous_hands_and_controllers`) ---
+
+unsafe extern "system" fn xr_resume_simultaneous_hands_and_controllers_meta(
+    session: xr::Session,
+    info: *const xr::SimultaneousHandsAndControllersTrackingResumeInfoMETA,
+) -> xr::Result {
+    if session.into_raw() != SESSION_ID || info.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    with_runtime(|runtime| {
+        runtime.simultaneous_hands_active = true;
+        xr::Result::SUCCESS
+    })
+    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
+}
+
+unsafe extern "system" fn xr_pause_simultaneous_hands_and_controllers_meta(
+    session: xr::Session,
+    info: *const xr::SimultaneousHandsAndControllersTrackingPauseInfoMETA,
+) -> xr::Result {
+    if session.into_raw() != SESSION_ID || info.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    with_runtime(|runtime| {
+        runtime.simultaneous_hands_active = false;
+        xr::Result::SUCCESS
+    })
+    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
+}
+
+// --- Vive tracker (`XR_HTCX_vive_tracker_interaction`) ---
+
+unsafe extern "system" fn xr_enumerate_vive_tracker_paths_htcx(
+    instance: xr::Instance,
+    capacity: u32,
+    count: *mut u32,
+    paths: *mut xr::ViveTrackerPathsHTCX,
+) -> xr::Result {
+    if instance.into_raw() != INSTANCE_ID || count.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let list = with_runtime(|runtime| {
+        let mut out = Vec::with_capacity(runtime.vive_trackers.len());
+        let trackers: Vec<(String, String)> = runtime
+            .vive_trackers
+            .iter()
+            .map(|t| (t.persistent_path.clone(), t.role_path.clone()))
+            .collect();
+        for (p, r) in trackers {
+            let p_id = runtime.intern_path(&p);
+            let r_id = runtime.intern_path(&r);
+            out.push((p_id, r_id));
+        }
+        out
+    })
+    .unwrap_or_default();
+    unsafe { *count = list.len() as u32 };
+    if capacity == 0 || paths.is_null() {
+        return xr::Result::SUCCESS;
+    }
+    if capacity < list.len() as u32 {
+        return xr::Result::ERROR_SIZE_INSUFFICIENT;
+    }
+    for (idx, (p_id, r_id)) in list.into_iter().enumerate() {
+        let slot = unsafe { &mut *paths.add(idx) };
+        slot.ty = xr::StructureType::VIVE_TRACKER_PATHS_HTCX;
+        slot.persistent_path = xr::Path::from_raw(p_id);
+        slot.role_path = xr::Path::from_raw(r_id);
+    }
+    xr::Result::SUCCESS
+}
+
+// --- Face tracking (`XR_FB_face_tracking2`) ---
+
+unsafe extern "system" fn xr_create_face_tracker2_fb(
+    session: xr::Session,
+    info: *const xr::FaceTrackerCreateInfo2FB,
+    face_tracker: *mut xr::FaceTracker2FB,
+) -> xr::Result {
+    if session.into_raw() != SESSION_ID || info.is_null() || face_tracker.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let result = with_runtime(|runtime| {
+        if !runtime.has_ext("XR_FB_face_tracking2") {
+            return Err(xr::Result::ERROR_FUNCTION_UNSUPPORTED);
+        }
+        let id = runtime.alloc_id();
+        runtime.face_trackers.insert(id);
+        Ok(id)
+    })
+    .and_then(|r| r);
+    match result {
+        Ok(id) => {
+            unsafe { *face_tracker = xr::FaceTracker2FB::from_raw(id) };
+            xr::Result::SUCCESS
+        }
+        Err(err) => err,
+    }
+}
+
+unsafe extern "system" fn xr_destroy_face_tracker2_fb(
+    face_tracker: xr::FaceTracker2FB,
+) -> xr::Result {
+    with_runtime(|runtime| {
+        if runtime.face_trackers.remove(&face_tracker.into_raw()) {
+            xr::Result::SUCCESS
+        } else {
+            xr::Result::ERROR_HANDLE_INVALID
+        }
+    })
+    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
+}
+
+unsafe extern "system" fn xr_get_face_expression_weights2_fb(
+    face_tracker: xr::FaceTracker2FB,
+    expression_info: *const xr::FaceExpressionInfo2FB,
+    expression_weights: *mut xr::FaceExpressionWeights2FB,
+) -> xr::Result {
+    if expression_info.is_null() || expression_weights.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let out = unsafe { &mut *expression_weights };
+    let data = with_runtime(|runtime| {
+        if !runtime.face_trackers.contains(&face_tracker.into_raw()) {
+            return Err(xr::Result::ERROR_HANDLE_INVALID);
+        }
+        Ok((
+            runtime.face_expressions.to_fb70(),
+            runtime.qpc_to_time(qpc_now()),
+        ))
+    })
+    .and_then(|r| r);
+    let (weights, now) = match data {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    out.ty = xr::StructureType::FACE_EXPRESSION_WEIGHTS2_FB;
+    out.data_source = xr::FACE_TRACKING_DATA_SOURCE2_VISUAL_FB;
+    out.time = xr::Time::from_nanos(now);
+    if let Some(w) = weights {
+        out.is_valid = xr::TRUE;
+        out.is_eye_following_blendshapes_valid = xr::TRUE;
+        if !out.weights.is_null() {
+            let n = (out.weight_count as usize).min(w.len());
+            unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), out.weights, n) };
+        }
+        if !out.confidences.is_null() {
+            let n = (out.confidence_count as usize).min(xr::FACE_CONFIDENCE2_COUNT_FB);
+            for i in 0..n {
+                unsafe { *out.confidences.add(i) = 1.0 };
+            }
+        }
+    } else {
+        out.is_valid = xr::FALSE;
+        out.is_eye_following_blendshapes_valid = xr::FALSE;
+    }
+    xr::Result::SUCCESS
+}
+
+// --- Facial tracking (`XR_HTC_facial_tracking`) ---
+
+unsafe extern "system" fn xr_create_facial_tracker_htc(
+    session: xr::Session,
+    info: *const xr::FacialTrackerCreateInfoHTC,
+    facial_tracker: *mut xr::FacialTrackerHTC,
+) -> xr::Result {
+    if session.into_raw() != SESSION_ID || info.is_null() || facial_tracker.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let ty = unsafe { (*info).facial_tracking_type };
+    if ty != xr::FACIAL_TRACKING_TYPE_EYE_DEFAULT_HTC
+        && ty != xr::FACIAL_TRACKING_TYPE_LIP_DEFAULT_HTC
+    {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let result = with_runtime(|runtime| {
+        if !runtime.has_ext("XR_HTC_facial_tracking") {
+            return Err(xr::Result::ERROR_FUNCTION_UNSUPPORTED);
+        }
+        let id = runtime.alloc_id();
+        runtime.facial_trackers.insert(id, ty);
+        Ok(id)
+    })
+    .and_then(|r| r);
+    match result {
+        Ok(id) => {
+            unsafe { *facial_tracker = xr::FacialTrackerHTC::from_raw(id) };
+            xr::Result::SUCCESS
+        }
+        Err(err) => err,
+    }
+}
+
+unsafe extern "system" fn xr_destroy_facial_tracker_htc(
+    facial_tracker: xr::FacialTrackerHTC,
+) -> xr::Result {
+    with_runtime(|runtime| {
+        if runtime
+            .facial_trackers
+            .remove(&facial_tracker.into_raw())
+            .is_some()
+        {
+            xr::Result::SUCCESS
+        } else {
+            xr::Result::ERROR_HANDLE_INVALID
+        }
+    })
+    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
+}
+
+unsafe extern "system" fn xr_get_facial_expressions_htc(
+    facial_tracker: xr::FacialTrackerHTC,
+    expressions: *mut xr::FacialExpressionsHTC,
+) -> xr::Result {
+    if expressions.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let out = unsafe { &mut *expressions };
+    let data = with_runtime(|runtime| {
+        let Some(&ty) = runtime.facial_trackers.get(&facial_tracker.into_raw()) else {
+            return Err(xr::Result::ERROR_HANDLE_INVALID);
+        };
+        let values: Option<Vec<f32>> = if ty == xr::FACIAL_TRACKING_TYPE_EYE_DEFAULT_HTC {
+            runtime.face_expressions.to_htc_eye().map(|a| a.to_vec())
+        } else {
+            runtime.face_expressions.to_htc_lip().map(|a| a.to_vec())
+        };
+        Ok((values, runtime.qpc_to_time(qpc_now())))
+    })
+    .and_then(|r| r);
+    let (values, now) = match data {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    out.ty = xr::StructureType::FACIAL_EXPRESSIONS_HTC;
+    out.sample_time = xr::Time::from_nanos(now);
+    if let Some(v) = values {
+        out.is_active = xr::TRUE;
+        if !out.expression_weightings.is_null() {
+            let n = (out.expression_count as usize).min(v.len());
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out.expression_weightings, n) };
+        }
+    } else {
+        out.is_active = xr::FALSE;
+    }
+    xr::Result::SUCCESS
+}
+
+// --- Social eye tracking (`XR_FB_eye_tracking_social`) ---
+
+unsafe extern "system" fn xr_create_eye_tracker_fb(
+    session: xr::Session,
+    info: *const xr::EyeTrackerCreateInfoFB,
+    eye_tracker: *mut xr::EyeTrackerFB,
+) -> xr::Result {
+    if session.into_raw() != SESSION_ID || info.is_null() || eye_tracker.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let result = with_runtime(|runtime| {
+        if !runtime.has_ext("XR_FB_eye_tracking_social") {
+            return Err(xr::Result::ERROR_FUNCTION_UNSUPPORTED);
+        }
+        let id = runtime.alloc_id();
+        runtime.eye_trackers.insert(id);
+        Ok(id)
+    })
+    .and_then(|r| r);
+    match result {
+        Ok(id) => {
+            unsafe { *eye_tracker = xr::EyeTrackerFB::from_raw(id) };
+            xr::Result::SUCCESS
+        }
+        Err(err) => err,
+    }
+}
+
+unsafe extern "system" fn xr_destroy_eye_tracker_fb(eye_tracker: xr::EyeTrackerFB) -> xr::Result {
+    with_runtime(|runtime| {
+        if runtime.eye_trackers.remove(&eye_tracker.into_raw()) {
+            xr::Result::SUCCESS
+        } else {
+            xr::Result::ERROR_HANDLE_INVALID
+        }
+    })
+    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
+}
+
+unsafe extern "system" fn xr_get_eye_gazes_fb(
+    eye_tracker: xr::EyeTrackerFB,
+    gaze_info: *const xr::EyeGazesInfoFB,
+    eye_gazes: *mut xr::EyeGazesFB,
+) -> xr::Result {
+    if gaze_info.is_null() || eye_gazes.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let info = unsafe { &*gaze_info };
+    let out = unsafe { &mut *eye_gazes };
+    let data = with_runtime(|runtime| {
+        if !runtime.eye_trackers.contains(&eye_tracker.into_raw()) {
+            return Err(xr::Result::ERROR_HANDLE_INVALID);
+        }
+        let base = runtime.space_in_stage(info.base_space.into_raw(), info.time)?;
+        let head = glam_pose(runtime.tracking_at(info.time).head);
+        Ok((
+            base,
+            head,
+            runtime.eyes_social,
+            runtime.qpc_to_time(qpc_now()),
+        ))
+    })
+    .and_then(|r| r);
+    let (base, head, eyes, now) = match data {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    out.ty = xr::StructureType::EYE_GAZES_FB;
+    out.time = xr::Time::from_nanos(now);
+    let base_inv = base.map(|(p, _, _, _, _)| p.inverse());
+    for i in 0..xr::EYE_POSITION_COUNT_FB {
+        if let Some(inv) = base_inv
+            && eyes[i].valid
+        {
+            let rel = inv * (head * glam_pose(eyes[i]));
+            out.gaze[i] = xr::EyeGazeFB {
+                is_valid: xr::TRUE,
+                gaze_pose: pose_from_msg(msg_from_glam(rel)),
+                gaze_confidence: 1.0,
+            };
+        } else {
+            out.gaze[i] = xr::EyeGazeFB {
+                is_valid: xr::FALSE,
+                gaze_pose: pose_from_msg(PoseMsg::IDENTITY),
+                gaze_confidence: 0.0,
+            };
+        }
+    }
+    xr::Result::SUCCESS
+}
+
+// --- Body tracking (`XR_FB_body_tracking` / `XR_META_body_tracking_full_body`) ---
+
+unsafe extern "system" fn xr_create_body_tracker_fb(
+    session: xr::Session,
+    info: *const xr::BodyTrackerCreateInfoFB,
+    body_tracker: *mut xr::BodyTrackerFB,
+) -> xr::Result {
+    if session.into_raw() != SESSION_ID || info.is_null() || body_tracker.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let joint_set = unsafe { (*info).body_joint_set };
+    let result = with_runtime(|runtime| {
+        if !runtime.has_ext("XR_FB_body_tracking")
+            && !runtime.has_ext("XR_META_body_tracking_full_body")
+        {
+            return Err(xr::Result::ERROR_FUNCTION_UNSUPPORTED);
+        }
+        let id = runtime.alloc_id();
+        runtime.body_trackers.insert(id, joint_set);
+        Ok(id)
+    })
+    .and_then(|r| r);
+    match result {
+        Ok(id) => {
+            unsafe { *body_tracker = xr::BodyTrackerFB::from_raw(id) };
+            xr::Result::SUCCESS
+        }
+        Err(err) => err,
+    }
+}
+
+unsafe extern "system" fn xr_destroy_body_tracker_fb(
+    body_tracker: xr::BodyTrackerFB,
+) -> xr::Result {
+    with_runtime(|runtime| {
+        if runtime
+            .body_trackers
+            .remove(&body_tracker.into_raw())
+            .is_some()
+        {
+            xr::Result::SUCCESS
+        } else {
+            xr::Result::ERROR_HANDLE_INVALID
+        }
+    })
+    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
+}
+
+unsafe extern "system" fn xr_locate_body_joints_fb(
+    body_tracker: xr::BodyTrackerFB,
+    locate_info: *const xr::BodyJointsLocateInfoFB,
+    locations: *mut xr::BodyJointLocationsFB,
+) -> xr::Result {
+    if locate_info.is_null() || locations.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let info = unsafe { &*locate_info };
+    let out = unsafe { &mut *locations };
+    let data = with_runtime(|runtime| {
+        if !runtime.body_trackers.contains_key(&body_tracker.into_raw()) {
+            return Err(xr::Result::ERROR_HANDLE_INVALID);
+        }
+        let base = runtime.space_in_stage(info.base_space.into_raw(), info.time)?;
+        Ok((
+            base,
+            runtime.body_skeleton.clone(),
+            runtime.qpc_to_time(qpc_now()),
+        ))
+    })
+    .and_then(|r| r);
+    let (base, skel, now) = match data {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    out.ty = xr::StructureType::BODY_JOINT_LOCATIONS_FB;
+    out.time = xr::Time::from_nanos(now);
+    out.skeleton_changed_count = 1;
+    let tracked = xr::SpaceLocationFlags::ORIENTATION_VALID
+        | xr::SpaceLocationFlags::POSITION_VALID
+        | xr::SpaceLocationFlags::ORIENTATION_TRACKED
+        | xr::SpaceLocationFlags::POSITION_TRACKED;
+    match (base, skel) {
+        (Some((base_pose, _, _, _, _)), Some(body)) => {
+            let base_inv = base_pose.inverse();
+            out.is_active = xr::TRUE;
+            out.confidence = body.confidence;
+            if !out.joint_locations.is_null() {
+                let n = out.joint_count as usize;
+                for i in 0..n {
+                    let slot = unsafe { &mut *out.joint_locations.add(i) };
+                    if let Some(j) = body.joints.get(i).filter(|j| j.valid) {
+                        slot.location_flags = tracked;
+                        slot.pose = pose_from_msg(msg_from_glam(base_inv * glam_pose(*j)));
+                    } else {
+                        slot.location_flags = xr::SpaceLocationFlags::EMPTY;
+                        slot.pose = pose_from_msg(PoseMsg::IDENTITY);
+                    }
+                }
+            }
+        }
+        _ => {
+            out.is_active = xr::FALSE;
+            out.confidence = 0.0;
+            if !out.joint_locations.is_null() {
+                for i in 0..out.joint_count as usize {
+                    let slot = unsafe { &mut *out.joint_locations.add(i) };
+                    slot.location_flags = xr::SpaceLocationFlags::EMPTY;
+                    slot.pose = pose_from_msg(PoseMsg::IDENTITY);
+                }
+            }
+        }
+    }
+    xr::Result::SUCCESS
+}
+
+unsafe extern "system" fn xr_get_body_skeleton_fb(
+    body_tracker: xr::BodyTrackerFB,
+    skeleton: *mut xr::BodySkeletonFB,
+) -> xr::Result {
+    if skeleton.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let out = unsafe { &mut *skeleton };
+    let joint_set = match with_runtime(|runtime| {
+        runtime
+            .body_trackers
+            .get(&body_tracker.into_raw())
+            .copied()
+            .ok_or(xr::Result::ERROR_HANDLE_INVALID)
+    })
+    .and_then(|r| r)
+    {
+        Ok(js) => js,
+        Err(err) => return err,
+    };
+    let expected = if joint_set == xr::BODY_JOINT_SET_FULL_BODY_META {
+        xr::FULL_BODY_JOINT_COUNT_META
+    } else {
+        xr::BODY_JOINT_COUNT_FB
+    };
+    out.ty = xr::StructureType::BODY_SKELETON_FB;
+    if !out.joints.is_null() {
+        let n = (out.joint_count as usize).min(expected);
+        for i in 0..n {
+            unsafe {
+                *out.joints.add(i) = xr::BodySkeletonJointFB {
+                    joint: i as i32,
+                    parent_joint: if i == 0 { -1 } else { (i - 1) as i32 },
+                    pose: pose_from_msg(PoseMsg::IDENTITY),
+                };
             }
         }
     }
@@ -4188,5 +6623,209 @@ mod tests {
         // Out-of-window synthetic timestamp (e.g., 1 ns) returns base unchanged.
         let outlier = extrapolate_action_pose(base, lin, ang, target, 1);
         assert!(outlier.position.abs_diff_eq(base.position, 1e-6));
+    }
+
+    #[test]
+    fn xr_result_and_structure_type_strings_match_khronos_names() {
+        assert_eq!(xr::Result::SUCCESS.to_xr_string(), Some("XR_SUCCESS"));
+        assert_eq!(
+            xr::Result::FRAME_DISCARDED.to_xr_string(),
+            Some("XR_FRAME_DISCARDED")
+        );
+        assert_eq!(
+            xr::Result::ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING.to_xr_string(),
+            Some("XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING")
+        );
+        assert_eq!(
+            xr::Result::ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED.to_xr_string(),
+            Some("XR_ERROR_EXTENSION_DEPENDENCY_NOT_ENABLED")
+        );
+        assert_eq!(
+            xr::StructureType::SPACES_LOCATE_INFO.to_xr_string(),
+            Some("XR_TYPE_SPACES_LOCATE_INFO")
+        );
+        assert_eq!(
+            xr::StructureType::COMPOSITION_LAYER_CYLINDER_KHR.to_xr_string(),
+            Some("XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR")
+        );
+        assert_eq!(
+            xr::StructureType::FACE_EXPRESSION_WEIGHTS2_FB.to_xr_string(),
+            Some("XR_TYPE_FACE_EXPRESSION_WEIGHTS2_FB")
+        );
+    }
+
+    #[test]
+    fn all_openxr_1_1_and_extension_entry_points_resolve() {
+        let required = [
+            "xrLocateSpaces",
+            "xrLocateSpacesKHR",
+            "xrGetVulkanInstanceExtensionsKHR",
+            "xrGetVulkanDeviceExtensionsKHR",
+            "xrGetVulkanGraphicsDeviceKHR",
+            "xrGetVulkanGraphicsRequirementsKHR",
+            "xrCreateVulkanInstanceKHR",
+            "xrGetVulkanGraphicsDevice2KHR",
+            "xrCreateVulkanDeviceKHR",
+            "xrGetVulkanGraphicsRequirements2KHR",
+            "xrGetOpenGLGraphicsRequirementsKHR",
+            "xrEnumerateColorSpacesFB",
+            "xrSetColorSpaceFB",
+            "xrSetDebugUtilsObjectNameEXT",
+            "xrCreateDebugUtilsMessengerEXT",
+            "xrDestroyDebugUtilsMessengerEXT",
+            "xrSubmitDebugUtilsMessageEXT",
+            "xrSessionBeginDebugUtilsLabelRegionEXT",
+            "xrSessionEndDebugUtilsLabelRegionEXT",
+            "xrSessionInsertDebugUtilsLabelEXT",
+            "xrResumeSimultaneousHandsAndControllersTrackingMETA",
+            "xrPauseSimultaneousHandsAndControllersTrackingMETA",
+            "xrEnumerateViveTrackerPathsHTCX",
+            "xrCreateFaceTracker2FB",
+            "xrDestroyFaceTracker2FB",
+            "xrGetFaceExpressionWeights2FB",
+            "xrCreateFacialTrackerHTC",
+            "xrDestroyFacialTrackerHTC",
+            "xrGetFacialExpressionsHTC",
+            "xrCreateEyeTrackerFB",
+            "xrDestroyEyeTrackerFB",
+            "xrGetEyeGazesFB",
+            "xrCreateBodyTrackerFB",
+            "xrDestroyBodyTrackerFB",
+            "xrLocateBodyJointsFB",
+            "xrGetBodySkeletonFB",
+        ];
+        for name in required {
+            assert!(lookup(name).is_some(), "missing entry point {name}");
+        }
+    }
+
+    #[test]
+    fn dpad_binding_and_analog_threshold_hysteresis_work() {
+        use crate::input_ext::DpadDirection;
+
+        assert_eq!(
+            parse_dpad_binding_path("/user/hand/left/input/thumbstick/dpad_up"),
+            Some(("/user/hand/left/input/thumbstick", DpadDirection::Up))
+        );
+        assert!(eval_dpad_direction(
+            DpadDirection::Up,
+            0.0,
+            0.9,
+            None,
+            false,
+            None
+        ));
+        assert!(!eval_dpad_direction(
+            DpadDirection::Down,
+            0.0,
+            0.9,
+            None,
+            false,
+            None
+        ));
+        assert!(eval_dpad_direction(
+            DpadDirection::Center,
+            0.1,
+            0.1,
+            None,
+            false,
+            None
+        ));
+
+        let th = AnalogThresholdConfig {
+            profile: 1,
+            action: 2,
+            binding_path_id: 3,
+            on_threshold: 0.7,
+            off_threshold: 0.3,
+        };
+        assert!(!eval_analog_threshold(0.6, false, Some(&th)));
+        assert!(eval_analog_threshold(0.75, false, Some(&th)));
+        assert!(eval_analog_threshold(0.4, true, Some(&th)));
+        assert!(!eval_analog_threshold(0.2, true, Some(&th)));
+    }
+
+    #[test]
+    fn localized_input_source_name_respects_component_bits() {
+        let full = format_localized_source_name(
+            "/user/hand/left/input/trigger/value",
+            Some("/interaction_profiles/meta/touch_controller_plus"),
+            xr::INPUT_SOURCE_LOCALIZED_NAME_USER_PATH_BIT
+                | xr::INPUT_SOURCE_LOCALIZED_NAME_INTERACTION_PROFILE_BIT
+                | xr::INPUT_SOURCE_LOCALIZED_NAME_COMPONENT_BIT,
+        );
+        assert_eq!(full, "Left Hand Meta Touch Plus Controller Trigger");
+
+        let comp_only = format_localized_source_name(
+            "/user/hand/right/input/palm_ext/pose",
+            Some("/interaction_profiles/oculus/touch_controller"),
+            xr::INPUT_SOURCE_LOCALIZED_NAME_COMPONENT_BIT,
+        );
+        assert_eq!(comp_only, "Palm Pose");
+    }
+
+    #[test]
+    fn hand_interaction_and_velocities_derive_from_26_joint_skeleton() {
+        let mut skel = [PoseMsg::IDENTITY; 26];
+        skel[0].py = 1.0;
+        skel[0].pz = -0.4;
+        skel[5].py = 1.0;
+        skel[5].pz = -0.45;
+        skel[10].py = 1.0;
+        skel[10].pz = -0.46; // 1 cm from thumb tip -> full pinch
+        let head = balvr_common::Pose {
+            position: Vec3::new(0.0, 1.6, 0.0),
+            orientation: Quat::IDENTITY,
+        };
+        let hi = compute_hand_interaction(&skel, head, true).unwrap();
+        assert!(hi.aim_valid);
+        assert!(hi.pinch_index > 0.95);
+
+        let mut next = skel;
+        next[0].px = 0.02;
+        let vels = compute_hand_joint_velocities(&skel, &next, 0.01);
+        assert!(vels[0].2);
+        assert!((vels[0].0.x - 2.0).abs() < 1e-4);
+        assert!(HAND_JOINT_RADII_M[0] > HAND_JOINT_RADII_M[10]);
+    }
+
+    #[test]
+    fn face_expression_cross_mapping_works() {
+        let mut ak = vec![0.0f32; 52];
+        ak[0] = 0.8; // eyeBlinkLeft -> FB EYES_CLOSED_L (12)
+        ak[17] = 0.6; // jawOpen -> FB JAW_DROP (24)
+        let msg = FaceExpressionsMsg {
+            arkit52: Some(ak),
+            ..Default::default()
+        };
+        let fb70 = msg.to_fb70().unwrap();
+        assert!((fb70[12] - 0.8).abs() < 1e-5);
+        assert!((fb70[24] - 0.6).abs() < 1e-5);
+        let htc_eye = msg.to_htc_eye().unwrap();
+        assert!((htc_eye[0] - 0.8).abs() < 1e-5);
+        let htc_lip = msg.to_htc_lip().unwrap();
+        assert!((htc_lip[3] - 0.6).abs() < 1e-5);
+    }
+
+    #[test]
+    fn vive_tracker_role_mapping_and_debug_utils_work() {
+        assert_eq!(
+            vive_tracker_role_path(balvr_common::hash_string("/user/waist")),
+            "/user/vive_tracker_htcx/role/waist"
+        );
+        assert_eq!(
+            vive_tracker_role_path(balvr_common::hash_string("/user/foot/left")),
+            "/user/vive_tracker_htcx/role/left_foot"
+        );
+        let mut dbg = DebugUtilsState::default();
+        dbg.set_object_name(1, 42, Some("MainSession".to_owned()));
+        assert_eq!(
+            dbg.object_names.get(&(1, 42)).map(String::as_str),
+            Some("MainSession")
+        );
+        dbg.push_label("RenderPass".to_owned());
+        assert_eq!(dbg.session_labels, vec!["RenderPass"]);
+        dbg.pop_label();
+        assert!(dbg.session_labels.is_empty());
     }
 }

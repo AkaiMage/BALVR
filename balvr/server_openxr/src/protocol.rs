@@ -6,9 +6,10 @@ use balvr_common::openxr_session;
 use std::io::{self, Read, Write};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr";
-/// 8: `snapshot_age_ns` and `latency_ns` on `CONTROLLERS_RESULT` for exact `xrLocateSpace`
-/// `time`-based action extrapolation.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// 9: Full OpenXR 1.1 & extension support: layer z-order, per-view pose/FOV, color scale/bias,
+/// alpha blend factors, depth info, cylinder/equirect/cube layer kinds, face/body/social-eye/tracker
+/// data, play-area bounds, user presence, and recenter epoch.
+pub const PROTOCOL_VERSION: u32 = 9;
 
 pub const HELLO: u32 = 1;
 pub const HELLO_ACK: u32 = 2;
@@ -38,6 +39,9 @@ pub struct HelloAck {
     pub eye_h: u32,
     /// The game may get the headset's eye gaze (XR_EXT_eye_gaze_interaction).
     pub eye_gaze: bool,
+    pub face_tracking: bool,
+    pub body_tracking: bool,
+    pub passthrough: bool,
     pub offered_refresh_rates: Vec<f32>,
 }
 
@@ -101,8 +105,14 @@ pub struct SharedImageHandle {
     pub fence: u64,
 }
 
+pub const QUAD_KIND_QUAD: u8 = 0;
+pub const QUAD_KIND_CYLINDER: u8 = 1;
+pub const QUAD_KIND_EQUIRECT2: u8 = 2;
+pub const QUAD_KIND_CUBE: u8 = 3;
+
 #[derive(Clone, Copy, Debug)]
 pub struct ProjectionLayerMsg {
+    pub z_order: u32,
     pub left_handle: u64,
     pub right_handle: u64,
     pub left_fence_wait: u64,
@@ -113,20 +123,38 @@ pub struct ProjectionLayerMsg {
     pub right_slice: u32,
     pub left_bounds: [f32; 4],
     pub right_bounds: [f32; 4],
+    pub left_pose: PoseMsg,
+    pub right_pose: PoseMsg,
+    pub left_fov: [f32; 4],
+    pub right_fov: [f32; 4],
+    pub color_scale: [f32; 4],
+    pub color_bias: [f32; 4],
+    pub blend_factors: [i32; 4],
+    pub left_depth_handle: u64,
+    pub right_depth_handle: u64,
+    pub depth_range: [f32; 4],
     pub layer_flags: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct QuadLayerMsg {
+    pub z_order: u32,
+    pub kind: u8,
     pub handle: u64,
     pub fence_wait: u64,
     pub fence_signal: u64,
     pub slice: u32,
     pub bounds: [f32; 4],
-    /// Quad center and orientation relative to the head (VIEW space).
+    /// Quad/cylinder/equirect/cube center and orientation relative to the head (VIEW space).
     pub pose_in_head: PoseMsg,
-    /// Width and height in meters.
+    /// Width and height in meters (for quads).
     pub size: [f32; 2],
+    /// Extra geometry params: cylinder `[radius, central_angle, aspect_ratio, 0]`,
+    /// equirect2 `[radius, central_h, upper_v, lower_v]`.
+    pub extra: [f32; 4],
+    pub color_scale: [f32; 4],
+    pub color_bias: [f32; 4],
+    pub blend_factors: [i32; 4],
     /// 0 = both eyes, 1 = left eye only, 2 = right eye only.
     pub eye_visibility: u8,
     pub layer_flags: u64,
@@ -136,6 +164,7 @@ pub struct QuadLayerMsg {
 pub struct Submit {
     pub time_ns: i64,
     pub pose: PoseMsg,
+    pub environment_blend_mode: i32,
     pub projections: Vec<ProjectionLayerMsg>,
     pub quads: Vec<QuadLayerMsg>,
 }
@@ -159,6 +188,24 @@ pub struct ControllersMsg {
     /// The gaze ray in the head's tracking space, -Z along the gaze. Not valid while the eyes
     /// are closed or untracked.
     pub gaze: PoseMsg,
+    /// Per-eye social gaze poses in head space (`XR_FB_eye_tracking_social`).
+    pub eyes_social: [PoseMsg; 2],
+    /// Face tracking weights (`XR_FB_face_tracking2` / `XR_HTC_facial_tracking`).
+    pub face_fb: Option<Vec<f32>>,
+    pub face_arkit52: Option<Vec<f32>>,
+    pub face_htc_eye: Option<Vec<f32>>,
+    pub face_htc_lip: Option<Vec<f32>>,
+    /// Body tracking joint poses (`XR_FB_body_tracking` / `XR_META_body_tracking_full_body`).
+    pub body_joints: Option<Vec<PoseMsg>>,
+    pub body_confidence: f32,
+    /// Tracked Vive/body trackers: `(role_id, pose, linear_vel, angular_vel)`.
+    pub trackers: Vec<(u64, PoseMsg, [f32; 3], [f32; 3])>,
+    /// Play area bounds `[width, height]` in meters when known.
+    pub play_area_bounds: Option<[f32; 2]>,
+    /// Headset worn/present state (`XR_EXT_user_presence`).
+    pub user_present: bool,
+    /// Monotonic counter incremented when the headset recenters.
+    pub recenter_epoch: u64,
     pub buttons: Vec<(u64, f32)>,
     /// Elapsed nanoseconds since the compositor fetched the snapshot that produced these poses.
     pub snapshot_age_ns: u64,
@@ -257,6 +304,50 @@ impl<'a> Cursor<'a> {
         })
     }
 
+    fn i32(&mut self) -> io::Result<i32> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn i32_4(&mut self) -> io::Result<[i32; 4]> {
+        Ok([self.i32()?, self.i32()?, self.i32()?, self.i32()?])
+    }
+
+    fn opt_f32_vec(&mut self, max_len: usize) -> io::Result<Option<Vec<f32>>> {
+        if self.u8()? == 0 {
+            return Ok(None);
+        }
+        let len = self.u32()? as usize;
+        if len > max_len || len > self.remaining() / 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid float vec length",
+            ));
+        }
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.f32()?);
+        }
+        Ok(Some(out))
+    }
+
+    fn opt_pose_vec(&mut self, max_len: usize) -> io::Result<Option<Vec<PoseMsg>>> {
+        if self.u8()? == 0 {
+            return Ok(None);
+        }
+        let len = self.u32()? as usize;
+        if len > max_len || len > self.remaining() / 29 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid pose vec length",
+            ));
+        }
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.pose()?);
+        }
+        Ok(Some(out))
+    }
+
     fn opt_skeleton(&mut self) -> io::Result<Option<[PoseMsg; 26]>> {
         if self.u8()? == 0 {
             return Ok(None);
@@ -295,6 +386,38 @@ fn push_fov(out: &mut Vec<u8>, fov: [f32; 4]) {
         push_f32(out, value);
     }
 }
+fn push_i32(out: &mut Vec<u8>, value: i32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+fn push_i32_4(out: &mut Vec<u8>, values: [i32; 4]) {
+    for v in values {
+        push_i32(out, v);
+    }
+}
+fn push_opt_f32_vec(out: &mut Vec<u8>, values: Option<&[f32]>) {
+    match values {
+        Some(slice) => {
+            out.push(1);
+            push_u32(out, slice.len() as u32);
+            for &v in slice {
+                push_f32(out, v);
+            }
+        }
+        None => out.push(0),
+    }
+}
+fn push_opt_pose_vec(out: &mut Vec<u8>, values: Option<&[PoseMsg]>) {
+    match values {
+        Some(slice) => {
+            out.push(1);
+            push_u32(out, slice.len() as u32);
+            for &p in slice {
+                push_pose(out, p);
+            }
+        }
+        None => out.push(0),
+    }
+}
 fn push_opt_skeleton(out: &mut Vec<u8>, skeleton: Option<&[PoseMsg; 26]>) {
     match skeleton {
         Some(joints) => {
@@ -318,13 +441,16 @@ pub fn decode_hello(payload: &[u8]) -> io::Result<u32> {
 }
 
 pub fn encode_hello_ack(ack: &HelloAck) -> Vec<u8> {
-    let mut out = Vec::with_capacity(29 + ack.offered_refresh_rates.len() * 4);
+    let mut out = Vec::with_capacity(32 + ack.offered_refresh_rates.len() * 4);
     push_u32(&mut out, ack.version);
     push_u64(&mut out, ack.adapter_luid);
     push_f32(&mut out, ack.refresh_hz);
     push_u32(&mut out, ack.eye_w);
     push_u32(&mut out, ack.eye_h);
     out.push(u8::from(ack.eye_gaze));
+    out.push(u8::from(ack.face_tracking));
+    out.push(u8::from(ack.body_tracking));
+    out.push(u8::from(ack.passthrough));
     push_u32(&mut out, ack.offered_refresh_rates.len() as u32);
     for rate in &ack.offered_refresh_rates {
         push_f32(&mut out, *rate);
@@ -340,6 +466,9 @@ pub fn decode_hello_ack(payload: &[u8]) -> io::Result<HelloAck> {
     let eye_w = cursor.u32()?;
     let eye_h = cursor.u32()?;
     let eye_gaze = cursor.u8()? != 0;
+    let face_tracking = cursor.u8()? != 0;
+    let body_tracking = cursor.u8()? != 0;
+    let passthrough = cursor.u8()? != 0;
     let rate_count = cursor.u32()? as usize;
     if rate_count > 64 || rate_count > cursor.remaining() / 4 {
         return Err(io::Error::new(
@@ -358,6 +487,9 @@ pub fn decode_hello_ack(payload: &[u8]) -> io::Result<HelloAck> {
         eye_w,
         eye_h,
         eye_gaze,
+        face_tracking,
+        body_tracking,
+        passthrough,
         offered_refresh_rates,
     })
 }
@@ -426,11 +558,13 @@ fn decode_eye_views(cursor: &mut Cursor<'_>) -> io::Result<EyeViews> {
 
 pub fn encode_submit_into(submit: &Submit, out: &mut Vec<u8>) {
     out.clear();
-    out.reserve(48 + submit.projections.len() * 96 + submit.quads.len() * 96);
+    out.reserve(64 + submit.projections.len() * 256 + submit.quads.len() * 192);
     push_i64(out, submit.time_ns);
     push_pose(out, submit.pose);
+    push_i32(out, submit.environment_blend_mode);
     push_u32(out, submit.projections.len() as u32);
     for layer in &submit.projections {
+        push_u32(out, layer.z_order);
         push_u64(out, layer.left_handle);
         push_u64(out, layer.right_handle);
         push_u64(out, layer.left_fence_wait);
@@ -441,10 +575,22 @@ pub fn encode_submit_into(submit: &Submit, out: &mut Vec<u8>) {
         push_u32(out, layer.right_slice);
         push_fov(out, layer.left_bounds);
         push_fov(out, layer.right_bounds);
+        push_pose(out, layer.left_pose);
+        push_pose(out, layer.right_pose);
+        push_fov(out, layer.left_fov);
+        push_fov(out, layer.right_fov);
+        push_fov(out, layer.color_scale);
+        push_fov(out, layer.color_bias);
+        push_i32_4(out, layer.blend_factors);
+        push_u64(out, layer.left_depth_handle);
+        push_u64(out, layer.right_depth_handle);
+        push_fov(out, layer.depth_range);
         push_u64(out, layer.layer_flags);
     }
     push_u32(out, submit.quads.len() as u32);
     for quad in &submit.quads {
+        push_u32(out, quad.z_order);
+        out.push(quad.kind);
         push_u64(out, quad.handle);
         push_u64(out, quad.fence_wait);
         push_u64(out, quad.fence_signal);
@@ -452,6 +598,10 @@ pub fn encode_submit_into(submit: &Submit, out: &mut Vec<u8>) {
         push_fov(out, quad.bounds);
         push_pose(out, quad.pose_in_head);
         push_vec2(out, quad.size);
+        push_fov(out, quad.extra);
+        push_fov(out, quad.color_scale);
+        push_fov(out, quad.color_bias);
+        push_i32_4(out, quad.blend_factors);
         out.push(quad.eye_visibility);
         push_u64(out, quad.layer_flags);
     }
@@ -468,6 +618,7 @@ pub fn decode_submit(payload: &[u8]) -> io::Result<Submit> {
     let mut cursor = Cursor::new(payload);
     let time_ns = cursor.i64()?;
     let pose = cursor.pose()?;
+    let environment_blend_mode = cursor.i32()?;
     let proj_count = cursor.u32()? as usize;
     if proj_count > MAX_COMPOSITION_LAYERS {
         return Err(io::Error::new(
@@ -478,6 +629,7 @@ pub fn decode_submit(payload: &[u8]) -> io::Result<Submit> {
     let mut projections = Vec::with_capacity(proj_count);
     for _ in 0..proj_count {
         projections.push(ProjectionLayerMsg {
+            z_order: cursor.u32()?,
             left_handle: cursor.u64()?,
             right_handle: cursor.u64()?,
             left_fence_wait: cursor.u64()?,
@@ -488,6 +640,16 @@ pub fn decode_submit(payload: &[u8]) -> io::Result<Submit> {
             right_slice: cursor.u32()?,
             left_bounds: cursor.fov()?,
             right_bounds: cursor.fov()?,
+            left_pose: cursor.pose()?,
+            right_pose: cursor.pose()?,
+            left_fov: cursor.fov()?,
+            right_fov: cursor.fov()?,
+            color_scale: cursor.fov()?,
+            color_bias: cursor.fov()?,
+            blend_factors: cursor.i32_4()?,
+            left_depth_handle: cursor.u64()?,
+            right_depth_handle: cursor.u64()?,
+            depth_range: cursor.fov()?,
             layer_flags: cursor.u64()?,
         });
     }
@@ -501,6 +663,8 @@ pub fn decode_submit(payload: &[u8]) -> io::Result<Submit> {
     let mut quads = Vec::with_capacity(quad_count);
     for _ in 0..quad_count {
         quads.push(QuadLayerMsg {
+            z_order: cursor.u32()?,
+            kind: cursor.u8()?,
             handle: cursor.u64()?,
             fence_wait: cursor.u64()?,
             fence_signal: cursor.u64()?,
@@ -508,6 +672,10 @@ pub fn decode_submit(payload: &[u8]) -> io::Result<Submit> {
             bounds: cursor.fov()?,
             pose_in_head: cursor.pose()?,
             size: cursor.vec2()?,
+            extra: cursor.fov()?,
+            color_scale: cursor.fov()?,
+            color_bias: cursor.fov()?,
+            blend_factors: cursor.i32_4()?,
             eye_visibility: cursor.u8()?,
             layer_flags: cursor.u64()?,
         });
@@ -515,6 +683,7 @@ pub fn decode_submit(payload: &[u8]) -> io::Result<Submit> {
     Ok(Submit {
         time_ns,
         pose,
+        environment_blend_mode,
         projections,
         quads,
     })
@@ -551,7 +720,7 @@ pub fn decode_handles(payload: &[u8]) -> io::Result<Vec<SharedImageHandle>> {
 
 pub fn encode_controllers_into(msg: &ControllersMsg, out: &mut Vec<u8>) {
     out.clear();
-    out.reserve(256 + 12 * msg.buttons.len());
+    out.reserve(512 + 12 * msg.buttons.len());
     push_pose(out, msg.left);
     push_vec3(out, msg.left_linear_vel);
     push_vec3(out, msg.left_angular_vel);
@@ -567,6 +736,30 @@ pub fn encode_controllers_into(msg: &ControllersMsg, out: &mut Vec<u8>) {
     push_opt_skeleton(out, msg.left_skeleton.as_ref());
     push_opt_skeleton(out, msg.right_skeleton.as_ref());
     push_pose(out, msg.gaze);
+    push_pose(out, msg.eyes_social[0]);
+    push_pose(out, msg.eyes_social[1]);
+    push_opt_f32_vec(out, msg.face_fb.as_deref());
+    push_opt_f32_vec(out, msg.face_arkit52.as_deref());
+    push_opt_f32_vec(out, msg.face_htc_eye.as_deref());
+    push_opt_f32_vec(out, msg.face_htc_lip.as_deref());
+    push_opt_pose_vec(out, msg.body_joints.as_deref());
+    push_f32(out, msg.body_confidence);
+    push_u32(out, msg.trackers.len() as u32);
+    for &(role_id, pose, lin, ang) in &msg.trackers {
+        push_u64(out, role_id);
+        push_pose(out, pose);
+        push_vec3(out, lin);
+        push_vec3(out, ang);
+    }
+    match msg.play_area_bounds {
+        Some(bounds) => {
+            out.push(1);
+            push_vec2(out, bounds);
+        }
+        None => out.push(0),
+    }
+    out.push(u8::from(msg.user_present));
+    push_u64(out, msg.recenter_epoch);
     push_u32(out, msg.buttons.len() as u32);
     for (id, value) in &msg.buttons {
         push_u64(out, *id);
@@ -600,6 +793,36 @@ pub fn decode_controllers(payload: &[u8]) -> io::Result<ControllersMsg> {
     let left_skeleton = cursor.opt_skeleton()?;
     let right_skeleton = cursor.opt_skeleton()?;
     let gaze = cursor.pose()?;
+    let eyes_social = [cursor.pose()?, cursor.pose()?];
+    let face_fb = cursor.opt_f32_vec(128)?;
+    let face_arkit52 = cursor.opt_f32_vec(128)?;
+    let face_htc_eye = cursor.opt_f32_vec(64)?;
+    let face_htc_lip = cursor.opt_f32_vec(64)?;
+    let body_joints = cursor.opt_pose_vec(128)?;
+    let body_confidence = cursor.f32()?;
+    let tracker_count = cursor.u32()? as usize;
+    if tracker_count > 32 || tracker_count > cursor.remaining() / 61 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid tracker count",
+        ));
+    }
+    let mut trackers = Vec::with_capacity(tracker_count);
+    for _ in 0..tracker_count {
+        trackers.push((
+            cursor.u64()?,
+            cursor.pose()?,
+            cursor.vec3()?,
+            cursor.vec3()?,
+        ));
+    }
+    let play_area_bounds = if cursor.u8()? != 0 {
+        Some(cursor.vec2()?)
+    } else {
+        None
+    };
+    let user_present = cursor.u8()? != 0;
+    let recenter_epoch = cursor.u64()?;
     let count = cursor.u32()? as usize;
     if count > cursor.remaining() / 12 {
         return Err(io::ErrorKind::UnexpectedEof.into());
@@ -626,6 +849,17 @@ pub fn decode_controllers(payload: &[u8]) -> io::Result<ControllersMsg> {
         left_skeleton,
         right_skeleton,
         gaze,
+        eyes_social,
+        face_fb,
+        face_arkit52,
+        face_htc_eye,
+        face_htc_lip,
+        body_joints,
+        body_confidence,
+        trackers,
+        play_area_bounds,
+        user_present,
+        recenter_epoch,
         buttons,
         snapshot_age_ns,
         latency_ns,
@@ -671,12 +905,18 @@ mod tests {
             eye_w: 1440,
             eye_h: 1584,
             eye_gaze: true,
+            face_tracking: true,
+            body_tracking: true,
+            passthrough: true,
             offered_refresh_rates: vec![72.0, 90.0],
         };
         let decoded = decode_hello_ack(&encode_hello_ack(&ack)).unwrap();
         assert_eq!(decoded.adapter_luid, ack.adapter_luid);
         assert_eq!(decoded.eye_w, 1440);
         assert!(decoded.eye_gaze);
+        assert!(decoded.face_tracking);
+        assert!(decoded.body_tracking);
+        assert!(decoded.passthrough);
         assert_eq!(decoded.offered_refresh_rates, vec![72.0, 90.0]);
         assert!((decoded.refresh_hz - 90.0).abs() < f32::EPSILON);
     }
@@ -706,6 +946,17 @@ mod tests {
                 pz: -0.5,
                 ..PoseMsg::IDENTITY
             },
+            eyes_social: [PoseMsg::IDENTITY, PoseMsg::INVALID],
+            face_fb: Some(vec![0.5; 70]),
+            face_arkit52: None,
+            face_htc_eye: None,
+            face_htc_lip: None,
+            body_joints: Some(vec![PoseMsg::IDENTITY; 70]),
+            body_confidence: 0.9,
+            trackers: vec![(42, PoseMsg::IDENTITY, [0.0; 3], [0.0; 3])],
+            play_area_bounds: Some([3.0, 2.5]),
+            user_present: true,
+            recenter_epoch: 2,
             buttons: vec![(3, 1.0)],
             snapshot_age_ns: 250_000,
             latency_ns: 38_000_000,
@@ -717,6 +968,11 @@ mod tests {
         assert!(decoded.right_skeleton.is_none());
         assert!(!decoded.gaze.valid);
         assert_eq!(decoded.gaze.pz, -0.5);
+        assert_eq!(decoded.face_fb.as_ref().map(Vec::len), Some(70));
+        assert_eq!(decoded.body_joints.as_ref().map(Vec::len), Some(70));
+        assert_eq!(decoded.play_area_bounds, Some([3.0, 2.5]));
+        assert!(decoded.user_present);
+        assert_eq!(decoded.recenter_epoch, 2);
         assert_eq!(decoded.buttons, msg.buttons);
         assert_eq!(decoded.snapshot_age_ns, 250_000);
         assert_eq!(decoded.latency_ns, 38_000_000);
@@ -772,7 +1028,9 @@ mod tests {
                 qz: 0.0,
                 qw: 1.0,
             },
+            environment_blend_mode: 1,
             projections: vec![ProjectionLayerMsg {
+                z_order: 0,
                 left_handle: 7,
                 right_handle: 8,
                 left_fence_wait: 1,
@@ -783,9 +1041,21 @@ mod tests {
                 right_slice: 1,
                 left_bounds: [0.0, 0.0, 1.0, 1.0],
                 right_bounds: [0.0, 0.0, 0.5, 1.0],
+                left_pose: PoseMsg::IDENTITY,
+                right_pose: PoseMsg::IDENTITY,
+                left_fov: [-0.9, 0.9, 0.95, -0.95],
+                right_fov: [-0.9, 0.9, 0.95, -0.95],
+                color_scale: [1.0; 4],
+                color_bias: [0.0; 4],
+                blend_factors: [-1; 4],
+                left_depth_handle: 0,
+                right_depth_handle: 0,
+                depth_range: [0.0, 1.0, 0.1, 100.0],
                 layer_flags: 2,
             }],
             quads: vec![QuadLayerMsg {
+                z_order: 1,
+                kind: QUAD_KIND_QUAD,
                 handle: 9,
                 fence_wait: 5,
                 fence_signal: 6,
@@ -796,6 +1066,10 @@ mod tests {
                     ..PoseMsg::IDENTITY
                 },
                 size: [1.2, 0.8],
+                extra: [0.0; 4],
+                color_scale: [1.0; 4],
+                color_bias: [0.0; 4],
+                blend_factors: [-1; 4],
                 eye_visibility: 0,
                 layer_flags: 6,
             }],
