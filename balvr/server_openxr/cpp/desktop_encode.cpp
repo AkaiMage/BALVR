@@ -70,7 +70,24 @@ struct DesktopRegion {
 struct MonitorCapture {
     IDXGIOutputDuplication* duplication = nullptr;
     ID3D11Texture2D* copy = nullptr;
-    // Content serial of the picture in `copy`.
+    ComPtr<ID3D11ShaderResourceView> copySrv;
+    ComPtr<ID3D11Texture2D> composited;
+    ComPtr<ID3D11RenderTargetView> compositedRtv;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    // Hardware cursor state from DXGI desktop duplication.
+    bool pointerVisible = false;
+    int32_t pointerX = 0;
+    int32_t pointerY = 0;
+    uint32_t pointerShapeType = 0;
+    uint32_t pointerWidth = 0;
+    uint32_t pointerHeight = 0;
+    std::vector<uint8_t> pointerShapeBuf;
+    ComPtr<ID3D11Texture2D> pointerTex;
+    ComPtr<ID3D11ShaderResourceView> pointerSrv;
+    bool hasComposited = false;
+    // Content serial of the picture returned by `capture_monitor`.
     uint64_t serial = 0;
 };
 
@@ -135,9 +152,19 @@ struct ShaderPassResources {
 };
 using ShaderPassState = std::variant<ShaderPassUninitialized, ShaderPassResources, ShaderPassFailed>;
 
+struct CursorPassResources {
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11RasterizerState> raster;
+    ComPtr<ID3D11Buffer> constants;
+};
+using CursorPassState = std::variant<ShaderPassUninitialized, CursorPassResources, ShaderPassFailed>;
+
 static ShaderPassState g_desktop_blit;
 // The foveation squeeze pass, shared by every foveated stream.
 static ShaderPassState g_desktop_warp;
+// Hardware cursor compositing pass for DXGI desktop duplication.
+static CursorPassState g_desktop_cursor;
 
 // A triangle covering the viewport, uv 0..1 over it, origin top left.
 static const char* FULLSCREEN_VS = R"(
@@ -154,6 +181,7 @@ static const char* FULLSCREEN_VS = R"(
 static void release_desktop_sources() {
     g_desktop_blit = {};
     g_desktop_warp = {};
+    g_desktop_cursor = {};
     g_shared_exports.clear();
     window_capture_shutdown();
     for (auto& entry : g_monitors) {
@@ -217,51 +245,340 @@ static bool open_monitor(uint32_t index, MonitorCapture& slot) {
     return true;
 }
 
-// The monitor's latest picture. Without a new one it is the previous copy, or null before the
-// first frame arrived. `serial` points at a stamp that changes only when the desktop image did.
+struct CursorConstants {
+    int32_t pointerPos[2];
+    uint32_t shapeType;
+    uint32_t padding;
+};
+static_assert(sizeof(CursorConstants) % 16 == 0, "constant buffers are whole registers");
+
+static DXGI_FORMAT non_srgb_view_format(DXGI_FORMAT format) {
+    if (format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    }
+    if (format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
+        return DXGI_FORMAT_B8G8R8X8_UNORM;
+    }
+    if (format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    return format;
+}
+
+static bool ensure_cursor_pass() {
+    if (std::holds_alternative<CursorPassResources>(g_desktop_cursor)) {
+        return true;
+    }
+    if (std::holds_alternative<ShaderPassFailed>(g_desktop_cursor)) {
+        return false;
+    }
+    ID3D11Device* device = g_device->GetDevice();
+    const char* ps_src = R"(
+        Texture2D bgTex : register(t0);
+        Texture2D curTex : register(t1);
+        cbuffer CursorCB : register(b0) {
+            int2 pointerPos;
+            uint shapeType;
+            uint padding;
+        };
+        float4 main(float4 pos : SV_Position) : SV_Target {
+            int2 dstPx = int2(pos.xy);
+            int2 curPx = dstPx - pointerPos;
+            float4 bg = bgTex.Load(int3(dstPx, 0));
+            float4 cur = curTex.Load(int3(curPx, 0));
+            if (shapeType == 1u) {
+                // DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME:
+                // R = xorBit (0 or 1), G = andBit (0 or 1).
+                bool xorBit = cur.r > 0.5;
+                bool andBit = cur.g > 0.5;
+                if (!andBit) {
+                    float c = xorBit ? 1.0 : 0.0;
+                    return float4(c, c, c, 1.0);
+                }
+                if (xorBit) {
+                    return float4(saturate(1.0 - bg.rgb), bg.a);
+                }
+                return bg;
+            }
+            if (shapeType == 4u) {
+                // DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR:
+                // A == 0 => opaque cur.rgb; A != 0 => bg.rgb XOR cur.rgb.
+                if (cur.a < 0.5) {
+                    return float4(cur.rgb, 1.0);
+                }
+                uint3 bgU = uint3(round(saturate(bg.rgb) * 255.0));
+                uint3 curU = uint3(round(saturate(cur.rgb) * 255.0));
+                return float4(float3(bgU ^ curU) / 255.0, bg.a);
+            }
+            // DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR: straight alpha over background.
+            return float4(lerp(bg.rgb, cur.rgb, cur.a), bg.a);
+        }
+    )";
+    CursorPassResources res;
+    ID3DBlob* vs_blob = nullptr;
+    ID3DBlob* ps_blob = nullptr;
+    ID3DBlob* errors = nullptr;
+    if (FAILED(D3DCompile(FULLSCREEN_VS, strlen(FULLSCREEN_VS), nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &vs_blob, &errors))
+        || FAILED(D3DCompile(ps_src, strlen(ps_src), nullptr, nullptr, nullptr, "main", "ps_4_0", 0, 0, &ps_blob, &errors))
+        || FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &res.vs))
+        || FAILED(device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &res.ps))) {
+        g_desktop_cursor = ShaderPassFailed{};
+        if (vs_blob) vs_blob->Release();
+        if (ps_blob) ps_blob->Release();
+        if (errors) errors->Release();
+        return false;
+    }
+    vs_blob->Release();
+    ps_blob->Release();
+    if (errors) errors->Release();
+
+    D3D11_RASTERIZER_DESC raster_desc{};
+    raster_desc.FillMode = D3D11_FILL_SOLID;
+    raster_desc.CullMode = D3D11_CULL_NONE;
+    D3D11_BUFFER_DESC cb_desc{};
+    cb_desc.ByteWidth = sizeof(CursorConstants);
+    cb_desc.Usage = D3D11_USAGE_DYNAMIC;
+    cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(device->CreateRasterizerState(&raster_desc, &res.raster))
+        || FAILED(device->CreateBuffer(&cb_desc, nullptr, &res.constants))) {
+        g_desktop_cursor = ShaderPassFailed{};
+        return false;
+    }
+    g_desktop_cursor = std::move(res);
+    return true;
+}
+
+static bool update_pointer_shape(MonitorCapture& slot, uint32_t bufferSize) {
+    if (bufferSize == 0) {
+        return false;
+    }
+    slot.pointerShapeBuf.resize(bufferSize);
+    UINT required = 0;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO shapeInfo{};
+    HRESULT hr = slot.duplication->GetFramePointerShape(
+        bufferSize, slot.pointerShapeBuf.data(), &required, &shapeInfo
+    );
+    if (FAILED(hr) || shapeInfo.Width == 0 || shapeInfo.Height == 0) {
+        return false;
+    }
+    uint32_t width = shapeInfo.Width;
+    uint32_t height = shapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME
+        ? shapeInfo.Height / 2
+        : shapeInfo.Height;
+    if (height == 0) {
+        return false;
+    }
+
+    std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4, 0);
+    if (shapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+        uint32_t pitch = shapeInfo.Pitch;
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint8_t* andRow = slot.pointerShapeBuf.data() + static_cast<size_t>(y) * pitch;
+            const uint8_t* xorRow = slot.pointerShapeBuf.data() + static_cast<size_t>(y + height) * pitch;
+            uint8_t* dstRow = rgba.data() + static_cast<size_t>(y) * width * 4;
+            for (uint32_t x = 0; x < width; ++x) {
+                uint8_t mask = static_cast<uint8_t>(0x80u >> (x & 7u));
+                bool andBit = (andRow[x >> 3] & mask) != 0;
+                bool xorBit = (xorRow[x >> 3] & mask) != 0;
+                // BGRA layout: B=0, G=andBit, R=xorBit, A=255
+                dstRow[x * 4 + 0] = 0;
+                dstRow[x * 4 + 1] = andBit ? 255 : 0;
+                dstRow[x * 4 + 2] = xorBit ? 255 : 0;
+                dstRow[x * 4 + 3] = 255;
+            }
+        }
+    } else {
+        uint32_t pitch = shapeInfo.Pitch;
+        uint32_t rowBytes = width * 4;
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint8_t* srcRow = slot.pointerShapeBuf.data() + static_cast<size_t>(y) * pitch;
+            uint8_t* dstRow = rgba.data() + static_cast<size_t>(y) * rowBytes;
+            std::memcpy(dstRow, srcRow, rowBytes);
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = width;
+    texDesc.Height = height;
+    texDesc.MipLevels = 1;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = rgba.data();
+    init.SysMemPitch = width * 4;
+
+    ID3D11Device* device = g_device->GetDevice();
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (FAILED(device->CreateTexture2D(&texDesc, &init, &tex)) || !tex) {
+        return false;
+    }
+    if (FAILED(device->CreateShaderResourceView(tex.Get(), nullptr, &srv)) || !srv) {
+        return false;
+    }
+    slot.pointerShapeType = shapeInfo.Type;
+    slot.pointerWidth = width;
+    slot.pointerHeight = height;
+    slot.pointerTex = std::move(tex);
+    slot.pointerSrv = std::move(srv);
+    return true;
+}
+
+static bool composite_monitor_cursor(MonitorCapture& slot) {
+    if (!slot.copy || !slot.composited || !slot.compositedRtv || !slot.copySrv
+        || !slot.pointerVisible || !slot.pointerSrv || !ensure_cursor_pass()) {
+        return false;
+    }
+    ID3D11DeviceContext* context = g_device->GetContext();
+    context->CopySubresourceRegion(slot.composited.Get(), 0, 0, 0, 0, slot.copy, 0, nullptr);
+
+    int32_t clipLeft = slot.pointerX < 0 ? 0 : slot.pointerX;
+    int32_t clipTop = slot.pointerY < 0 ? 0 : slot.pointerY;
+    int32_t clipRight = slot.pointerX + static_cast<int32_t>(slot.pointerWidth);
+    int32_t clipBottom = slot.pointerY + static_cast<int32_t>(slot.pointerHeight);
+    if (clipRight > static_cast<int32_t>(slot.width)) {
+        clipRight = static_cast<int32_t>(slot.width);
+    }
+    if (clipBottom > static_cast<int32_t>(slot.height)) {
+        clipBottom = static_cast<int32_t>(slot.height);
+    }
+    if (clipRight <= clipLeft || clipBottom <= clipTop) {
+        return true;
+    }
+
+    const auto& pass = std::get<CursorPassResources>(g_desktop_cursor);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(pass.constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return false;
+    }
+    CursorConstants cb{};
+    cb.pointerPos[0] = slot.pointerX;
+    cb.pointerPos[1] = slot.pointerY;
+    cb.shapeType = slot.pointerShapeType;
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    context->Unmap(pass.constants.Get(), 0);
+
+    D3D11_VIEWPORT viewport{};
+    viewport.TopLeftX = static_cast<float>(clipLeft);
+    viewport.TopLeftY = static_cast<float>(clipTop);
+    viewport.Width = static_cast<float>(clipRight - clipLeft);
+    viewport.Height = static_cast<float>(clipBottom - clipTop);
+    viewport.MaxDepth = 1.f;
+
+    ID3D11RenderTargetView* rtv = slot.compositedRtv.Get();
+    ID3D11ShaderResourceView* srvs[2] = { slot.copySrv.Get(), slot.pointerSrv.Get() };
+    context->OMSetRenderTargets(1, &rtv, nullptr);
+    context->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+    context->RSSetViewports(1, &viewport);
+    context->RSSetState(pass.raster.Get());
+    context->VSSetShader(pass.vs.Get(), nullptr, 0);
+    context->PSSetShader(pass.ps.Get(), nullptr, 0);
+    context->PSSetShaderResources(0, 2, srvs);
+    context->PSSetConstantBuffers(0, 1, pass.constants.GetAddressOf());
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->Draw(3, 0);
+
+    ID3D11ShaderResourceView* nulls[2] = { nullptr, nullptr };
+    context->PSSetShaderResources(0, 2, nulls);
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    context->OMSetRenderTargets(1, &nullRtv, nullptr);
+    return true;
+}
+
+static ID3D11Texture2D* current_monitor_texture(const MonitorCapture& slot) {
+    if (slot.hasComposited && slot.composited) {
+        return slot.composited.Get();
+    }
+    return slot.copy;
+}
+
+// The monitor's latest picture (with the hardware cursor composited when visible). Without a new
+// one it is the previous copy, or null before the first frame arrived. `serial` points at a stamp
+// that changes whenever the desktop image or visible cursor changed.
 static ID3D11Texture2D* capture_monitor(uint32_t index, const uint64_t** serial) {
     MonitorCapture& slot = g_monitors[index];
     *serial = &slot.serial;
     if (!open_monitor(index, slot)) {
-        return slot.copy;
+        return current_monitor_texture(slot);
     }
     DXGI_OUTDUPL_FRAME_INFO info{};
     IDXGIResource* resource = nullptr;
     HRESULT hr = slot.duplication->AcquireNextFrame(0, &info, &resource);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        return slot.copy;
-    }
-    // Only the pointer moved. The duplicated image has no pointer, so it is the same picture.
-    if (SUCCEEDED(hr) && info.LastPresentTime.QuadPart == 0 && slot.copy) {
-        resource->Release();
-        slot.duplication->ReleaseFrame();
-        return slot.copy;
+        return current_monitor_texture(slot);
     }
     if (FAILED(hr)) {
         slot.duplication->Release();
         slot.duplication = nullptr;
-        return slot.copy;
+        slot.pointerVisible = false;
+        slot.hasComposited = false;
+        return current_monitor_texture(slot);
     }
+
+    bool cursorChanged = false;
+    if (info.LastMouseUpdateTime.QuadPart != 0) {
+        bool nowVisible = info.PointerPosition.Visible != FALSE;
+        int32_t nowX = info.PointerPosition.Position.x;
+        int32_t nowY = info.PointerPosition.Position.y;
+        if (nowVisible != slot.pointerVisible
+            || (nowVisible && (nowX != slot.pointerX || nowY != slot.pointerY))) {
+            cursorChanged = true;
+        }
+        slot.pointerVisible = nowVisible;
+        if (nowVisible) {
+            slot.pointerX = nowX;
+            slot.pointerY = nowY;
+        }
+    }
+    if (info.PointerShapeBufferSize > 0) {
+        if (update_pointer_shape(slot, info.PointerShapeBufferSize) && slot.pointerVisible) {
+            cursorChanged = true;
+        }
+    }
+
+    // Only the pointer moved or changed shape; re-composite onto the clean desktop copy.
+    if (info.LastPresentTime.QuadPart == 0 && slot.copy) {
+        resource->Release();
+        slot.duplication->ReleaseFrame();
+        if (cursorChanged) {
+            slot.hasComposited = slot.pointerVisible && composite_monitor_cursor(slot);
+            slot.serial = next_content_serial();
+        }
+        return current_monitor_texture(slot);
+    }
+
     ID3D11Texture2D* src = nullptr;
     hr = resource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&src);
     resource->Release();
     if (FAILED(hr) || !src) {
         slot.duplication->ReleaseFrame();
-        return slot.copy;
+        return current_monitor_texture(slot);
     }
     D3D11_TEXTURE2D_DESC desc{};
     src->GetDesc(&desc);
-    bool recreate = slot.copy == nullptr;
-    if (slot.copy) {
-        D3D11_TEXTURE2D_DESC have{};
-        slot.copy->GetDesc(&have);
-        recreate = have.Width != desc.Width || have.Height != desc.Height || have.Format != desc.Format;
-    }
+    bool recreate = slot.copy == nullptr
+        || slot.width != desc.Width
+        || slot.height != desc.Height
+        || slot.format != desc.Format;
     if (recreate) {
         if (slot.copy) {
             slot.copy->Release();
             slot.copy = nullptr;
         }
+        slot.copySrv.Reset();
+        slot.composited.Reset();
+        slot.compositedRtv.Reset();
+        slot.hasComposited = false;
+        slot.width = 0;
+        slot.height = 0;
+        slot.format = DXGI_FORMAT_UNKNOWN;
+
         D3D11_TEXTURE2D_DESC copy = desc;
         copy.MiscFlags = 0;
         copy.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -271,17 +588,47 @@ static ID3D11Texture2D* capture_monitor(uint32_t index, const uint64_t** serial)
         copy.ArraySize = 1;
         copy.SampleDesc.Count = 1;
         copy.SampleDesc.Quality = 0;
-        if (FAILED(g_device->GetDevice()->CreateTexture2D(&copy, nullptr, &slot.copy))) {
+        ID3D11Device* device = g_device->GetDevice();
+        if (FAILED(device->CreateTexture2D(&copy, nullptr, &slot.copy))) {
             src->Release();
             slot.duplication->ReleaseFrame();
             return nullptr;
+        }
+        slot.width = desc.Width;
+        slot.height = desc.Height;
+        slot.format = desc.Format;
+
+        DXGI_FORMAT viewFormat = non_srgb_view_format(desc.Format);
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format = viewFormat;
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MostDetailedMip = 0;
+        srvDesc.Texture2D.MipLevels = 1;
+        if (FAILED(device->CreateShaderResourceView(slot.copy, &srvDesc, &slot.copySrv))) {
+            srvDesc.Format = desc.Format;
+            device->CreateShaderResourceView(slot.copy, &srvDesc, &slot.copySrv);
+        }
+
+        D3D11_TEXTURE2D_DESC compDesc = copy;
+        compDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        if (SUCCEEDED(device->CreateTexture2D(&compDesc, nullptr, &slot.composited))
+            && slot.composited) {
+            D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+            rtvDesc.Format = viewFormat;
+            rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            rtvDesc.Texture2D.MipSlice = 0;
+            if (FAILED(device->CreateRenderTargetView(slot.composited.Get(), &rtvDesc, &slot.compositedRtv))) {
+                rtvDesc.Format = desc.Format;
+                device->CreateRenderTargetView(slot.composited.Get(), &rtvDesc, &slot.compositedRtv);
+            }
         }
     }
     g_device->GetContext()->CopySubresourceRegion(slot.copy, 0, 0, 0, 0, src, 0, nullptr);
     src->Release();
     slot.duplication->ReleaseFrame();
+    slot.hasComposited = slot.pointerVisible && composite_monitor_cursor(slot);
     slot.serial = next_content_serial();
-    return slot.copy;
+    return current_monitor_texture(slot);
 }
 
 static ID3D11Texture2D* capture_source(const DesktopRegion& region, const uint64_t** serial) {

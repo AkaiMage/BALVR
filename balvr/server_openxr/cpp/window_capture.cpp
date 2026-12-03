@@ -428,7 +428,7 @@ void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint6
     );
     auto session = pool.CreateCaptureSession(item);
     try {
-        session.IsCursorCaptureEnabled(false);
+        session.IsCursorCaptureEnabled(true);
     } catch (winrt::hresult_error const&) {
     }
     try {
