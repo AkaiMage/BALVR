@@ -31,9 +31,9 @@ use balvr_common::{
 use balvr_graphics::{
     CrtBaker, CrtEffect, CrtTarget, DecodedFrame, DesktopFrameBatcher, DesktopOverlayRenderer,
     DesktopPictureBlitter, DesktopPictureTarget, FoveatedFrame, GpuPassTimer, GraphicsContext,
-    MenuQuad, OverlaySurface, PanelColor, PanelCompositing, PanelEffect, PanelFrameBlend,
-    PanelGeometry, PanelSurface, PanelSwapchainImage, PassthroughRectDraw, PointerRay,
-    QuadMaskParams, QuadPlaneMasker, view_params_for_panel,
+    MenuQuad, OverlaySurface, PanelBackdrop, PanelColor, PanelCompositing, PanelEffect,
+    PanelFrameBlend, PanelGeometry, PanelSurface, PanelSwapchainImage, PassthroughRectDraw,
+    PointerRay, QuadMaskParams, QuadPlaneMasker, view_params_for_panel,
 };
 use balvr_packets::{
     DesktopGaze, DesktopPlayerState, DesktopShowSource, DesktopSourceDetail, DesktopStreamConfig,
@@ -3884,6 +3884,13 @@ impl DesktopStreamContext {
                         ) => vr_panel_geometry,
                         _ => &self.panel_geometry,
                     };
+                    let backdrop = if needs_dark_room_pass {
+                        PanelBackdrop::DarkRoom {
+                            flashlights: flashlight_holes,
+                        }
+                    } else {
+                        PanelBackdrop::Transparent
+                    };
                     rec.draw_panel_eyes(
                         panel_geom,
                         targets,
@@ -3893,8 +3900,7 @@ impl DesktopStreamContext {
                         gaze,
                         &surfaces,
                         panel_pointers,
-                        needs_dark_room_pass,
-                        flashlight_holes,
+                        backdrop,
                         &passthrough_rects,
                     );
                     rec.timer_end(&mut self.gpu_timer, TIMED_PANELS_PASS);

@@ -872,40 +872,85 @@ impl OpenMenu {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PrimaryPanelState {
+struct PanelState {
+    pose: Pose,
+    width: f32,
+    height: f32,
+    /// Viewing distance (m) captured when the panel is placed or moved, so `PanelCurve::Auto`
+    /// stays rigid when leaning in and updates smoothly when repositioning or resizing.
+    auto_distance_m: f32,
+    source: StreamSourceId,
+    /// Grabs may roll the panel. Otherwise its top edge stays level.
+    allow_rotation: bool,
+    look: PanelLook,
+}
+
+enum WorkspacePanels {
     /// First panel has not been placed in front of the head yet.
-    Unplaced,
-    /// First panel is placed and active.
-    Placed,
-    /// Every panel was deleted; the first panel is hidden until placed again.
+    Unplaced {
+        initial_aspect: f32,
+        source: StreamSourceId,
+    },
+    /// First panel is placed and active, with zero or more extra copies.
+    Placed {
+        primary: PanelState,
+        copies: Vec<CopyPanel>,
+    },
+    /// Every panel was deleted; the room is empty until a panel is placed again.
     Emptied,
 }
 
-impl PrimaryPanelState {
-    fn is_placed(self) -> bool {
-        !matches!(self, Self::Unplaced)
+impl WorkspacePanels {
+    fn is_placed(&self) -> bool {
+        matches!(self, Self::Placed { .. })
     }
 
-    fn has_primary(self) -> bool {
-        !matches!(self, Self::Emptied)
+    fn is_unplaced(&self) -> bool {
+        matches!(self, Self::Unplaced { .. })
     }
 
-    fn is_emptied(self) -> bool {
-        matches!(self, Self::Emptied)
+    fn panel(&self, id: u64) -> Option<&PanelState> {
+        let Self::Placed { primary, copies } = self else {
+            return None;
+        };
+        if id == PANEL_ID {
+            Some(primary)
+        } else {
+            copies.iter().find(|copy| copy.id == id).map(|c| &c.state)
+        }
+    }
+
+    fn panel_mut(&mut self, id: u64) -> Option<&mut PanelState> {
+        let Self::Placed { primary, copies } = self else {
+            return None;
+        };
+        if id == PANEL_ID {
+            Some(primary)
+        } else {
+            copies
+                .iter_mut()
+                .find(|copy| copy.id == id)
+                .map(|c| &mut c.state)
+        }
+    }
+
+    fn panel_count(&self) -> usize {
+        match self {
+            Self::Placed { copies, .. } => 1 + copies.len(),
+            Self::Unplaced { .. } | Self::Emptied => 0,
+        }
+    }
+
+    fn copies_slice(&self) -> &[CopyPanel] {
+        match self {
+            Self::Placed { copies, .. } => copies.as_slice(),
+            Self::Unplaced { .. } | Self::Emptied => &[],
+        }
     }
 }
 
 pub struct DesktopPanel {
-    pose: Pose,
-    width: f32,
-    height: f32,
-    /// Viewing distance (m) captured when the primary panel is placed or moved, so `PanelCurve::Auto`
-    /// stays rigid when leaning in and updates smoothly when repositioning or resizing.
-    auto_distance_m: f32,
-    primary_state: PrimaryPanelState,
-    /// Grabs may roll the first picture. Otherwise its top edge stays level.
-    allow_rotation: bool,
+    panels: WorkspacePanels,
     grab: Option<ActiveGrab>,
     /// Trigger was down last poll, per hand, so a click starts on the press.
     trigger_was_down: [bool; 2],
@@ -924,15 +969,9 @@ pub struct DesktopPanel {
     view_fov: Option<Fov>,
     /// Open panel menu state (`None` when closed).
     menu: Option<OpenMenu>,
-    /// Extra pictures of the same desktop. Each one moves on its own.
-    copies: Vec<CopyPanel>,
     next_id: u64,
     /// Aim rays from the latest input poll, left then right. A squeeze uses them to pick a picture.
     aims: [Option<Pose>; 2],
-    /// What the first picture is showing.
-    source: StreamSourceId,
-    /// How the first picture looks.
-    look: PanelLook,
     /// Desktops first, then windows by title.
     sources: Vec<DesktopSourceInfo>,
     /// What each desktop stream holds, from the PC.
@@ -1146,6 +1185,24 @@ impl VideoBarState {
         }
     }
 
+    fn remap_panel_id(&mut self, from: u64, to: u64) {
+        for ray in &mut self.rays {
+            if *ray == Some(from) {
+                *ray = Some(to);
+            }
+        }
+        if let Some((seen, _)) = &mut self.seen
+            && *seen == from
+        {
+            *seen = to;
+        }
+        if let Some((hovered, _)) = &mut self.hover
+            && *hovered == from
+        {
+            *hovered = to;
+        }
+    }
+
     fn is_hovered(&self, panel: u64, part: BarPart) -> bool {
         self.hover == Some((panel, part))
     }
@@ -1153,13 +1210,7 @@ impl VideoBarState {
 
 struct CopyPanel {
     id: u64,
-    pose: Pose,
-    width: f32,
-    height: f32,
-    auto_distance_m: f32,
-    source: StreamSourceId,
-    allow_rotation: bool,
-    look: PanelLook,
+    state: PanelState,
 }
 
 /// What a ray is on in a setting row.
@@ -1257,18 +1308,11 @@ impl DesktopPanel {
         } else {
             1.0
         };
-        let height = HEIGHT_M;
-        let width = (height * aspect).clamp(MIN_WIDTH_M, MAX_WIDTH_M);
         Self {
-            pose: Pose {
-                orientation: Quat::IDENTITY,
-                position: Vec3::new(0.0, 1.6, -DISTANCE_M),
+            panels: WorkspacePanels::Unplaced {
+                initial_aspect: aspect,
+                source: StreamSourceId::Monitor(0),
             },
-            width,
-            height: width / aspect,
-            auto_distance_m: DISTANCE_M,
-            primary_state: PrimaryPanelState::Unplaced,
-            allow_rotation: false,
             grab: None,
             trigger_was_down: [false; 2],
             hands: [HandInteraction::Idle; 2],
@@ -1282,11 +1326,8 @@ impl DesktopPanel {
             gaze: None,
             view_fov: None,
             menu: None,
-            copies: Vec::new(),
             next_id: PANEL_ID + 1,
             aims: [None, None],
-            source: StreamSourceId::Monitor(0),
-            look: PanelLook::default(),
             sources: vec![DesktopSourceInfo {
                 id: StreamSourceId::Monitor(0),
                 name: "Desktop".to_string(),
@@ -1345,144 +1386,124 @@ impl DesktopPanel {
     /// Every picture whose source a desktop stream carries, the original first, each on the
     /// surface the rays hit.
     pub fn panel_pictures(&self) -> Vec<PanelPicture> {
-        let mut panels = Vec::with_capacity(1 + self.copies.len());
-        if self.primary_state.has_primary() {
-            panels.push((
-                PANEL_ID,
-                self.source,
-                self.pose,
-                self.width,
-                self.height,
-                self.auto_distance_m,
-                self.look,
-            ));
-        }
-        for (order, copy) in self.copies.iter().enumerate() {
+        let WorkspacePanels::Placed { primary, copies } = &self.panels else {
+            return Vec::new();
+        };
+        let mut panels = Vec::with_capacity(1 + copies.len());
+        panels.push((PANEL_ID, primary.pose, primary));
+        for (order, copy) in copies.iter().enumerate() {
             // The same shift the ray uses, so the picture and the cursor stay on one surface.
-            let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
-            panels.push((
-                copy.id,
-                copy.source,
-                pose,
-                copy.width,
-                copy.height,
-                copy.auto_distance_m,
-                copy.look,
-            ));
+            let pose = drawn_pose(copy.state.pose, (order + 1) as f32 * SURFACE_BIAS_M);
+            panels.push((copy.id, pose, &copy.state));
         }
         let grabbed = self.grab.and_then(|g| g.target.panel_id());
         panels
             .into_iter()
-            .filter_map(
-                |(id, source, pose, width_m, height_m, auto_distance_m, look)| {
-                    let (stream, uv) = self.stream_region(source)?;
-                    let pose = Pose {
-                        // OpenXR rejects a layer pose whose rotation is not unit length.
-                        orientation: pose.orientation.normalize(),
-                        position: pose.position,
-                    };
-                    let curve = curve_half_angle(self.resolved_curve_deg(
-                        look,
-                        source,
-                        width_m,
-                        height_m,
-                        auto_distance_m,
-                    ));
-                    Some(PanelPicture {
-                        id,
-                        pose,
-                        width_m,
-                        height_m,
-                        stream,
-                        uv: look.stereo.eye_regions(uv),
-                        color: look.color,
-                        effect: look.effect(),
-                        span: long_edge_span(self.head.position, pose, width_m, height_m, curve),
-                        gaze_angle: self
-                            .gaze
-                            .map(|gaze| gaze_angle(gaze, pose, width_m, height_m, curve)),
-                        in_view: self.view_fov.is_none_or(|fov| {
-                            in_view(self.head, fov, pose, width_m, height_m, curve)
-                        }),
-                        curve,
-                        shade: if self.menu_panel_id() == Some(id) {
-                            0.58
-                        } else {
-                            1.0
-                        },
-                        opacity: look.opacity,
-                        pinned: look.pinned,
-                        stationary: look.attachment.is_room() && grabbed != Some(id),
-                    })
-                },
-            )
+            .filter_map(|(id, pose, state)| {
+                let (source, width_m, height_m, auto_distance_m, look) = (
+                    state.source,
+                    state.width,
+                    state.height,
+                    state.auto_distance_m,
+                    state.look,
+                );
+                let (stream, uv) = self.stream_region(source)?;
+                let pose = Pose {
+                    // OpenXR rejects a layer pose whose rotation is not unit length.
+                    orientation: pose.orientation.normalize(),
+                    position: pose.position,
+                };
+                let curve = curve_half_angle(self.resolved_curve_deg(
+                    look,
+                    source,
+                    width_m,
+                    height_m,
+                    auto_distance_m,
+                ));
+                Some(PanelPicture {
+                    id,
+                    pose,
+                    width_m,
+                    height_m,
+                    stream,
+                    uv: look.stereo.eye_regions(uv),
+                    color: look.color,
+                    effect: look.effect(),
+                    span: long_edge_span(self.head.position, pose, width_m, height_m, curve),
+                    gaze_angle: self
+                        .gaze
+                        .map(|gaze| gaze_angle(gaze, pose, width_m, height_m, curve)),
+                    in_view: self
+                        .view_fov
+                        .is_none_or(|fov| in_view(self.head, fov, pose, width_m, height_m, curve)),
+                    curve,
+                    shade: if self.menu_panel_id() == Some(id) {
+                        0.58
+                    } else {
+                        1.0
+                    },
+                    opacity: look.opacity,
+                    pinned: look.pinned,
+                    stationary: look.attachment.is_room() && grabbed != Some(id),
+                })
+            })
             .collect()
     }
 
     /// Returns descriptors for all live panels (primary + copies), including panels whose source
     /// is currently PC-composited (not streamed to the headset).
     pub fn all_panel_descriptors(&self) -> Vec<VrPanelDescriptor> {
-        let mut panels = Vec::with_capacity(1 + self.copies.len());
-        if self.primary_state.has_primary() {
-            panels.push((
-                PANEL_ID,
-                self.source,
-                self.pose,
-                self.width,
-                self.height,
-                self.auto_distance_m,
-                self.look,
-            ));
-        }
-        for (order, copy) in self.copies.iter().enumerate() {
-            let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
-            panels.push((
-                copy.id,
-                copy.source,
-                pose,
-                copy.width,
-                copy.height,
-                copy.auto_distance_m,
-                copy.look,
-            ));
+        let WorkspacePanels::Placed { primary, copies } = &self.panels else {
+            return Vec::new();
+        };
+        let mut panels = Vec::with_capacity(1 + copies.len());
+        panels.push((PANEL_ID, primary.pose, primary));
+        for (order, copy) in copies.iter().enumerate() {
+            let pose = drawn_pose(copy.state.pose, (order + 1) as f32 * SURFACE_BIAS_M);
+            panels.push((copy.id, pose, &copy.state));
         }
         let grabbed = self.grab.and_then(|g| g.target.panel_id());
         panels
             .into_iter()
-            .map(
-                |(id, source, pose, width_m, height_m, auto_distance_m, look)| {
-                    let pose = Pose {
-                        orientation: pose.orientation.normalize(),
-                        position: pose.position,
-                    };
-                    let curve = curve_half_angle(self.resolved_curve_deg(
-                        look,
-                        source,
-                        width_m,
-                        height_m,
-                        auto_distance_m,
-                    ));
-                    VrPanelDescriptor {
-                        id,
-                        source,
-                        pose,
-                        width_m,
-                        height_m,
-                        curve,
-                        uv: look.stereo.eye_regions([0.0, 0.0, 1.0, 1.0]),
-                        opacity: look.opacity,
-                        pinned: look.pinned,
-                        in_view: self.view_fov.is_none_or(|fov| {
-                            in_view(self.head, fov, pose, width_m, height_m, curve)
-                        }),
-                        grabbed: grabbed == Some(id),
-                        gaze_angle: self
-                            .gaze
-                            .map(|gaze| gaze_angle(gaze, pose, width_m, height_m, curve)),
-                        stream: self.stream_region(source).map(|(stream, _)| stream),
-                    }
-                },
-            )
+            .map(|(id, pose, state)| {
+                let (source, width_m, height_m, auto_distance_m, look) = (
+                    state.source,
+                    state.width,
+                    state.height,
+                    state.auto_distance_m,
+                    state.look,
+                );
+                let pose = Pose {
+                    orientation: pose.orientation.normalize(),
+                    position: pose.position,
+                };
+                let curve = curve_half_angle(self.resolved_curve_deg(
+                    look,
+                    source,
+                    width_m,
+                    height_m,
+                    auto_distance_m,
+                ));
+                VrPanelDescriptor {
+                    id,
+                    source,
+                    pose,
+                    width_m,
+                    height_m,
+                    curve,
+                    uv: look.stereo.eye_regions([0.0, 0.0, 1.0, 1.0]),
+                    opacity: look.opacity,
+                    pinned: look.pinned,
+                    in_view: self
+                        .view_fov
+                        .is_none_or(|fov| in_view(self.head, fov, pose, width_m, height_m, curve)),
+                    grabbed: grabbed == Some(id),
+                    gaze_angle: self
+                        .gaze
+                        .map(|gaze| gaze_angle(gaze, pose, width_m, height_m, curve)),
+                    stream: self.stream_region(source).map(|(stream, _)| stream),
+                }
+            })
             .collect()
     }
 
@@ -1490,50 +1511,36 @@ impl DesktopPanel {
     /// 270 Hz PC-composited drag updates without allocating a full descriptor list.
     pub fn grabbed_panel_pose(&self) -> Option<(u64, Pose, f32, f32, f32, f32)> {
         let id = self.grab?.target.panel_id()?;
-        if id == PANEL_ID && self.primary_state.has_primary() {
-            let pose = Pose {
-                orientation: self.pose.orientation.normalize(),
-                position: self.pose.position,
-            };
-            return Some((
-                id,
-                pose,
-                self.width,
-                self.height,
-                curve_half_angle(self.resolved_curve_deg(
-                    self.look,
-                    self.source,
-                    self.width,
-                    self.height,
-                    self.auto_distance_m,
-                )),
-                self.look.opacity,
-            ));
-        }
-        for (order, copy) in self.copies.iter().enumerate() {
-            if copy.id == id {
-                let raw = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
-                let pose = Pose {
-                    orientation: raw.orientation.normalize(),
-                    position: raw.position,
-                };
-                return Some((
-                    id,
-                    pose,
-                    copy.width,
-                    copy.height,
-                    curve_half_angle(self.resolved_curve_deg(
-                        copy.look,
-                        copy.source,
-                        copy.width,
-                        copy.height,
-                        copy.auto_distance_m,
-                    )),
-                    copy.look.opacity,
-                ));
-            }
-        }
-        None
+        let WorkspacePanels::Placed { primary, copies } = &self.panels else {
+            return None;
+        };
+        let (raw, state) = if id == PANEL_ID {
+            (primary.pose, primary)
+        } else {
+            let (order, copy) = copies.iter().enumerate().find(|(_, c)| c.id == id)?;
+            (
+                drawn_pose(copy.state.pose, (order + 1) as f32 * SURFACE_BIAS_M),
+                &copy.state,
+            )
+        };
+        let pose = Pose {
+            orientation: raw.orientation.normalize(),
+            position: raw.position,
+        };
+        Some((
+            id,
+            pose,
+            state.width,
+            state.height,
+            curve_half_angle(self.resolved_curve_deg(
+                state.look,
+                state.source,
+                state.width,
+                state.height,
+                state.auto_distance_m,
+            )),
+            state.look.opacity,
+        ))
     }
 
     /// What the PC can capture and which streams carry which sources. The first catalog tells
@@ -1554,31 +1561,48 @@ impl DesktopPanel {
         let known: Vec<StreamSourceId> = self.sources.iter().map(|source| source.id).collect();
         let fallback = self.sources[0].id;
         // A deleted first picture keeps no choice on the PC until it is placed again.
-        if !known.contains(&self.source) {
-            info!(
-                "Desktop panel source {:?} is gone; showing {fallback:?}",
-                self.source
-            );
-            self.source = fallback;
-            if self.primary_state.has_primary() {
-                self.note_source(PANEL_ID);
+        let mut to_note = Vec::with_capacity(self.panels.panel_count().max(1));
+        let mut to_resize = Vec::with_capacity(self.panels.panel_count());
+        match &mut self.panels {
+            WorkspacePanels::Unplaced { source, .. } => {
+                if !known.contains(source) {
+                    info!("Desktop panel source {source:?} is gone; showing {fallback:?}");
+                    *source = fallback;
+                    to_note.push(PANEL_ID);
+                } else if first {
+                    to_note.push(PANEL_ID);
+                }
             }
-        } else if first && self.primary_state.has_primary() {
-            self.note_source(PANEL_ID);
+            WorkspacePanels::Placed { primary, copies } => {
+                if !known.contains(&primary.source) {
+                    info!(
+                        "Desktop panel source {:?} is gone; showing {fallback:?}",
+                        primary.source
+                    );
+                    primary.source = fallback;
+                    to_note.push(PANEL_ID);
+                } else if first {
+                    to_note.push(PANEL_ID);
+                }
+                to_resize.push(PANEL_ID);
+                for copy in copies.iter_mut() {
+                    if !known.contains(&copy.state.source) {
+                        info!(
+                            "Desktop panel {} source {:?} is gone; showing {fallback:?}",
+                            copy.id, copy.state.source
+                        );
+                        copy.state.source = fallback;
+                        to_note.push(copy.id);
+                    } else if first {
+                        to_note.push(copy.id);
+                    }
+                    to_resize.push(copy.id);
+                }
+            }
+            WorkspacePanels::Emptied => {}
         }
-        let copy_ids: Vec<(u64, StreamSourceId)> = self
-            .copies
-            .iter()
-            .map(|copy| (copy.id, copy.source))
-            .collect();
-        for (id, source) in copy_ids {
-            if !known.contains(&source) {
-                info!("Desktop panel {id} source {source:?} is gone; showing {fallback:?}");
-                self.set_panel_source(id, fallback);
-                self.note_source(id);
-            } else if first {
-                self.note_source(id);
-            }
+        for id in to_note {
+            self.note_source(id);
         }
         let max_scroll = self.sources.len().saturating_sub(DROPDOWN_ROWS);
         if let Some(menu) = &mut self.menu
@@ -1586,9 +1610,7 @@ impl DesktopPanel {
         {
             *scroll = (*scroll).min(max_scroll);
         }
-        self.apply_source_aspect(PANEL_ID);
-        let ids: Vec<u64> = self.copies.iter().map(|copy| copy.id).collect();
-        for id in ids {
+        for id in to_resize {
             self.apply_source_aspect(id);
         }
         self.apply_pending_shows();
@@ -1598,11 +1620,14 @@ impl DesktopPanel {
     /// connected desktop streamer or VR overlay sidecar knows all panel sources even when this
     /// workspace was persisted across Desktop <-> VR transitions.
     pub fn resync_panel_selections(&mut self) {
-        if self.primary_state.has_primary() {
-            self.note_source(PANEL_ID);
-        }
-        let copy_ids: Vec<u64> = self.copies.iter().map(|c| c.id).collect();
-        for id in copy_ids {
+        let ids: Vec<u64> = match &self.panels {
+            WorkspacePanels::Unplaced { .. } => vec![PANEL_ID],
+            WorkspacePanels::Placed { copies, .. } => std::iter::once(PANEL_ID)
+                .chain(copies.iter().map(|c| c.id))
+                .collect(),
+            WorkspacePanels::Emptied => Vec::new(),
+        };
+        for id in ids {
             self.note_source(id);
         }
     }
@@ -1651,8 +1676,12 @@ impl DesktopPanel {
     }
 
     pub fn has_pinned_panels(&self) -> bool {
-        (self.primary_state.has_primary() && self.look.pinned)
-            || self.copies.iter().any(|c| c.look.pinned)
+        match &self.panels {
+            WorkspacePanels::Placed { primary, copies } => {
+                primary.look.pinned || copies.iter().any(|c| c.state.look.pinned)
+            }
+            WorkspacePanels::Unplaced { .. } | WorkspacePanels::Emptied => false,
+        }
     }
 
     pub fn head_pose(&self) -> Pose {
@@ -1663,8 +1692,8 @@ impl DesktopPanel {
         self.keyboard.shown()
     }
 
-    /// Spawns a new desktop panel in front of the user's head (or restores the primary panel
-    /// if all panels were deleted).
+    /// Spawns a new desktop panel in front of the user's head (or places the primary panel
+    /// if the workspace is unplaced or emptied).
     pub fn spawn_new_panel(&mut self) {
         let base = upright_in_front(self.head, DISTANCE_M);
         let source = self
@@ -1674,36 +1703,45 @@ impl DesktopPanel {
         let aspect = self.known_source_aspect(source).unwrap_or(16.0 / 9.0);
         let width = (HEIGHT_M * aspect).clamp(MIN_WIDTH_M, MAX_WIDTH_M);
         let height = width / aspect;
-        if self.primary_state.is_emptied() {
-            self.primary_state = PrimaryPanelState::Placed;
-            self.pose = base;
-            self.width = width;
-            self.height = height;
-            self.auto_distance_m = DISTANCE_M;
-            self.source = source;
-            self.allow_rotation = false;
-            self.look = PanelLook::default();
-            self.note_source(PANEL_ID);
-        } else {
-            let id = self.next_id;
-            self.next_id = self.next_id.saturating_add(1);
-            let step = (self.copies.len() + 1) as f32 * DISTANCE_M * DUPLICATE_FORWARD_FRACTION;
-            let pose = drawn_pose(base, step.min(DISTANCE_M - MIN_DISTANCE_M));
-            let auto_distance_m = (self.head.position - pose.position)
-                .length()
-                .clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
-            self.copies.push(CopyPanel {
-                id,
-                pose,
-                width,
-                height,
-                auto_distance_m,
-                source,
-                allow_rotation: false,
-                look: PanelLook::default(),
-            });
-            self.note_source(PANEL_ID);
-            self.note_source(id);
+        match &mut self.panels {
+            WorkspacePanels::Unplaced { .. } | WorkspacePanels::Emptied => {
+                self.panels = WorkspacePanels::Placed {
+                    primary: PanelState {
+                        pose: base,
+                        width,
+                        height,
+                        auto_distance_m: DISTANCE_M,
+                        source,
+                        allow_rotation: false,
+                        look: PanelLook::default(),
+                    },
+                    copies: Vec::new(),
+                };
+                self.note_source(PANEL_ID);
+            }
+            WorkspacePanels::Placed { copies, .. } => {
+                let id = self.next_id;
+                self.next_id = self.next_id.saturating_add(1);
+                let step = (copies.len() + 1) as f32 * DISTANCE_M * DUPLICATE_FORWARD_FRACTION;
+                let pose = drawn_pose(base, step.min(DISTANCE_M - MIN_DISTANCE_M));
+                let auto_distance_m = (self.head.position - pose.position)
+                    .length()
+                    .clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
+                copies.push(CopyPanel {
+                    id,
+                    state: PanelState {
+                        pose,
+                        width,
+                        height,
+                        auto_distance_m,
+                        source,
+                        allow_rotation: false,
+                        look: PanelLook::default(),
+                    },
+                });
+                self.note_source(PANEL_ID);
+                self.note_source(id);
+            }
         }
         info!("Desktop panel spawned from Quick Menu");
     }
@@ -1715,14 +1753,22 @@ impl DesktopPanel {
         self.head = head;
         self.last_hands = hands;
         let grabbed = self.grab.and_then(|g| g.target.panel_id());
-        if self.primary_state.has_primary() && grabbed != Some(PANEL_ID) {
-            self.look.attachment.apply(&mut self.pose, head, hands);
-        }
-        for copy in &mut self.copies {
-            if grabbed == Some(copy.id) {
-                continue;
+        if let WorkspacePanels::Placed { primary, copies } = &mut self.panels {
+            if grabbed != Some(PANEL_ID) {
+                primary
+                    .look
+                    .attachment
+                    .apply(&mut primary.pose, head, hands);
             }
-            copy.look.attachment.apply(&mut copy.pose, head, hands);
+            for copy in copies {
+                if grabbed == Some(copy.id) {
+                    continue;
+                }
+                copy.state
+                    .look
+                    .attachment
+                    .apply(&mut copy.state.pose, head, hands);
+            }
         }
     }
 
@@ -1737,10 +1783,30 @@ impl DesktopPanel {
     ) {
         self.head = head;
         self.last_hands = hands;
-        if self.primary_state == PrimaryPanelState::Unplaced {
-            self.pose = upright_in_front(head, DISTANCE_M);
-            self.auto_distance_m = DISTANCE_M;
-            self.primary_state = PrimaryPanelState::Placed;
+        if let WorkspacePanels::Unplaced {
+            initial_aspect,
+            source,
+        } = self.panels
+        {
+            let aspect = if self.catalog_received {
+                self.known_source_aspect(source).unwrap_or(initial_aspect)
+            } else {
+                initial_aspect
+            };
+            let width = (HEIGHT_M * aspect).clamp(MIN_WIDTH_M, MAX_WIDTH_M);
+            let height = width / aspect;
+            self.panels = WorkspacePanels::Placed {
+                primary: PanelState {
+                    pose: upright_in_front(head, DISTANCE_M),
+                    width,
+                    height,
+                    auto_distance_m: DISTANCE_M,
+                    source,
+                    allow_rotation: false,
+                    look: PanelLook::default(),
+                },
+                copies: Vec::new(),
+            };
             info!(
                 "Desktop panel ready. Squeeze to grab and turn it, thumbstick to move and size it, both hands to scale"
             );
@@ -1868,24 +1934,32 @@ impl DesktopPanel {
             self.close_menu();
             return;
         }
-        match self.primary_state {
-            PrimaryPanelState::Emptied => {
-                self.primary_state = PrimaryPanelState::Unplaced;
+        match self.panels {
+            WorkspacePanels::Emptied => {
+                let source = self
+                    .sources
+                    .first()
+                    .map_or(StreamSourceId::Monitor(0), |s| s.id);
+                let initial_aspect = self.known_source_aspect(source).unwrap_or(16.0 / 9.0);
+                self.panels = WorkspacePanels::Unplaced {
+                    initial_aspect,
+                    source,
+                };
                 self.note_source(PANEL_ID);
             }
-            PrimaryPanelState::Placed => {
+            WorkspacePanels::Placed { .. } => {
                 if let Some(hit) = self.raycast(self.gaze.unwrap_or(self.head)) {
                     self.menu = Some(OpenMenu::new(hit.panel));
                 }
             }
-            PrimaryPanelState::Unplaced => {}
+            WorkspacePanels::Unplaced { .. } => {}
         }
     }
 
     /// The source of the nearest picture under the eye gaze, or under the head direction before
     /// eye tracking has produced a sample.
     pub fn looked_source(&self) -> Option<StreamSourceId> {
-        if !self.primary_state.is_placed() {
+        if !self.panels.is_placed() {
             return None;
         }
         self.raycast(self.gaze.unwrap_or(self.head))
@@ -1908,7 +1982,7 @@ impl DesktopPanel {
     /// or while the sharp fovea still covers that corner) clamps to the nearest edge/corner
     /// instead of dropping to `None` and leaving that corner squeezed at peripheral resolution.
     pub fn gaze_focus(&self) -> Option<DesktopGaze> {
-        if !self.primary_state.is_placed() {
+        if !self.panels.is_placed() {
             return None;
         }
         let gaze = self.gaze?;
@@ -1938,30 +2012,19 @@ impl DesktopPanel {
     /// the first panel is placed.
     pub fn source_needs(&self) -> Vec<SourceNeed> {
         let mut needs: Vec<SourceNeed> = Vec::new();
-        if !self.primary_state.is_placed() {
+        let WorkspacePanels::Placed { primary, copies } = &self.panels else {
             return needs;
-        }
+        };
         let gaze = self.gaze.unwrap_or(self.head);
-        let first = self.primary_state.has_primary().then_some((
-            self.source,
-            self.pose,
-            self.width,
-            self.height,
-            self.auto_distance_m,
-            self.look,
-        ));
-        let copies = self.copies.iter().map(|copy| {
-            (
-                copy.source,
-                copy.pose,
-                copy.width,
-                copy.height,
-                copy.auto_distance_m,
-                copy.look,
-            )
-        });
-        for (source, pose, width, height, auto_distance_m, look) in first.into_iter().chain(copies)
-        {
+        for state in std::iter::once(primary).chain(copies.iter().map(|copy| &copy.state)) {
+            let (source, pose, width, height, auto_distance_m, look) = (
+                state.source,
+                state.pose,
+                state.width,
+                state.height,
+                state.auto_distance_m,
+                state.look,
+            );
             let frame_limit = look.frame_limit;
             let views = look.stereo.views();
             let half = curve_half_angle(self.resolved_curve_deg(
@@ -2475,15 +2538,20 @@ impl DesktopPanel {
         let auto_distance_m = (self.head.position - copy_pose.position)
             .length()
             .clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
-        self.copies.push(CopyPanel {
+        let WorkspacePanels::Placed { copies, .. } = &mut self.panels else {
+            return;
+        };
+        copies.push(CopyPanel {
             id,
-            pose: copy_pose,
-            width: copy_width,
-            height: height * copy_width / width,
-            auto_distance_m,
-            source,
-            allow_rotation,
-            look,
+            state: PanelState {
+                pose: copy_pose,
+                width: copy_width,
+                height: height * copy_width / width,
+                auto_distance_m,
+                source,
+                allow_rotation,
+                look,
+            },
         });
         self.note_source(menu_id);
         self.note_source(id);
@@ -2508,21 +2576,33 @@ impl DesktopPanel {
         self.grab = None;
         self.pending_selects.retain(|select| select.panel != id);
         self.video_bar.on_panel_deleted(id);
+        let WorkspacePanels::Placed { primary, copies } = &mut self.panels else {
+            return;
+        };
         if id != PANEL_ID {
-            self.copies.retain(|copy| copy.id != id);
+            copies.retain(|copy| copy.id != id);
             self.pending_closes.push(id);
-        } else if self.copies.is_empty() {
-            self.primary_state = PrimaryPanelState::Emptied;
+        } else if copies.is_empty() {
+            self.panels = WorkspacePanels::Emptied;
             self.pending_closes.push(PANEL_ID);
         } else {
-            let copy = self.copies.remove(0);
-            self.pose = copy.pose;
-            self.width = copy.width;
-            self.height = copy.height;
-            self.auto_distance_m = copy.auto_distance_m;
-            self.source = copy.source;
-            self.allow_rotation = copy.allow_rotation;
-            self.look = copy.look;
+            let copy = copies.remove(0);
+            *primary = copy.state;
+            for hand in &mut self.hands {
+                match hand {
+                    HandInteraction::DesktopPress { panel, .. }
+                    | HandInteraction::DesktopDrag { panel, .. }
+                        if *panel == copy.id =>
+                    {
+                        *panel = PANEL_ID;
+                    }
+                    HandInteraction::VideoScrub(scrub) if scrub.panel == copy.id => {
+                        scrub.panel = PANEL_ID;
+                    }
+                    _ => {}
+                }
+            }
+            self.video_bar.remap_panel_id(copy.id, PANEL_ID);
             self.pending_selects
                 .retain(|select| select.panel != copy.id);
             self.pending_closes.push(copy.id);
@@ -2533,10 +2613,7 @@ impl DesktopPanel {
     /// Opens a panel for every video in `pending_shows` that the catalog now lists, once the
     /// first panel is placed so `head` is in the room.
     fn apply_pending_shows(&mut self) {
-        if !self.primary_state.is_placed()
-            || !self.catalog_received
-            || self.pending_shows.is_empty()
-        {
+        if self.panels.is_unplaced() || !self.catalog_received || self.pending_shows.is_empty() {
             return;
         }
         let mut ready = Vec::new();
@@ -2560,35 +2637,44 @@ impl DesktopPanel {
             let width = (HEIGHT_M * aspect).clamp(MIN_WIDTH_M, MAX_WIDTH_M);
             let height = width / aspect;
             let base = upright_in_front(self.head, DISTANCE_M);
-            if self.primary_state.is_emptied() {
-                self.primary_state = PrimaryPanelState::Placed;
-                self.pose = base;
-                self.width = width;
-                self.height = height;
-                self.auto_distance_m = DISTANCE_M;
-                self.source = show.source;
-                self.allow_rotation = false;
-                self.look = look;
-                self.note_source(PANEL_ID);
-            } else {
-                let id = self.next_id;
-                self.next_id = self.next_id.saturating_add(1);
-                let step = (self.copies.len() + 1) as f32 * DISTANCE_M * DUPLICATE_FORWARD_FRACTION;
-                let pose = drawn_pose(base, step.min(DISTANCE_M - MIN_DISTANCE_M));
-                let auto_distance_m = (self.head.position - pose.position)
-                    .length()
-                    .clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
-                self.copies.push(CopyPanel {
-                    id,
-                    pose,
-                    width,
-                    height,
-                    auto_distance_m,
-                    source: show.source,
-                    allow_rotation: false,
-                    look,
-                });
-                self.note_source(id);
+            match &mut self.panels {
+                WorkspacePanels::Emptied | WorkspacePanels::Unplaced { .. } => {
+                    self.panels = WorkspacePanels::Placed {
+                        primary: PanelState {
+                            pose: base,
+                            width,
+                            height,
+                            auto_distance_m: DISTANCE_M,
+                            source: show.source,
+                            allow_rotation: false,
+                            look,
+                        },
+                        copies: Vec::new(),
+                    };
+                    self.note_source(PANEL_ID);
+                }
+                WorkspacePanels::Placed { copies, .. } => {
+                    let id = self.next_id;
+                    self.next_id = self.next_id.saturating_add(1);
+                    let step = (copies.len() + 1) as f32 * DISTANCE_M * DUPLICATE_FORWARD_FRACTION;
+                    let pose = drawn_pose(base, step.min(DISTANCE_M - MIN_DISTANCE_M));
+                    let auto_distance_m = (self.head.position - pose.position)
+                        .length()
+                        .clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
+                    copies.push(CopyPanel {
+                        id,
+                        state: PanelState {
+                            pose,
+                            width,
+                            height,
+                            auto_distance_m,
+                            source: show.source,
+                            allow_rotation: false,
+                            look,
+                        },
+                    });
+                    self.note_source(id);
+                }
             }
             info!(
                 "Desktop video panel opened for {:?} ({:?})",
@@ -2625,7 +2711,7 @@ impl DesktopPanel {
     /// Which video panel's control bar is shown when the menu is closed: a scrubbed one, else one
     /// under a ray, else one a ray just left, else one that is paused or ended.
     fn shown_bar_panel(&self) -> Option<u64> {
-        if self.menu_open() || !self.primary_state.is_placed() {
+        if self.menu_open() || !self.panels.is_placed() {
             return None;
         }
         if let Some(id) = self
@@ -2662,7 +2748,7 @@ impl DesktopPanel {
             return Some(id);
         }
         std::iter::once(PANEL_ID)
-            .chain(self.copies.iter().map(|copy| copy.id))
+            .chain(self.panels.copies_slice().iter().map(|copy| copy.id))
             .find(|id| {
                 if !self.is_video_panel(*id) {
                     return false;
@@ -3142,10 +3228,8 @@ impl DesktopPanel {
             return;
         };
         let allow = !self.panel_allows_rotation(id);
-        if id == PANEL_ID {
-            self.allow_rotation = allow;
-        } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
-            copy.allow_rotation = allow;
+        if let Some(panel) = self.panels.panel_mut(id) {
+            panel.allow_rotation = allow;
         }
         self.set_panel_pose(id, self.panel_pose(id));
         info!(
@@ -3191,37 +3275,20 @@ impl DesktopPanel {
     }
 
     fn panel_allows_rotation(&self, id: u64) -> bool {
-        if id == PANEL_ID {
-            self.allow_rotation
-        } else {
-            self.copies
-                .iter()
-                .find(|copy| copy.id == id)
-                .is_some_and(|copy| copy.allow_rotation)
-        }
+        self.panels
+            .panel(id)
+            .is_some_and(|panel| panel.allow_rotation)
     }
 
     fn panel_look(&self, id: u64) -> PanelLook {
-        if id == PANEL_ID {
-            self.look
-        } else {
-            self.copies
-                .iter()
-                .find(|copy| copy.id == id)
-                .map(|copy| copy.look)
-                .unwrap_or_default()
-        }
+        self.panels
+            .panel(id)
+            .map(|panel| panel.look)
+            .unwrap_or_default()
     }
 
     fn panel_look_mut(&mut self, id: u64) -> Option<&mut PanelLook> {
-        if id == PANEL_ID {
-            Some(&mut self.look)
-        } else {
-            self.copies
-                .iter_mut()
-                .find(|copy| copy.id == id)
-                .map(|copy| &mut copy.look)
-        }
+        self.panels.panel_mut(id).map(|panel| &mut panel.look)
     }
 
     /// The look of the panel the menu is open on.
@@ -3428,9 +3495,7 @@ impl DesktopPanel {
 
     fn row_hit(&self, u: f32, v: f32) -> Option<(usize, RowPart)> {
         let rows = self.section_rows(self.menu_subview().section()?);
-        let (_, width, height) = self
-            .menu_geom()
-            .unwrap_or((self.pose, self.width, self.height));
+        let (_, width, height) = self.menu_geom().unwrap_or_else(|| self.fallback_geom());
         let x = (u - 0.5) * width;
         let y = (0.5 - v) * height;
         let (button_width, button_height) = self.button_size();
@@ -3460,9 +3525,7 @@ impl DesktopPanel {
     }
 
     fn button_size(&self) -> (f32, f32) {
-        let (_, width, height) = self
-            .menu_geom()
-            .unwrap_or((self.pose, self.width, self.height));
+        let (_, width, height) = self.menu_geom().unwrap_or_else(|| self.fallback_geom());
         // Keep the complete picker on the picture, including the last source's hit target.
         // Uniform scaling preserves the atlas's text proportions on narrow/short panels.
         let scale = 1.0_f32
@@ -3492,9 +3555,7 @@ impl DesktopPanel {
     }
 
     fn button_index(&self, u: f32, v: f32) -> Option<usize> {
-        let (_, width, height) = self
-            .menu_geom()
-            .unwrap_or((self.pose, self.width, self.height));
+        let (_, width, height) = self.menu_geom().unwrap_or_else(|| self.fallback_geom());
         let x = (u - 0.5) * width;
         let y = (0.5 - v) * height;
         let (button_width, button_height) = self.button_size();
@@ -3523,9 +3584,7 @@ impl DesktopPanel {
     }
 
     fn curve_hit(&self, u: f32, v: f32) -> Option<RowPart> {
-        let (_, width, height) = self
-            .menu_geom()
-            .unwrap_or((self.pose, self.width, self.height));
+        let (_, width, height) = self.menu_geom().unwrap_or_else(|| self.fallback_geom());
         let x = (u - 0.5) * width;
         let y = (0.5 - v) * height;
         let (button_width, button_height) = self.button_size();
@@ -3717,8 +3776,10 @@ impl DesktopPanel {
     }
 
     fn source_aspect(&self, source: StreamSourceId) -> f32 {
-        self.known_source_aspect(source)
-            .unwrap_or(self.width / self.height.max(0.05))
+        self.known_source_aspect(source).unwrap_or_else(|| {
+            let (_, w, h) = self.fallback_geom();
+            w / h.max(0.05)
+        })
     }
 
     /// `source`'s aspect, once the PC has said its size.
@@ -3760,31 +3821,39 @@ impl DesktopPanel {
             .unwrap_or_else(|| "Desktop".to_string())
     }
 
+    fn default_source(&self) -> StreamSourceId {
+        match &self.panels {
+            WorkspacePanels::Unplaced { source, .. } => *source,
+            WorkspacePanels::Placed { primary, .. } => primary.source,
+            WorkspacePanels::Emptied => self
+                .sources
+                .first()
+                .map_or(StreamSourceId::Monitor(0), |s| s.id),
+        }
+    }
+
     fn menu_source_name(&self) -> String {
         let source = self
             .menu_panel_id()
             .map(|id| self.panel_source(id))
-            .unwrap_or(self.source);
+            .unwrap_or_else(|| self.default_source());
         self.source_name(source)
     }
 
     fn panel_source(&self, id: u64) -> StreamSourceId {
-        if id == PANEL_ID {
-            self.source
-        } else {
-            self.copies
-                .iter()
-                .find(|copy| copy.id == id)
-                .map(|copy| copy.source)
-                .unwrap_or(self.source)
-        }
+        self.panels
+            .panel(id)
+            .map(|panel| panel.source)
+            .unwrap_or_else(|| self.default_source())
     }
 
     fn set_panel_source(&mut self, id: u64, source: StreamSourceId) {
-        if id == PANEL_ID {
-            self.source = source;
-        } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
-            copy.source = source;
+        if let Some(panel) = self.panels.panel_mut(id) {
+            panel.source = source;
+        } else if id == PANEL_ID
+            && let WorkspacePanels::Unplaced { source: s, .. } = &mut self.panels
+        {
+            *s = source;
         }
     }
 
@@ -3832,9 +3901,7 @@ impl DesktopPanel {
         if !self.menu_subview().is_dropdown() {
             return None;
         }
-        let (_, width, height) = self
-            .menu_geom()
-            .unwrap_or((self.pose, self.width, self.height));
+        let (_, width, height) = self.menu_geom().unwrap_or_else(|| self.fallback_geom());
         let x = (u - 0.5) * width;
         let y = (0.5 - v) * height;
         let (button_width, button_height) = self.button_size();
@@ -4417,9 +4484,9 @@ impl DesktopPanel {
     }
 
     fn point_on_panel(&self, panel: u64, u: f32, v: f32) -> Vec3 {
-        let (pose, width, height) =
-            self.panel_geom(panel)
-                .unwrap_or((self.pose, self.width, self.height));
+        let (pose, width, height) = self
+            .panel_geom(panel)
+            .unwrap_or_else(|| self.fallback_geom());
         let pose = self.surface_pose(panel, pose);
         surface_point(
             pose,
@@ -4473,24 +4540,24 @@ impl DesktopPanel {
                 best = Some((angle, hit));
             }
         };
-        if self.primary_state.has_primary() {
+        if let WorkspacePanels::Placed { primary, copies } = &self.panels {
             consider(
                 PANEL_ID,
-                self.pose,
-                self.width,
-                self.height,
+                primary.pose,
+                primary.width,
+                primary.height,
                 self.panel_half_angle(PANEL_ID),
             );
-        }
-        for (order, copy) in self.copies.iter().enumerate() {
-            let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
-            consider(
-                copy.id,
-                pose,
-                copy.width,
-                copy.height,
-                self.panel_half_angle(copy.id),
-            );
+            for (order, copy) in copies.iter().enumerate() {
+                let pose = drawn_pose(copy.state.pose, (order + 1) as f32 * SURFACE_BIAS_M);
+                consider(
+                    copy.id,
+                    pose,
+                    copy.state.width,
+                    copy.state.height,
+                    self.panel_half_angle(copy.id),
+                );
+            }
         }
         best.map(|(_, hit)| hit)
     }
@@ -4622,29 +4689,29 @@ impl DesktopPanel {
                 best = Some(hit);
             }
         };
-        if self.primary_state.has_primary()
-            && let Some(hit) = self.raycast_rect(
-                PANEL_ID,
-                self.pose,
-                self.width,
-                self.height,
-                self.panel_half_angle(PANEL_ID),
-                aim,
-            )
-        {
-            consider(hit);
-        }
-        for (order, copy) in self.copies.iter().enumerate() {
-            let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
+        if let WorkspacePanels::Placed { primary, copies } = &self.panels {
             if let Some(hit) = self.raycast_rect(
-                copy.id,
-                pose,
-                copy.width,
-                copy.height,
-                self.panel_half_angle(copy.id),
+                PANEL_ID,
+                primary.pose,
+                primary.width,
+                primary.height,
+                self.panel_half_angle(PANEL_ID),
                 aim,
             ) {
                 consider(hit);
+            }
+            for (order, copy) in copies.iter().enumerate() {
+                let pose = drawn_pose(copy.state.pose, (order + 1) as f32 * SURFACE_BIAS_M);
+                if let Some(hit) = self.raycast_rect(
+                    copy.id,
+                    pose,
+                    copy.state.width,
+                    copy.state.height,
+                    self.panel_half_angle(copy.id),
+                    aim,
+                ) {
+                    consider(hit);
+                }
             }
         }
         best
@@ -4701,25 +4768,16 @@ impl DesktopPanel {
     }
 
     fn panel_curve_deg(&self, id: u64) -> f32 {
-        if id == PANEL_ID {
-            self.resolved_curve_deg(
-                self.look,
-                self.source,
-                self.width,
-                self.height,
-                self.auto_distance_m,
-            )
-        } else if let Some(copy) = self.copies.iter().find(|copy| copy.id == id) {
-            self.resolved_curve_deg(
-                copy.look,
-                copy.source,
-                copy.width,
-                copy.height,
-                copy.auto_distance_m,
-            )
-        } else {
-            0.0
-        }
+        let Some(panel) = self.panels.panel(id) else {
+            return 0.0;
+        };
+        self.resolved_curve_deg(
+            panel.look,
+            panel.source,
+            panel.width,
+            panel.height,
+            panel.auto_distance_m,
+        )
     }
 
     fn panel_half_angle(&self, id: u64) -> f32 {
@@ -4850,21 +4908,45 @@ impl DesktopPanel {
         best
     }
 
+    fn fallback_geom(&self) -> (Pose, f32, f32) {
+        match &self.panels {
+            WorkspacePanels::Placed { primary, .. } => {
+                (primary.pose, primary.width, primary.height)
+            }
+            WorkspacePanels::Unplaced { initial_aspect, .. } => {
+                let width = (HEIGHT_M * initial_aspect).clamp(MIN_WIDTH_M, MAX_WIDTH_M);
+                (
+                    Pose {
+                        orientation: Quat::IDENTITY,
+                        position: Vec3::new(0.0, 1.6, -DISTANCE_M),
+                    },
+                    width,
+                    width / initial_aspect,
+                )
+            }
+            WorkspacePanels::Emptied => {
+                let aspect = 16.0 / 9.0;
+                let width = (HEIGHT_M * aspect).clamp(MIN_WIDTH_M, MAX_WIDTH_M);
+                (
+                    Pose {
+                        orientation: Quat::IDENTITY,
+                        position: Vec3::new(0.0, 1.6, -DISTANCE_M),
+                    },
+                    width,
+                    width / aspect,
+                )
+            }
+        }
+    }
+
     fn menu_geom(&self) -> Option<(Pose, f32, f32)> {
         self.menu_panel_id().and_then(|id| self.panel_geom(id))
     }
 
     fn panel_geom(&self, id: u64) -> Option<(Pose, f32, f32)> {
-        if id == PANEL_ID {
-            self.primary_state
-                .has_primary()
-                .then_some((self.pose, self.width, self.height))
-        } else {
-            self.copies
-                .iter()
-                .find(|copy| copy.id == id)
-                .map(|copy| (copy.pose, copy.width, copy.height))
-        }
+        self.panels
+            .panel(id)
+            .map(|panel| (panel.pose, panel.width, panel.height))
     }
 
     fn grab_pose(&self, target: GrabTarget) -> Pose {
@@ -4898,7 +4980,8 @@ impl DesktopPanel {
             return pose;
         }
         let order = self
-            .copies
+            .panels
+            .copies_slice()
             .iter()
             .position(|copy| copy.id == id)
             .unwrap_or(0);
@@ -4908,13 +4991,16 @@ impl DesktopPanel {
     fn panel_pose(&self, id: u64) -> Pose {
         self.panel_geom(id)
             .map(|(pose, _, _)| pose)
-            .unwrap_or(self.pose)
+            .unwrap_or_else(|| self.fallback_geom().0)
     }
 
     fn panel_size(&self, id: u64) -> (f32, f32) {
         self.panel_geom(id)
             .map(|(_, width, height)| (width, height))
-            .unwrap_or((self.width, self.height))
+            .unwrap_or_else(|| {
+                let (_, w, h) = self.fallback_geom();
+                (w, h)
+            })
     }
 
     fn set_panel_pose(&mut self, id: u64, pose: Pose) {
@@ -4932,12 +5018,9 @@ impl DesktopPanel {
         let auto_distance_m = (self.head.position - pose.position)
             .length()
             .clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
-        if id == PANEL_ID {
-            self.pose = pose;
-            self.auto_distance_m = auto_distance_m;
-        } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
-            copy.pose = pose;
-            copy.auto_distance_m = auto_distance_m;
+        if let Some(panel) = self.panels.panel_mut(id) {
+            panel.pose = pose;
+            panel.auto_distance_m = auto_distance_m;
         }
     }
 
@@ -4949,12 +5032,9 @@ impl DesktopPanel {
     }
 
     fn set_panel_size(&mut self, id: u64, width: f32, height: f32) {
-        if id == PANEL_ID {
-            self.width = width;
-            self.height = height;
-        } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
-            copy.width = width;
-            copy.height = height;
+        if let Some(panel) = self.panels.panel_mut(id) {
+            panel.width = width;
+            panel.height = height;
         }
     }
 
@@ -4970,6 +5050,7 @@ impl DesktopPanel {
         if !holding[0] && !holding[1] {
             return None;
         }
+        let has_copies = !self.panels.copies_slice().is_empty();
         let pointed = [0usize, 1]
             .into_iter()
             .filter(|&hand| holding[hand])
@@ -4978,9 +5059,9 @@ impl DesktopPanel {
         match (pointed.first(), pointed.get(1)) {
             (Some(first), Some(second)) if first == second => Some(*first),
             (Some(_), Some(_)) => None,
-            (Some(_), None) if holding == [true, true] && !self.copies.is_empty() => None,
+            (Some(_), None) if holding == [true, true] && has_copies => None,
             (Some(only), None) => Some(*only),
-            (None, _) if self.copies.is_empty() && self.primary_state.has_primary() => {
+            (None, _) if !has_copies && self.panels.is_placed() => {
                 Some(GrabTarget::Panel(PANEL_ID))
             }
             _ => None,
@@ -5380,6 +5461,34 @@ fn upright_in_front(head: Pose, distance: f32) -> Pose {
 }
 
 #[cfg(test)]
+impl DesktopPanel {
+    fn primary(&self) -> &PanelState {
+        match &self.panels {
+            WorkspacePanels::Placed { primary, .. } => primary,
+            _ => panic!("expected placed primary panel"),
+        }
+    }
+
+    fn primary_mut(&mut self) -> &mut PanelState {
+        match &mut self.panels {
+            WorkspacePanels::Placed { primary, .. } => primary,
+            _ => panic!("expected placed primary panel"),
+        }
+    }
+
+    fn copies(&self) -> &[CopyPanel] {
+        self.panels.copies_slice()
+    }
+
+    fn copies_mut(&mut self) -> &mut Vec<CopyPanel> {
+        match &mut self.panels {
+            WorkspacePanels::Placed { copies, .. } => copies,
+            _ => panic!("expected placed workspace"),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5400,9 +5509,9 @@ mod tests {
             [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
-        assert_eq!(panel.primary_state, PrimaryPanelState::Placed);
-        assert!((panel.pose.position - Vec3::new(0.0, 1.6, -DISTANCE_M)).length() < 1e-4);
-        assert!((panel.width / panel.height - 16.0 / 9.0).abs() < 1e-4);
+        assert!(panel.panels.is_placed());
+        assert!((panel.primary().pose.position - Vec3::new(0.0, 1.6, -DISTANCE_M)).length() < 1e-4);
+        assert!((panel.primary().width / panel.primary().height - 16.0 / 9.0).abs() < 1e-4);
     }
 
     #[test]
@@ -5416,7 +5525,7 @@ mod tests {
             [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
-        let hand = panel.pose;
+        let hand = panel.primary().pose;
         panel.update(
             head,
             [None, Some(hand)],
@@ -5424,8 +5533,8 @@ mod tests {
             [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
-        let start = panel.pose.position;
-        let width = panel.width;
+        let start = panel.primary().pose.position;
+        let width = panel.primary().width;
         let start_distance = (start - head.position).length();
 
         panel.update(
@@ -5435,10 +5544,10 @@ mod tests {
             [Vec2::ZERO, Vec2::Y],
             1.0,
         );
-        let pushed = panel.pose.position - head.position;
+        let pushed = panel.primary().pose.position - head.position;
         assert!(pushed.length() > start_distance + 0.4);
         assert!((pushed.normalize() - (start - head.position).normalize()).length() < 1e-3);
-        assert!((panel.width - width).abs() < 1e-3);
+        assert!((panel.primary().width - width).abs() < 1e-3);
         panel.update(
             head,
             [None, Some(hand)],
@@ -5446,7 +5555,7 @@ mod tests {
             [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
-        assert!((panel.pose.position - (head.position + pushed)).length() < 1e-4);
+        assert!((panel.primary().pose.position - (head.position + pushed)).length() < 1e-4);
 
         let far = pushed.length();
         panel.update(
@@ -5456,9 +5565,9 @@ mod tests {
             [Vec2::ZERO, Vec2::NEG_Y],
             1.0,
         );
-        assert!((panel.pose.position - head.position).length() < far - 0.4);
+        assert!((panel.primary().pose.position - head.position).length() < far - 0.4);
 
-        let before = panel.width;
+        let before = panel.primary().width;
         panel.update(
             head,
             [None, Some(hand)],
@@ -5466,8 +5575,8 @@ mod tests {
             [Vec2::ZERO, Vec2::X],
             1.0,
         );
-        assert!(panel.width > before * 1.3);
-        let grown = panel.width;
+        assert!(panel.primary().width > before * 1.3);
+        let grown = panel.primary().width;
         panel.update(
             head,
             [None, Some(hand)],
@@ -5475,7 +5584,7 @@ mod tests {
             [Vec2::ZERO, Vec2::NEG_X],
             1.0,
         );
-        assert!(panel.width < grown * 0.7);
+        assert!(panel.primary().width < grown * 0.7);
     }
 
     #[test]
@@ -5507,7 +5616,7 @@ mod tests {
                 );
             }
         }
-        let err = (panel.pose.orientation.length() - 1.0).abs();
+        let err = (panel.primary().pose.orientation.length() - 1.0).abs();
         assert!(err < 1e-5, "{err}");
     }
 
@@ -5522,7 +5631,7 @@ mod tests {
             [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
-        let hand = panel.pose;
+        let hand = panel.primary().pose;
         panel.update(
             head,
             [None, Some(hand)],
@@ -5530,7 +5639,7 @@ mod tests {
             [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
-        let width = panel.width;
+        let width = panel.primary().width;
         // Far, then huge, then back in close, then small again. The hand stays where the grab started.
         for _ in 0..40 {
             panel.update(
@@ -5576,17 +5685,17 @@ mod tests {
             0.01,
         );
         assert!(
-            (panel.pose.position - head.position).length()
+            (panel.primary().pose.position - head.position).length()
                 < (hand.position - head.position).length() - 0.2
         );
-        assert!((panel.width - width).abs() < width);
+        assert!((panel.primary().width - width).abs() < width);
 
-        let aim = aim_through(hand.position, panel.pose.position);
+        let aim = aim_through(hand.position, panel.primary().pose.position);
         panel.poll_pointer([None, Some(aim)], [false, false], [false, false]);
         let ray = panel.aim_markers()[1].unwrap();
         assert!(ray.hit);
-        let normal = panel.pose.orientation * Vec3::Z;
-        let depth = (ray.end - panel.pose.position).dot(normal);
+        let normal = panel.primary().pose.orientation * Vec3::Z;
+        let depth = (ray.end - panel.primary().pose.position).dot(normal);
         assert!(depth.abs() < 1e-3, "{depth}");
         let cursor = panel.poll_cursor([None, Some(aim)]).unwrap();
         assert!((cursor.x - 0.5).abs() < 1e-2, "{}", cursor.x);
@@ -5596,7 +5705,7 @@ mod tests {
         panel.poll_pointer([None, Some(hand)], [false, false], [false, false]);
         let ray = panel.aim_markers()[1].unwrap();
         assert!(ray.hit);
-        let depth = (ray.end - panel.pose.position).dot(normal);
+        let depth = (ray.end - panel.primary().pose.position).dot(normal);
         assert!(depth.abs() < 1e-3, "{depth}");
         assert!((ray.origin - ray.end).length() < 1e-4);
         let (x, y) = panel.hit(hand).unwrap();
@@ -5609,7 +5718,7 @@ mod tests {
         panel.poll_pointer([None, Some(down)], [false, false], [false, false]);
         let ray = panel.aim_markers()[1].unwrap();
         assert!(ray.hit);
-        let depth = (ray.end - panel.pose.position).dot(normal);
+        let depth = (ray.end - panel.primary().pose.position).dot(normal);
         assert!(depth.abs() < 1e-3, "{depth}");
         let (x, y) = panel.hit(down).unwrap();
         assert!((x - 0.5).abs() < 1e-2 && (y - 0.5).abs() < 1e-2, "{x} {y}");
@@ -5619,7 +5728,8 @@ mod tests {
     fn pointing_away_from_a_panel_in_front_does_not_hit_the_back_of_the_ray() {
         let panel = placed_panel();
         let aim = Pose {
-            position: panel.pose.position + panel.pose.orientation * Vec3::Z * 0.3,
+            position: panel.primary().pose.position
+                + panel.primary().pose.orientation * Vec3::Z * 0.3,
             orientation: Quat::from_rotation_y(std::f32::consts::PI),
         };
         assert!(panel.hit(aim).is_none());
@@ -5629,13 +5739,13 @@ mod tests {
     fn a_panel_in_front_of_the_controller_wins_over_one_behind_it() {
         let mut panel = placed_panel();
         duplicate(&mut panel);
-        let forward = panel.pose.orientation * Vec3::NEG_Z;
+        let forward = panel.primary().pose.orientation * Vec3::NEG_Z;
         let head = panel.head.position;
-        panel.copies[0].pose.position = head + forward * 0.3;
-        panel.pose.position = head + forward * 2.0;
+        panel.copies_mut()[0].state.pose.position = head + forward * 0.3;
+        panel.primary_mut().pose.position = head + forward * 2.0;
         let aim = Pose {
             position: head + forward * 0.8,
-            orientation: panel.pose.orientation,
+            orientation: panel.primary().pose.orientation,
         };
         assert_eq!(panel.raycast(aim).unwrap().panel, PANEL_ID);
     }
@@ -5643,16 +5753,16 @@ mod tests {
     #[test]
     fn the_ring_sits_on_the_panel_the_ray_hits() {
         let mut panel = placed_panel();
-        let aim = aim_through(panel.head.position, panel.pose.position);
+        let aim = aim_through(panel.head.position, panel.primary().pose.position);
         panel.poll_pointer([None, Some(aim)], [false, false], [false, false]);
         let ray = panel.aim_markers()[1].unwrap();
-        let normal = panel.pose.orientation * Vec3::Z;
-        let depth = (ray.end - panel.pose.position).dot(normal);
+        let normal = panel.primary().pose.orientation * Vec3::Z;
+        let depth = (ray.end - panel.primary().pose.position).dot(normal);
         assert!(depth.abs() < 1e-4, "{depth}");
 
         duplicate(&mut panel);
-        let copy = &panel.copies[0];
-        let drawn = drawn_pose(copy.pose, SURFACE_BIAS_M).position;
+        let copy = &panel.copies()[0];
+        let drawn = drawn_pose(copy.state.pose, SURFACE_BIAS_M).position;
         let aim = aim_through(panel.head.position, drawn);
         panel.poll_pointer([None, Some(aim)], [false, false], [false, false]);
         let ray = panel.aim_markers()[1].unwrap();
@@ -5671,13 +5781,13 @@ mod tests {
         let head = head_looking_forward();
         let idle = [Vec2::ZERO, Vec2::ZERO];
         panel.update(head, [None, None], [false, false], idle, 0.01);
-        let hand = panel.pose;
+        let hand = panel.primary().pose;
         panel.update(head, [None, Some(hand)], [false, true], idle, 0.01);
         let moved = Pose {
             position: hand.position + Vec3::new(0.3, 0.1, 0.0),
             ..hand
         };
-        let gap = |panel: &DesktopPanel| (panel.pose.position - moved.position).length();
+        let gap = |panel: &DesktopPanel| (panel.primary().pose.position - moved.position).length();
         let start = gap(&panel);
         panel.update(head, [None, Some(moved)], [false, true], idle, 1.0 / 72.0);
         let after_frame = gap(&panel);
@@ -5702,8 +5812,8 @@ mod tests {
             [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
-        let center = panel.pose.position;
-        let width = panel.width;
+        let center = panel.primary().pose.position;
+        let width = panel.primary().width;
         let left = Pose {
             position: center + Vec3::new(-0.2, 0.0, 0.0),
             ..Pose::IDENTITY
@@ -5734,8 +5844,12 @@ mod tests {
             [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
-        assert!((panel.width - width * 2.0).abs() < 1e-3, "{}", panel.width);
-        assert!((panel.pose.position - center).length() < 1e-3);
+        assert!(
+            (panel.primary().width - width * 2.0).abs() < 1e-3,
+            "{}",
+            panel.primary().width
+        );
+        assert!((panel.primary().pose.position - center).length() < 1e-3);
     }
 
     fn aim_through(origin: Vec3, target: Vec3) -> Pose {
@@ -5745,11 +5859,26 @@ mod tests {
         }
     }
 
+    fn placed_panel_with_aspect(aspect: f32) -> DesktopPanel {
+        let mut panel = DesktopPanel::new(aspect);
+        panel.update(
+            head_looking_forward(),
+            [None, None],
+            [false, false],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
+        panel
+    }
+
     #[test]
     fn aim_at_the_center_is_the_middle_of_the_picture() {
-        let panel = DesktopPanel::new(16.0 / 9.0);
+        let panel = placed_panel_with_aspect(16.0 / 9.0);
         let hit = panel
-            .hit(aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position))
+            .hit(aim_through(
+                Vec3::new(0.0, 1.6, 0.0),
+                panel.primary().pose.position,
+            ))
             .unwrap();
         assert!((hit.0 - 0.5).abs() < 1e-3, "{}", hit.0);
         assert!((hit.1 - 0.5).abs() < 1e-3, "{}", hit.1);
@@ -5757,14 +5886,15 @@ mod tests {
 
     #[test]
     fn aim_at_the_corners_matches_the_picture() {
-        let mut panel = DesktopPanel::new(16.0 / 9.0);
-        panel.look.curve = PanelCurve::Fixed(0.0);
+        let mut panel = placed_panel_with_aspect(16.0 / 9.0);
+        panel.primary_mut().look.curve = PanelCurve::Fixed(0.0);
         let origin = Vec3::new(0.0, 1.6, 0.2);
-        let right = panel.pose.orientation * Vec3::X;
-        let up = panel.pose.orientation * Vec3::Y;
-        let top_left = panel.pose.position - right * panel.width * 0.5 + up * panel.height * 0.5;
-        let bottom_right =
-            panel.pose.position + right * panel.width * 0.5 - up * panel.height * 0.5;
+        let right = panel.primary().pose.orientation * Vec3::X;
+        let up = panel.primary().pose.orientation * Vec3::Y;
+        let top_left = panel.primary().pose.position - right * panel.primary().width * 0.5
+            + up * panel.primary().height * 0.5;
+        let bottom_right = panel.primary().pose.position + right * panel.primary().width * 0.5
+            - up * panel.primary().height * 0.5;
         let (u, v) = panel.hit(aim_through(origin, top_left)).unwrap();
         assert!(u < 0.02 && v < 0.02, "{u} {v}");
         let (u, v) = panel.hit(aim_through(origin, bottom_right)).unwrap();
@@ -5774,20 +5904,42 @@ mod tests {
     #[test]
     fn a_curved_panel_is_hit_on_the_arc_not_the_flat_edge() {
         let mut panel = placed_panel();
-        panel.look.curve = PanelCurve::Fixed(90.0);
+        panel.primary_mut().look.curve = PanelCurve::Fixed(90.0);
         let half = curve_half_angle(90.0);
-        let origin = panel.pose.position + panel.pose.orientation * Vec3::Z * 1.5;
-        let center = surface_point(panel.pose, panel.width, panel.height, half, 0.0, 0.0);
-        let edge = surface_point(panel.pose, panel.width, panel.height, half, 1.0, 0.0);
-        let flat_edge = surface_point(panel.pose, panel.width, panel.height, 0.0, 1.0, 0.0);
+        let origin =
+            panel.primary().pose.position + panel.primary().pose.orientation * Vec3::Z * 1.5;
+        let center = surface_point(
+            panel.primary().pose,
+            panel.primary().width,
+            panel.primary().height,
+            half,
+            0.0,
+            0.0,
+        );
+        let edge = surface_point(
+            panel.primary().pose,
+            panel.primary().width,
+            panel.primary().height,
+            half,
+            1.0,
+            0.0,
+        );
+        let flat_edge = surface_point(
+            panel.primary().pose,
+            panel.primary().width,
+            panel.primary().height,
+            0.0,
+            1.0,
+            0.0,
+        );
         let (u, v) = panel.hit(aim_through(origin, center)).unwrap();
         assert!((u - 0.5).abs() < 1e-3 && (v - 0.5).abs() < 1e-3, "{u} {v}");
         let (u, _) = panel.hit(aim_through(origin, edge)).unwrap();
         assert!(u > 0.98, "{u}");
         let held = panel.point_on_panel(PANEL_ID, u, 0.5);
-        let forward = panel.pose.orientation * Vec3::Z;
+        let forward = panel.primary().pose.orientation * Vec3::Z;
         assert!(
-            (held - panel.pose.position).dot(forward) > 0.05,
+            (held - panel.primary().pose.position).dot(forward) > 0.05,
             "a held click on the edge sat on the flat plane"
         );
         assert!(panel.hit(aim_through(origin, flat_edge)).is_none());
@@ -5797,13 +5949,13 @@ mod tests {
         let plus = panel.key_x(RowPart::Plus);
         let y = panel.curve_row_y();
         click_menu_at(&mut panel, minus, y);
-        assert_eq!(panel.look.curve, PanelCurve::Fixed(85.0));
+        assert_eq!(panel.primary().look.curve, PanelCurve::Fixed(85.0));
         click_menu_at(&mut panel, plus, y);
-        assert_eq!(panel.look.curve, PanelCurve::Fixed(90.0));
+        assert_eq!(panel.primary().look.curve, PanelCurve::Fixed(90.0));
         assert!((panel.panel_half_angle(PANEL_ID) - half).abs() < 1e-5);
         // Clicking the middle of the Curve row returns to Auto.
         click_menu_at(&mut panel, 0.0, y);
-        assert_eq!(panel.look.curve, PanelCurve::Auto);
+        assert_eq!(panel.primary().look.curve, PanelCurve::Auto);
     }
 
     #[test]
@@ -5851,8 +6003,8 @@ mod tests {
     }
     #[test]
     fn aim_past_the_edge_does_not_hit() {
-        let panel = DesktopPanel::new(1.0);
-        let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
+        let panel = placed_panel();
+        let beside = panel.primary().pose.position + Vec3::new(panel.primary().width, 0.0, 0.0);
         assert!(
             panel
                 .hit(aim_through(Vec3::new(0.0, 1.6, 0.0), beside))
@@ -5862,8 +6014,8 @@ mod tests {
 
     #[test]
     fn trigger_click_follows_the_thumb() {
-        let mut panel = DesktopPanel::new(1.0);
-        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let mut panel = placed_panel();
+        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.primary().pose.position);
         let aims = [None, Some(aim)];
         let press = panel.poll_pointer(aims, [false, true], [false, false]);
         assert_eq!(press.len(), 1);
@@ -5883,8 +6035,8 @@ mod tests {
 
     #[test]
     fn stick_up_scrolls_at_the_hit() {
-        let mut panel = DesktopPanel::new(1.0);
-        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let mut panel = placed_panel();
+        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.primary().pose.position);
         let scroll = panel
             .poll_scroll([None, Some(aim)], [Vec2::ZERO, Vec2::Y], 0.05)
             .unwrap();
@@ -5904,11 +6056,12 @@ mod tests {
 
     #[test]
     fn both_sticks_add_and_the_later_hand_places_the_cursor() {
-        let mut panel = DesktopPanel::new(1.0);
-        let center = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
-        let right = panel.pose.orientation * Vec3::X;
-        let up = panel.pose.orientation * Vec3::Y;
-        let corner = panel.pose.position - right * panel.width * 0.5 + up * panel.height * 0.5;
+        let mut panel = placed_panel();
+        let center = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.primary().pose.position);
+        let right = panel.primary().pose.orientation * Vec3::X;
+        let up = panel.primary().pose.orientation * Vec3::Y;
+        let corner = panel.primary().pose.position - right * panel.primary().width * 0.5
+            + up * panel.primary().height * 0.5;
         let corner_aim = aim_through(Vec3::new(0.0, 1.6, 0.2), corner);
         let one = panel
             .poll_scroll([Some(center), None], [Vec2::Y, Vec2::ZERO], 0.05)
@@ -5923,8 +6076,8 @@ mod tests {
 
     #[test]
     fn a_stick_off_the_picture_does_not_scroll() {
-        let mut panel = DesktopPanel::new(1.0);
-        let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
+        let mut panel = placed_panel();
+        let beside = panel.primary().pose.position + Vec3::new(panel.primary().width, 0.0, 0.0);
         let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), beside);
         assert!(
             panel
@@ -5945,7 +6098,7 @@ mod tests {
             0.01,
         );
         let hand = Pose {
-            position: panel.pose.position + Vec3::new(0.0, 0.0, 0.2),
+            position: panel.primary().pose.position + Vec3::new(0.0, 0.0, 0.2),
             ..Pose::IDENTITY
         };
         panel.update(
@@ -5955,7 +6108,7 @@ mod tests {
             [Vec2::ZERO, Vec2::Y],
             0.01,
         );
-        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.primary().pose.position);
         assert!(
             panel
                 .poll_scroll([None, Some(aim)], [Vec2::ZERO, Vec2::Y], 0.05)
@@ -5970,22 +6123,22 @@ mod tests {
 
     #[test]
     fn one_ray_tracks_the_cursor_and_none_does_not() {
-        let mut panel = DesktopPanel::new(1.0);
-        let center = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let mut panel = placed_panel();
+        let center = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.primary().pose.position);
         let cursor = panel.poll_cursor([None, Some(center)]).unwrap();
         assert!((cursor.x - 0.5).abs() < 1e-3, "{}", cursor.x);
-        let shifted = panel.pose.position + Vec3::X * 0.08;
+        let shifted = panel.primary().pose.position + Vec3::X * 0.08;
         let moved = aim_through(Vec3::new(0.0, 1.6, 0.0), shifted);
         let next = panel.poll_cursor([None, Some(moved)]).unwrap();
         assert!(next.x > cursor.x, "{} {}", next.x, cursor.x);
-        let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
+        let beside = panel.primary().pose.position + Vec3::new(panel.primary().width, 0.0, 0.0);
         let miss = aim_through(Vec3::new(0.0, 1.6, 0.0), beside);
         assert!(panel.poll_cursor([Some(miss), None]).is_none());
     }
 
     #[test]
     fn both_rays_arriving_together_follow_the_right_hand() {
-        let mut panel = DesktopPanel::new(1.0);
+        let mut panel = placed_panel();
         let (left, right) = split_aims(&panel);
         let cursor = panel.poll_cursor([Some(left), Some(right)]).unwrap();
         assert!(cursor.x > 0.7, "{}", cursor.x);
@@ -5993,14 +6146,14 @@ mod tests {
 
     #[test]
     fn the_ray_that_entered_later_owns_the_cursor() {
-        let mut panel = DesktopPanel::new(1.0);
+        let mut panel = placed_panel();
         let (left, right) = split_aims(&panel);
         let first = panel.poll_cursor([Some(left), None]).unwrap();
         assert!((first.x - 0.5).abs() < 1e-3, "{}", first.x);
         let right_entered = panel.poll_cursor([Some(left), Some(right)]).unwrap();
         assert!(right_entered.x > 0.7, "{}", right_entered.x);
 
-        let mut panel = DesktopPanel::new(1.0);
+        let mut panel = placed_panel();
         let (left, right) = split_aims(&panel);
         panel.poll_cursor([None, Some(right)]).unwrap();
         let left_entered = panel.poll_cursor([Some(left), Some(right)]).unwrap();
@@ -6009,7 +6162,7 @@ mod tests {
 
     #[test]
     fn the_hand_that_clicked_last_owns_the_cursor() {
-        let mut panel = DesktopPanel::new(1.0);
+        let mut panel = placed_panel();
         let (left, right) = split_aims(&panel);
         panel.poll_cursor([Some(left), Some(right)]).unwrap();
         panel.poll_pointer([Some(left), Some(right)], [true, false], [false, false]);
@@ -6018,7 +6171,7 @@ mod tests {
         let after_click = panel.poll_cursor([Some(left), Some(right)]).unwrap();
         assert!((after_click.x - 0.5).abs() < 1e-3, "{}", after_click.x);
 
-        let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
+        let beside = panel.primary().pose.position + Vec3::new(panel.primary().width, 0.0, 0.0);
         let miss = aim_through(Vec3::new(0.0, 1.6, 0.0), beside);
         let only_right = panel.poll_cursor([Some(miss), Some(right)]).unwrap();
         assert!(only_right.x > 0.7, "{}", only_right.x);
@@ -6028,9 +6181,9 @@ mod tests {
     }
 
     fn split_aims(panel: &DesktopPanel) -> (Pose, Pose) {
-        let left = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
-        let right_point =
-            panel.pose.position + panel.pose.orientation * Vec3::X * panel.width * 0.25;
+        let left = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.primary().pose.position);
+        let right_point = panel.primary().pose.position
+            + panel.primary().pose.orientation * Vec3::X * panel.primary().width * 0.25;
         let right = aim_through(Vec3::new(0.0, 1.6, 0.0), right_point);
         (left, right)
     }
@@ -6049,12 +6202,15 @@ mod tests {
     #[test]
     fn the_menu_follows_the_eyes_rather_than_the_head() {
         let mut panel = placed_panel();
-        let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
+        let beside = panel.primary().pose.position + Vec3::new(panel.primary().width, 0.0, 0.0);
         panel.set_gaze(Some(aim_through(panel.head.position, beside)));
         panel.toggle_menu();
         assert!(!panel.menu_open());
 
-        panel.set_gaze(Some(aim_through(panel.head.position, panel.pose.position)));
+        panel.set_gaze(Some(aim_through(
+            panel.head.position,
+            panel.primary().pose.position,
+        )));
         panel.toggle_menu();
         assert!(panel.menu_open());
 
@@ -6130,7 +6286,7 @@ mod tests {
     #[test]
     fn opening_the_menu_releases_a_held_click() {
         let mut panel = placed_panel();
-        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.primary().pose.position);
         let press = panel.poll_pointer([Some(aim), None], [true, false], [false, false]);
         assert!(press[0].pressed);
         panel.toggle_menu();
@@ -6152,7 +6308,7 @@ mod tests {
     fn duplicate(panel: &mut DesktopPanel) {
         panel.toggle_menu();
         let y = panel.button_center_y(DUPLICATE_BUTTON);
-        let point = panel.pose.position + panel.pose.orientation * Vec3::Y * y;
+        let point = panel.primary().pose.position + panel.primary().pose.orientation * Vec3::Y * y;
         let aim = aim_through(panel.head.position, point);
         panel.poll_pointer([Some(aim), None], [true, false], [false, false]);
     }
@@ -6162,7 +6318,7 @@ mod tests {
         let mut panel = placed_panel();
         duplicate(&mut panel);
         assert!(!panel.menu_open());
-        assert_eq!(panel.copies.len(), 1);
+        assert_eq!(panel.copies().len(), 1);
         panel.set_streams(DesktopStreams {
             sources: panel.sources.clone(),
             streams: vec![DesktopStreamInfo {
@@ -6175,24 +6331,35 @@ mod tests {
             }],
         });
         assert_eq!(panel.panel_pictures().len(), 2);
-        let copy = &panel.copies[0];
-        let normal = panel.pose.orientation * Vec3::Z;
-        let offset = copy.pose.position - panel.pose.position;
+        let copy = &panel.copies()[0];
+        let normal = panel.primary().pose.orientation * Vec3::Z;
+        let offset = copy.state.pose.position - panel.primary().pose.position;
         let forward = offset.dot(normal);
         assert!(forward > 0.02 && forward < 0.1, "{forward}");
         assert!(
             (offset - normal * forward).length() < 1e-4,
             "stays centered on the original"
         );
-        assert!(copy.pose.orientation.angle_between(panel.pose.orientation) < 1e-4);
-        assert!((copy.width - panel.width * DUPLICATE_SCALE).abs() < 1e-4);
-        assert!((copy.width / copy.height - panel.width / panel.height).abs() < 1e-4);
+        assert!(
+            copy.state
+                .pose
+                .orientation
+                .angle_between(panel.primary().pose.orientation)
+                < 1e-4
+        );
+        assert!((copy.state.width - panel.primary().width * DUPLICATE_SCALE).abs() < 1e-4);
+        assert!(
+            (copy.state.width / copy.state.height - panel.primary().width / panel.primary().height)
+                .abs()
+                < 1e-4
+        );
 
         // The center now picks the copy, and the original's rim still shows around it.
         let head = panel.head.position;
-        let center = aim_through(head, panel.pose.position);
+        let center = aim_through(head, panel.primary().pose.position);
         assert_eq!(panel.raycast(center).unwrap().panel, copy.id);
-        let rim = panel.pose.position + panel.pose.orientation * Vec3::X * panel.width * 0.48;
+        let rim = panel.primary().pose.position
+            + panel.primary().pose.orientation * Vec3::X * panel.primary().width * 0.48;
         assert_eq!(
             panel.raycast(aim_through(head, rim)).unwrap().panel,
             PANEL_ID
@@ -6248,10 +6415,10 @@ mod tests {
     #[test]
     fn a_source_spans_the_angle_of_its_widest_panel() {
         let mut panel = placed_panel();
-        panel.look.curve = PanelCurve::Fixed(0.0);
+        panel.primary_mut().look.curve = PanelCurve::Fixed(0.0);
         duplicate(&mut panel);
-        let distance = (panel.pose.position - panel.head.position).length();
-        let facing = 2.0 * (panel.width * 0.5 / distance).atan();
+        let distance = (panel.primary().pose.position - panel.head.position).length();
+        let facing = 2.0 * (panel.primary().width * 0.5 / distance).atan();
         // The copy is smaller and only a little closer, so the original sets the span.
         let needs = panel.source_needs();
         assert_eq!(needs.len(), 1);
@@ -6265,9 +6432,15 @@ mod tests {
         // Turned 60° away, the same panel spans much less.
         let turned = Pose {
             orientation: Quat::from_rotation_y(60f32.to_radians()),
-            position: panel.pose.position,
+            position: panel.primary().pose.position,
         };
-        let slanted = long_edge_span(panel.head.position, turned, panel.width, panel.height, 0.0);
+        let slanted = long_edge_span(
+            panel.head.position,
+            turned,
+            panel.primary().width,
+            panel.primary().height,
+            0.0,
+        );
         assert!(slanted < facing * 0.6, "{slanted} {facing}");
     }
 
@@ -6318,7 +6491,7 @@ mod tests {
     /// for the easing to settle.
     fn grab_and_move(panel: &mut DesktopPanel, turn: Quat, shift: Vec3) {
         let head = panel.head;
-        let hand = panel.pose;
+        let hand = panel.primary().pose;
         let idle = [Vec2::ZERO, Vec2::ZERO];
         panel.update(head, [None, None], [false, false], idle, 0.01);
         panel.update(head, [None, Some(hand)], [false, true], idle, 0.01);
@@ -6349,36 +6522,40 @@ mod tests {
         // The wrist turn is ignored. Moved up and to the side, the picture tilts and turns to face
         // the head, and its top edge stays level.
         let mut panel = placed_panel();
-        assert!(!panel.allow_rotation);
-        let start = panel.pose;
+        assert!(!panel.primary().allow_rotation);
+        let start = panel.primary().pose;
         grab_and_move(&mut panel, turn, Vec3::new(0.6, 0.5, 0.0));
-        let toward_head = (panel.head.position - panel.pose.position).normalize();
-        let facing = panel.pose.orientation * Vec3::Z;
+        let toward_head = (panel.head.position - panel.primary().pose.position).normalize();
+        let facing = panel.primary().pose.orientation * Vec3::Z;
         assert!(
             (facing - toward_head).length() < 1e-3,
             "{facing} vs {toward_head}"
         );
-        assert!((panel.pose.orientation * Vec3::X).y.abs() < 1e-4);
+        assert!((panel.primary().pose.orientation * Vec3::X).y.abs() < 1e-4);
 
-        panel.pose = start;
+        panel.primary_mut().pose = start;
         click_rotation_checkbox(&mut panel);
-        assert!(panel.allow_rotation);
+        assert!(panel.primary().allow_rotation);
         grab_and_move(&mut panel, turn, Vec3::ZERO);
-        let angle = panel.pose.orientation.angle_between(turn);
+        let angle = panel.primary().pose.orientation.angle_between(turn);
         assert!(angle < 1e-3, "allowed rotation copies the hand: {angle}");
 
         duplicate(&mut panel);
-        assert!(panel.copies[0].allow_rotation);
+        assert!(panel.copies()[0].state.allow_rotation);
         panel.poll_pointer([None, None], [false, false], [false, false]);
         // Move the copy off the original so the original's checkbox is not behind it.
-        panel.copies[0].pose.position += panel.pose.orientation * Vec3::X * panel.width * 1.2;
+        let delta = panel.primary().pose.orientation * Vec3::X * panel.primary().width * 1.2;
+        panel.copies_mut()[0].state.pose.position += delta;
 
-        panel.set_gaze(Some(aim_through(panel.head.position, panel.pose.position)));
+        panel.set_gaze(Some(aim_through(
+            panel.head.position,
+            panel.primary().pose.position,
+        )));
         click_rotation_checkbox(&mut panel);
-        assert!(!panel.allow_rotation);
-        let angle = panel.pose.orientation.angle_between(level);
+        assert!(!panel.primary().allow_rotation);
+        let angle = panel.primary().pose.orientation.angle_between(level);
         assert!(angle < 1e-3, "unchecking levels the panel at once: {angle}");
-        assert!(panel.copies[0].allow_rotation);
+        assert!(panel.copies()[0].state.allow_rotation);
     }
 
     #[test]
@@ -6403,8 +6580,8 @@ mod tests {
                         height: 1080,
                     })
                     .collect();
-                panel.width = width;
-                panel.height = width / aspect;
+                panel.primary_mut().width = width;
+                panel.primary_mut().height = width / aspect;
                 panel.menu = Some(OpenMenu {
                     panel: PANEL_ID,
                     subview: MenuSubview::SourceDropdown {
@@ -6415,13 +6592,14 @@ mod tests {
                     sweep_accum: 0.0,
                 });
                 let (bw, bh) = panel.button_size();
-                assert!(bw < panel.width);
+                assert!(bw < panel.primary().width);
                 for row in 0..DROPDOWN_ROWS {
                     let y = panel.dropdown_row_y(row);
-                    assert!(y.abs() + bh * 0.5 < panel.height * 0.5);
+                    assert!(y.abs() + bh * 0.5 < panel.primary().height * 0.5);
                     let aim = aim_through(
                         panel.head.position,
-                        panel.pose.position + panel.pose.orientation * Vec3::Y * y,
+                        panel.primary().pose.position
+                            + panel.primary().pose.orientation * Vec3::Y * y,
                     );
                     assert!(
                         panel
@@ -6440,14 +6618,15 @@ mod tests {
                 let last = panel.dropdown_row_y(DROPDOWN_ROWS - 1);
                 let aim = aim_through(
                     panel.head.position,
-                    panel.pose.position + panel.pose.orientation * Vec3::Y * last,
+                    panel.primary().pose.position
+                        + panel.primary().pose.orientation * Vec3::Y * last,
                 );
                 assert!(
                     panel
                         .poll_pointer([Some(aim), None], [true, false], [false, false])
                         .is_empty()
                 );
-                assert_eq!(panel.source, StreamSourceId::Monitor(13));
+                assert_eq!(panel.primary().source, StreamSourceId::Monitor(13));
                 assert!(!panel.menu_subview().is_dropdown());
                 assert!(
                     panel
@@ -6464,11 +6643,14 @@ mod tests {
         let mut panel = placed_panel();
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
-        panel.copies[0].pose.position.x += 2.0;
-        panel.set_gaze(Some(aim_through(panel.head.position, panel.pose.position)));
+        panel.copies_mut()[0].state.pose.position.x += 2.0;
+        panel.set_gaze(Some(aim_through(
+            panel.head.position,
+            panel.primary().pose.position,
+        )));
         panel.toggle_menu();
         assert_eq!(panel.menu_panel_id(), Some(PANEL_ID));
-        let aim = aim_through(panel.head.position, panel.copies[0].pose.position);
+        let aim = aim_through(panel.head.position, panel.copies()[0].state.pose.position);
         assert!(
             panel
                 .poll_pointer([Some(aim), None], [true, false], [false, false])
@@ -6483,13 +6665,13 @@ mod tests {
         duplicate(&mut panel);
         panel.set_gaze(Some(aim_through(
             panel.head.position,
-            panel.copies[0].pose.position,
+            panel.copies()[0].state.pose.position,
         )));
         panel.toggle_menu();
-        assert_eq!(panel.menu_panel_id(), Some(panel.copies[0].id));
+        assert_eq!(panel.menu_panel_id(), Some(panel.copies()[0].id));
         let card = &panel.menu_quads()[0];
-        let expected =
-            panel.copies[0].pose.position + panel.copies[0].pose.orientation * Vec3::Z * 0.010;
+        let expected = panel.copies()[0].state.pose.position
+            + panel.copies()[0].state.pose.orientation * Vec3::Z * 0.010;
         assert!((card.center - expected).length() < 1e-3);
         assert!(!card.is_label());
     }
@@ -6524,7 +6706,7 @@ mod tests {
         let y = panel.button_center_y(SOURCE_BUTTON);
         let aim = aim_through(
             panel.head.position,
-            panel.pose.position + panel.pose.orientation * Vec3::Y * y,
+            panel.primary().pose.position + panel.primary().pose.orientation * Vec3::Y * y,
         );
         panel.poll_pointer([Some(aim), None], [true, false], [false, false]);
         assert!(panel.menu_subview().is_dropdown());
@@ -6532,15 +6714,15 @@ mod tests {
         let row_y = panel.dropdown_row_y(1);
         let row_aim = aim_through(
             panel.head.position,
-            panel.pose.position + panel.pose.orientation * Vec3::Y * row_y,
+            panel.primary().pose.position + panel.primary().pose.orientation * Vec3::Y * row_y,
         );
         panel.poll_pointer([Some(row_aim), None], [true, false], [false, false]);
         assert!(!panel.menu_subview().is_dropdown());
-        assert_eq!(panel.source, StreamSourceId::Window(4));
+        assert_eq!(panel.primary().source, StreamSourceId::Window(4));
         assert!(
-            (panel.width / panel.height - 0.5).abs() < 1e-2,
+            (panel.primary().width / panel.primary().height - 0.5).abs() < 1e-2,
             "{}",
-            panel.height
+            panel.primary().height
         );
         assert!(
             panel.take_selections().iter().any(
@@ -6645,9 +6827,9 @@ mod tests {
         panel.toggle_menu();
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
-        let second = panel.copies.last().unwrap().id;
+        let second = panel.copies().last().unwrap().id;
         assert_eq!(panel.panel_look(second), panel.panel_look(PANEL_ID));
-        panel.copies.last_mut().unwrap().pose.position.x -= 2.0;
+        panel.copies_mut().last_mut().unwrap().state.pose.position.x -= 2.0;
 
         open_section_on(&mut panel, PANEL_ID, Section::Picture);
         press_reset(&mut panel);
@@ -6837,8 +7019,8 @@ mod tests {
         panel.set_streams(switching_catalog());
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
-        let copy = panel.copies[0].id;
-        panel.copies[0].pose.position.x += 2.0;
+        let copy = panel.copies()[0].id;
+        panel.copies_mut()[0].state.pose.position.x += 2.0;
         panel.take_selections();
         (panel, copy)
     }
@@ -6847,7 +7029,7 @@ mod tests {
     fn deleting_a_copy_removes_only_that_panel() {
         let (mut panel, copy) = panel_with_copy_aside();
         delete_from_menu(&mut panel, copy);
-        assert!(panel.copies.is_empty());
+        assert!(panel.copies().is_empty());
         assert_eq!(panel.take_closed_panels(), vec![copy]);
         assert!(panel.take_selections().is_empty());
         assert!(panel.panel_geom(PANEL_ID).is_some());
@@ -6859,17 +7041,18 @@ mod tests {
         panel.set_streams(switching_catalog());
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
-        let copy = panel.copies[0].id;
+        let copy = panel.copies()[0].id;
         panel.take_selections();
         // Only the original's edge shows around the copy.
-        let edge = panel.pose.position + panel.pose.orientation * Vec3::X * (panel.width * 0.47);
+        let edge = panel.primary().pose.position
+            + panel.primary().pose.orientation * Vec3::X * (panel.primary().width * 0.47);
         panel.set_gaze(Some(aim_through(panel.head.position, edge)));
         panel.toggle_menu();
         assert_eq!(panel.menu_panel_id(), Some(PANEL_ID));
 
         let y = panel.button_center_y(DELETE_BUTTON);
         click_menu_y(&mut panel, y);
-        assert!(panel.copies.is_empty());
+        assert!(panel.copies().is_empty());
         assert_eq!(panel.take_closed_panels(), vec![copy]);
     }
 
@@ -6881,14 +7064,14 @@ mod tests {
         let (pose, width, height) = panel.panel_geom(copy).unwrap();
 
         delete_from_menu(&mut panel, PANEL_ID);
-        assert!(panel.copies.is_empty());
+        assert!(panel.copies().is_empty());
         let (kept, kept_width, kept_height) = panel.panel_geom(PANEL_ID).unwrap();
         assert_eq!(
             (kept.position, kept.orientation),
             (pose.position, pose.orientation)
         );
         assert_eq!((kept_width, kept_height), (width, height));
-        assert_eq!(panel.source, window);
+        assert_eq!(panel.primary().source, window);
         // The PC drops the copy's id and moves its source to the first picture's.
         assert_eq!(panel.take_closed_panels(), vec![copy]);
         assert_eq!(
@@ -6987,8 +7170,8 @@ mod tests {
             assert_eq!(picture.uv, [expected, expected]);
             assert!((picture.width_m / picture.height_m - aspect).abs() < 1e-3);
         }
-        assert_eq!(pictures[0].width_m, panel.width);
-        assert_same_pose(pictures[0].pose, panel.pose);
+        assert_eq!(pictures[0].width_m, panel.primary().width);
+        assert_same_pose(pictures[0].pose, panel.primary().pose);
     }
 
     fn assert_same_pose(drawn: Pose, expected: Pose) {
@@ -7006,7 +7189,7 @@ mod tests {
         panel.take_selections();
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
-        let copy = panel.copies[0].id;
+        let copy = panel.copies()[0].id;
         panel.take_selections();
         select_from_menu(&mut panel, copy, window);
 
@@ -7037,7 +7220,7 @@ mod tests {
         assert_eq!((pictures[0].stream, pictures[0].uv), (0, [whole, whole]));
         assert_eq!((pictures[1].stream, pictures[1].uv), (1, [whole, whole]));
         // The copy is drawn where its rays hit, a little in front of where it was put.
-        let copy_pose = panel.copies[0].pose;
+        let copy_pose = panel.copies()[0].state.pose;
         assert_same_pose(pictures[1].pose, drawn_pose(copy_pose, SURFACE_BIAS_M));
         assert!((pictures[1].width_m / pictures[1].height_m - 0.8).abs() < 1e-3);
     }
@@ -7082,14 +7265,14 @@ mod tests {
         panel.take_selections();
 
         select_from_menu(&mut panel, PANEL_ID, window);
-        assert_eq!(panel.source, window);
+        assert_eq!(panel.primary().source, window);
         assert_picture_sources(&mut panel, &[(window, 0.8)]);
 
         // Duplicate the selected window, not the catalog's default desktop.
         panel.toggle_menu();
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
-        let copy = panel.copies[0].id;
+        let copy = panel.copies()[0].id;
         assert_eq!(
             panel.take_selections(),
             vec![
@@ -7103,8 +7286,8 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(panel.source, window);
-        assert_eq!(panel.copies[0].source, window);
+        assert_eq!(panel.primary().source, window);
+        assert_eq!(panel.copies()[0].state.source, window);
         assert_picture_sources(&mut panel, &[(window, 0.8), (window, 0.8)]);
     }
 
@@ -7117,7 +7300,7 @@ mod tests {
         panel.take_selections();
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
-        let copy = panel.copies[0].id;
+        let copy = panel.copies()[0].id;
         assert_eq!(
             panel.take_selections(),
             vec![
@@ -7134,8 +7317,8 @@ mod tests {
         assert_picture_sources(&mut panel, &[(desktop, 16.0 / 9.0), (desktop, 16.0 / 9.0)]);
 
         select_from_menu(&mut panel, copy, window);
-        assert_eq!(panel.source, desktop);
-        assert_eq!(panel.copies[0].source, window);
+        assert_eq!(panel.primary().source, desktop);
+        assert_eq!(panel.copies()[0].state.source, window);
         assert_picture_sources(&mut panel, &[(desktop, 16.0 / 9.0), (window, 0.8)]);
 
         // A title, size, or order change must not re-select. That echo was focusing each window.
@@ -7145,13 +7328,13 @@ mod tests {
         refreshed.sources[0].width = 1200;
         panel.set_streams(refreshed);
         assert!(panel.take_selections().is_empty());
-        assert_eq!(panel.source, desktop);
-        assert_eq!(panel.copies[0].source, window);
+        assert_eq!(panel.primary().source, desktop);
+        assert_eq!(panel.copies()[0].state.source, window);
         assert_picture_sources(&mut panel, &[(desktop, 16.0 / 9.0), (window, 1.2)]);
 
         select_from_menu(&mut panel, copy, desktop);
-        assert_eq!(panel.source, desktop);
-        assert_eq!(panel.copies[0].source, desktop);
+        assert_eq!(panel.primary().source, desktop);
+        assert_eq!(panel.copies()[0].state.source, desktop);
         assert_picture_sources(&mut panel, &[(desktop, 16.0 / 9.0), (desktop, 16.0 / 9.0)]);
     }
 
@@ -7159,17 +7342,18 @@ mod tests {
     fn the_closer_copy_wins_when_the_pictures_overlap() {
         let mut panel = placed_panel();
         duplicate(&mut panel);
-        panel.copies[0].pose.position = panel.pose.position + Vec3::Z * 0.15;
-        let aim = aim_through(panel.head.position, panel.pose.position);
-        assert_eq!(panel.raycast(aim).unwrap().panel, panel.copies[0].id);
+        let target = panel.primary().pose.position + Vec3::Z * 0.15;
+        panel.copies_mut()[0].state.pose.position = target;
+        let aim = aim_through(panel.head.position, panel.primary().pose.position);
+        assert_eq!(panel.raycast(aim).unwrap().panel, panel.copies()[0].id);
     }
 
     #[test]
     fn grabbing_a_copy_leaves_the_first_panel_still() {
         let mut panel = placed_panel();
         duplicate(&mut panel);
-        let primary = panel.pose.position;
-        let copy = panel.copies[0].pose;
+        let primary = panel.primary().pose.position;
+        let copy = panel.copies()[0].state.pose;
         let hand = Pose {
             position: copy.position + Vec3::new(0.0, 0.0, 0.4),
             orientation: Quat::IDENTITY,
@@ -7193,17 +7377,20 @@ mod tests {
             [Vec2::ZERO, Vec2::ZERO],
             1.0,
         );
-        assert!((panel.pose.position - primary).length() < 1e-4);
-        assert!((panel.copies[0].pose.position - (copy.position + Vec3::X * 0.25)).length() < 1e-3);
+        assert!((panel.primary().pose.position - primary).length() < 1e-4);
+        assert!(
+            (panel.copies()[0].state.pose.position - (copy.position + Vec3::X * 0.25)).length()
+                < 1e-3
+        );
     }
 
     #[test]
     fn a_squeeze_that_misses_does_not_grab_when_there_are_two_panels() {
         let mut panel = placed_panel();
         duplicate(&mut panel);
-        let primary = panel.pose.position;
-        let copy = panel.copies[0].pose.position;
-        let hand = panel.pose;
+        let primary = panel.primary().pose.position;
+        let copy = panel.copies()[0].state.pose.position;
+        let hand = panel.primary().pose;
         panel.update(
             panel.head,
             [None, Some(hand)],
@@ -7222,8 +7409,8 @@ mod tests {
             [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
-        assert!((panel.pose.position - primary).length() < 1e-4);
-        assert!((panel.copies[0].pose.position - copy).length() < 1e-4);
+        assert!((panel.primary().pose.position - primary).length() < 1e-4);
+        assert!((panel.copies()[0].state.pose.position - copy).length() < 1e-4);
     }
 
     #[test]
@@ -7276,7 +7463,9 @@ mod tests {
         );
 
         // Full side by side: each eye half the region, a 1920x1080 view, pointer in the left.
-        assert!((panel.width / panel.height - 3840.0 / 1080.0 / 2.0).abs() < 1e-3);
+        assert!(
+            (panel.primary().width / panel.primary().height - 3840.0 / 1080.0 / 2.0).abs() < 1e-3
+        );
         let picture = panel.panel_pictures()[0];
         assert_eq!(picture.uv, [[0.0, 0.0, 0.25, 1.0], [0.25, 0.0, 0.5, 1.0]]);
         assert_eq!(panel.source_point(PANEL_ID, 0.5, 0.4), (0.25, 0.4));
@@ -7285,9 +7474,9 @@ mod tests {
         // The panel is narrower but its long edge carries only half the source's width.
         let span = long_edge_span(
             panel.head.position,
-            panel.pose,
-            panel.width,
-            panel.height,
+            panel.primary().pose,
+            panel.primary().width,
+            panel.primary().height,
             panel.panel_half_angle(PANEL_ID),
         );
         assert!(
@@ -7300,7 +7489,7 @@ mod tests {
         // Half top and bottom: the source's aspect, each eye half the region's height.
         press_key(&mut panel, STEREO_ROW, RowPart::Plus);
         assert_eq!(panel.panel_look(PANEL_ID).stereo, StereoMode::HalfTopBottom);
-        assert!((panel.width / panel.height - 3840.0 / 1080.0).abs() < 1e-3);
+        assert!((panel.primary().width / panel.primary().height - 3840.0 / 1080.0).abs() < 1e-3);
         let picture = panel.panel_pictures()[0];
         assert_eq!(picture.uv, [[0.0, 0.0, 0.5, 0.5], [0.0, 0.5, 0.5, 1.0]]);
         assert_eq!(
@@ -7321,13 +7510,15 @@ mod tests {
         press_key(&mut panel, STEREO_ROW, RowPart::Plus);
         press_key(&mut panel, STEREO_ROW, RowPart::Plus);
         assert_eq!(panel.panel_look(PANEL_ID).stereo, StereoMode::FullTopBottom);
-        assert!((panel.width / panel.height - 3840.0 / 1080.0 * 2.0).abs() < 1e-3);
+        assert!(
+            (panel.primary().width / panel.primary().height - 3840.0 / 1080.0 * 2.0).abs() < 1e-3
+        );
 
         // Reset goes back to a flat panel at the source's aspect.
         let reset = panel.section_rows(Section::Picture) - 1;
         press_key(&mut panel, reset, RowPart::Row);
         assert_eq!(panel.panel_look(PANEL_ID).stereo, StereoMode::Flat);
-        assert!((panel.width / panel.height - 3840.0 / 1080.0).abs() < 1e-3);
+        assert!((panel.primary().width / panel.primary().height - 3840.0 / 1080.0).abs() < 1e-3);
         assert_eq!(panel.panel_pictures()[0].uv, [region, region]);
         assert_eq!(
             panel.all_panel_descriptors()[0].uv,
@@ -7411,7 +7602,7 @@ mod tests {
     #[test]
     fn a_squeezed_keyboard_follows_the_hand_leaned_back_toward_the_eyes() {
         let mut panel = placed_panel();
-        let panel_pose = panel.pose;
+        let panel_pose = panel.primary().pose;
         panel.toggle_keyboard();
         let start = panel.keyboard.pose();
         let aim = aim_through_keyboard(&panel);
@@ -7442,15 +7633,16 @@ mod tests {
         );
         let facing = desktop_keyboard::facing(head.position, pose.position);
         assert!(pose.orientation.angle_between(facing) < 1e-3);
-        assert_eq!(panel.pose.position, panel_pose.position);
+        assert_eq!(panel.primary().pose.position, panel_pose.position);
     }
 
     #[test]
     fn a_small_wobble_stays_a_click() {
-        let mut panel = DesktopPanel::new(1.0);
-        let center = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let mut panel = placed_panel();
+        let center = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.primary().pose.position);
         let press = panel.poll_pointer([None, Some(center)], [false, true], [false, false]);
-        let wobble = panel.pose.position + panel.pose.orientation * Vec3::X * (DRAG_SLOP_M * 0.4);
+        let wobble = panel.primary().pose.position
+            + panel.primary().pose.orientation * Vec3::X * (DRAG_SLOP_M * 0.4);
         let drifted = aim_through(Vec3::new(0.0, 1.6, 0.0), wobble);
         assert!(
             panel
@@ -7466,10 +7658,11 @@ mod tests {
 
     #[test]
     fn moving_past_the_slop_drags() {
-        let mut panel = DesktopPanel::new(1.0);
-        let center = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let mut panel = placed_panel();
+        let center = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.primary().pose.position);
         let press = panel.poll_pointer([None, Some(center)], [false, true], [false, false]);
-        let shifted = panel.pose.position + panel.pose.orientation * Vec3::X * (DRAG_SLOP_M * 3.0);
+        let shifted = panel.primary().pose.position
+            + panel.primary().pose.orientation * Vec3::X * (DRAG_SLOP_M * 3.0);
         let dragged = aim_through(Vec3::new(0.0, 1.6, 0.0), shifted);
         let motion = panel.poll_pointer([None, Some(dragged)], [false, true], [false, false]);
         assert_eq!(motion.len(), 1);
@@ -7481,8 +7674,8 @@ mod tests {
 
     #[test]
     fn trigger_off_the_picture_does_not_click() {
-        let mut panel = DesktopPanel::new(1.0);
-        let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
+        let mut panel = placed_panel();
+        let beside = panel.primary().pose.position + Vec3::new(panel.primary().width, 0.0, 0.0);
         let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), beside);
         assert!(
             panel
@@ -7517,7 +7710,7 @@ mod tests {
             layout: DesktopStereoLayout::FullSideBySide,
         });
         // Waits for placement and the catalog.
-        assert!(panel.copies.is_empty());
+        assert!(panel.copies().is_empty());
         panel.update(
             Pose::IDENTITY,
             [None, None],
@@ -7542,16 +7735,19 @@ mod tests {
             ],
             streams: Vec::new(),
         });
-        assert_eq!(panel.copies.len(), 1);
+        assert_eq!(panel.copies().len(), 1);
         let CopyPanel {
             id: copy_id,
-            pose: copy_pose,
-            width: copy_w,
-            height: copy_h,
-            source: copy_src,
-            look: copy_look,
-            ..
-        } = panel.copies[0];
+            state:
+                PanelState {
+                    pose: copy_pose,
+                    width: copy_w,
+                    height: copy_h,
+                    source: copy_src,
+                    look: copy_look,
+                    ..
+                },
+        } = panel.copies()[0];
         assert_eq!(copy_src, video);
         assert_eq!(copy_look.stereo, StereoMode::FullSideBySide);
         // 3840x1080 in FullSideBySide has one 1920x1080 view per eye.
@@ -7627,7 +7823,7 @@ mod tests {
                 command: DesktopPlayerCommand::Close,
             }]
         );
-        assert!(panel.copies.is_empty());
+        assert!(panel.copies().is_empty());
     }
 
     #[test]
@@ -7641,14 +7837,21 @@ mod tests {
                 [Vec2::ZERO; 2],
                 0.01,
             );
-            panel.look.curve = PanelCurve::Fixed(curve_deg);
+            panel.primary_mut().look.curve = PanelCurve::Fixed(curve_deg);
             let half = curve_half_angle(curve_deg);
 
             // Gaze 3 degrees below and outside the bottom-left and bottom-right corners:
             // strict raycast misses, but gaze_focus must still clamp to the corner so foveation
             // moves there instead of leaving the corner stuck at peripheral resolution.
             for (nx, expect_x) in [(-1.0_f32, 0.0_f32), (1.0, 1.0)] {
-                let corner = surface_point(panel.pose, panel.width, panel.height, half, nx, -1.0);
+                let corner = surface_point(
+                    panel.primary().pose,
+                    panel.primary().width,
+                    panel.primary().height,
+                    half,
+                    nx,
+                    -1.0,
+                );
                 let to_corner = corner.normalize();
                 let overshoot = Quat::from_rotation_x(-3.0_f32.to_radians())
                     * Quat::from_rotation_y((-nx * 2.0_f32).to_radians());

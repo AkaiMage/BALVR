@@ -165,7 +165,14 @@ void VkFrameRenderer::SetViewParams(
 }
 
 void VkFrameRenderer::Reset() {
+    std::lock_guard<std::mutex> recordLock(m_recordMutex);
+    ResetLocked();
+}
+
+void VkFrameRenderer::ResetLocked() {
     if (!m_ctx) {
+        m_state = RendererState::Uninitialized;
+        m_pcOverlay.ClearBaseScene();
         return;
     }
     const auto& fn = m_ctx->Fn();
@@ -191,8 +198,7 @@ void VkFrameRenderer::Reset() {
 
     m_ctx->DestroyImage(m_pcOverlay.depthImg);
     m_ctx->DestroyImage(m_pcOverlay.baseVrSceneImg);
-    m_pcOverlay.baseSceneState = BaseSceneState::Empty;
-    m_pcOverlay.hasBaseSceneFast.store(false, std::memory_order_release);
+    m_pcOverlay.ClearBaseScene();
     m_ctx->DestroyImage(m_dummyR32f);
     m_ctx->DestroyImage(m_dummyRg16);
     m_ctx->DestroyImage(m_dummyR16);
@@ -229,7 +235,7 @@ void VkFrameRenderer::Reset() {
     m_pcOverlay.lastFailedHandle.reset();
 #endif
     m_postTopology = PassthroughOutput{};
-    m_initialized = false;
+    m_state = RendererState::Uninitialized;
     {
         std::lock_guard<std::mutex> lock(m_renderedMutex);
         m_renderedMeta.reset();
@@ -237,7 +243,8 @@ void VkFrameRenderer::Reset() {
 }
 
 bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
-    if (m_initialized) {
+    std::lock_guard<std::mutex> recordLock(m_recordMutex);
+    if (m_state == RendererState::Ready) {
         return true;
     }
     try {
@@ -428,7 +435,7 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
         }
         CommitCmdBuffer(initSlot, initVal);
 
-        m_initialized = true;
+        m_state = RendererState::Ready;
         Info(
             "VkFrameRenderer initialized: render %ux%u -> encoded %ux%u (%s, grain=%s, color=%s, ffe=%s)\n",
             m_renderWidth,
@@ -443,7 +450,7 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
         return true;
     } catch (const std::exception& e) {
         Error("VkFrameRenderer::Startup failed: %s\n", e.what());
-        Reset();
+        ResetLocked();
         return false;
     }
 }
@@ -757,11 +764,10 @@ uint64_t VkFrameRenderer::RenderFrame(
     const VkSemaphoreSignal* extraSignals,
     uint32_t extraSignalCount
 ) {
-    if (!m_initialized) {
+    std::lock_guard<std::mutex> recordLock(m_recordMutex);
+    if (m_state != RendererState::Ready) {
         return 0;
     }
-
-    std::lock_guard<std::mutex> recordLock(m_recordMutex);
     const auto& fn = m_ctx->Fn();
     const auto [slot, cmd] = AcquireCmdBuffer();
 
@@ -800,6 +806,16 @@ uint64_t VkFrameRenderer::RenderFrame(
                                 && l0.leftHeight == l0.rightHeight);
         }
     }
+
+    bool recordedBaseSceneSnapshot = false;
+#ifdef _WIN32
+    // Always evict stale PC overlay imports and invalidate the base-scene snapshot when overlays
+    // close, even on the canSkipComposite fast path.
+    SyncAndEvictOverlayCache(pcOverlayMask, pcOverlayCount);
+    if (pcOverlayCount == 0) {
+        m_pcOverlay.ClearBaseScene();
+    }
+#endif
 
     if (canSkipComposite) {
         const auto& layer = layers[0];
@@ -1123,14 +1139,11 @@ uint64_t VkFrameRenderer::RenderFrame(
     // PC-composited VR overlay overflow panels (panels #3..N rendered directly on PC GPU
     // from D3D11 KMT shared textures exported by balvr_desktop_streamer --overlay).
 #ifdef _WIN32
-    SyncAndEvictOverlayCache(pcOverlayMask, pcOverlayCount);
-
     if (pcOverlayCount > 0) {
         // Snapshot the clean pre-panel VR game scene so CEncoder::Run() can independently
         // re-composite fresh 90 Hz PC overlay panel poses + captures if the VR game drops below
         // display refresh rate.
-        const bool baseFirstUse = (m_pcOverlay.baseVrSceneImg.image == VK_NULL_HANDLE);
-        if (baseFirstUse) {
+        if (m_pcOverlay.baseVrSceneImg.image == VK_NULL_HANDLE) {
             const VkFormat workFmt
                 = m_enableHdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
             const VkFormat workSampleFmt
@@ -1143,34 +1156,24 @@ uint64_t VkFrameRenderer::RenderFrame(
                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
             );
         }
-        VkImageMemoryBarrier2 snapPre[2]{};
-        snapPre[0] = {
-            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            nullptr,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COPY_BIT,
-            VK_ACCESS_2_TRANSFER_READ_BIT,
-            VK_IMAGE_LAYOUT_GENERAL,
-            VK_IMAGE_LAYOUT_GENERAL,
-            VK_QUEUE_FAMILY_IGNORED,
-            VK_QUEUE_FAMILY_IGNORED,
-            m_composedImg.image,
-            { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-        };
-        snapPre[1] = {
-            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            nullptr,
-            baseFirstUse ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_COPY_BIT,
-            baseFirstUse ? VkAccessFlags2(0) : VK_ACCESS_2_TRANSFER_READ_BIT,
-            VK_PIPELINE_STAGE_2_COPY_BIT,
-            VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            baseFirstUse ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
-            VK_IMAGE_LAYOUT_GENERAL,
-            VK_QUEUE_FAMILY_IGNORED,
-            VK_QUEUE_FAMILY_IGNORED,
-            m_pcOverlay.baseVrSceneImg.image,
-            { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+        const bool baseFirstUse = (m_pcOverlay.baseVrSceneImg.layout == VK_IMAGE_LAYOUT_UNDEFINED);
+        VkImageMemoryBarrier2 snapPre[2]{
+            MakeImageBarrier(
+                m_composedImg,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_READ_BIT
+            ),
+            MakeImageBarrier(
+                m_pcOverlay.baseVrSceneImg,
+                VK_IMAGE_LAYOUT_GENERAL,
+                baseFirstUse ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_COPY_BIT,
+                baseFirstUse ? VkAccessFlags2(0) : VK_ACCESS_2_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT
+            ),
         };
         VkDependencyInfo snapPreDep{};
         snapPreDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -1192,33 +1195,23 @@ uint64_t VkFrameRenderer::RenderFrame(
             &snapCopy
         );
 
-        VkImageMemoryBarrier2 snapPost{
-            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            nullptr,
+        VkImageMemoryBarrier2 snapPost = MakeImageBarrier(
+            m_composedImg,
+            VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_2_COPY_BIT,
             VK_ACCESS_2_TRANSFER_READ_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_IMAGE_LAYOUT_GENERAL,
-            VK_IMAGE_LAYOUT_GENERAL,
-            VK_QUEUE_FAMILY_IGNORED,
-            VK_QUEUE_FAMILY_IGNORED,
-            m_composedImg.image,
-            { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-        };
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+        );
         VkDependencyInfo snapPostDep{};
         snapPostDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
         snapPostDep.imageMemoryBarrierCount = 1;
         snapPostDep.pImageMemoryBarriers = &snapPost;
         fn.cmdPipelineBarrier2(cmd, &snapPostDep);
-        m_pcOverlay.baseSceneState = BaseSceneState::Valid;
-        m_pcOverlay.hasBaseSceneFast.store(true, std::memory_order_release);
+        recordedBaseSceneSnapshot = true;
 
         RecordPcOverlayPasses(cmd, pcOverlayMask, pcOverlayCount, targetTimestampNs);
         drewBase = true;
-    } else {
-        m_pcOverlay.baseSceneState = BaseSceneState::Empty;
-        m_pcOverlay.hasBaseSceneFast.store(false, std::memory_order_release);
     }
 #endif
 
@@ -1394,6 +1387,9 @@ uint64_t VkFrameRenderer::RenderFrame(
         return 0;
     }
     CommitCmdBuffer(slot, nextVal);
+    if (recordedBaseSceneSnapshot) {
+        m_pcOverlay.MarkBaseSceneValid();
+    }
     return nextVal;
 }
 
@@ -1794,7 +1790,7 @@ uint64_t VkFrameRenderer::RecompositePcOverlayFrame(uint64_t targetTimestampNs) 
     }
 
     std::lock_guard<std::mutex> recordLock(m_recordMutex);
-    if (!m_initialized || m_pcOverlay.baseSceneState != BaseSceneState::Valid
+    if (m_state != RendererState::Ready || m_pcOverlay.baseSceneState != BaseSceneState::Valid
         || m_pcOverlay.baseVrSceneImg.image == VK_NULL_HANDLE) {
         return 0;
     }
@@ -1804,42 +1800,30 @@ uint64_t VkFrameRenderer::RecompositePcOverlayFrame(uint64_t targetTimestampNs) 
     const auto [slot, cmd] = AcquireCmdBuffer();
 
     // Restore clean pre-panel VR game scene from m_pcOverlay.baseVrSceneImg -> m_composedImg.
-    VkImageMemoryBarrier2 preCopy[2]{};
-    preCopy[0] = {
-        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        nullptr,
-        VK_PIPELINE_STAGE_2_COPY_BIT,
-        VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_COPY_BIT,
-        VK_ACCESS_2_TRANSFER_READ_BIT,
-        VK_IMAGE_LAYOUT_GENERAL,
-        VK_IMAGE_LAYOUT_GENERAL,
-        VK_QUEUE_FAMILY_IGNORED,
-        VK_QUEUE_FAMILY_IGNORED,
-        m_pcOverlay.baseVrSceneImg.image,
-        { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-    };
-    preCopy[1] = {
-        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        nullptr,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT
-            | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_COPY_BIT,
-        VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        m_composedImg.layout,
-        VK_IMAGE_LAYOUT_GENERAL,
-        VK_QUEUE_FAMILY_IGNORED,
-        VK_QUEUE_FAMILY_IGNORED,
-        m_composedImg.image,
-        { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+    VkImageMemoryBarrier2 preCopy[2]{
+        MakeImageBarrier(
+            m_pcOverlay.baseVrSceneImg,
+            VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_READ_BIT
+        ),
+        MakeImageBarrier(
+            m_composedImg,
+            VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT
+                | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT
+        ),
     };
     VkDependencyInfo preCopyDep{};
     preCopyDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     preCopyDep.imageMemoryBarrierCount = 2;
     preCopyDep.pImageMemoryBarriers = preCopy;
     fn.cmdPipelineBarrier2(cmd, &preCopyDep);
-    m_composedImg.layout = VK_IMAGE_LAYOUT_GENERAL;
 
     VkImageCopy restoreCopy{};
     restoreCopy.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
@@ -1922,10 +1906,10 @@ uint64_t VkFrameRenderer::RenderPicture(
     const VkSemaphoreSignal* extraSignals,
     uint32_t extraSignalCount
 ) {
-    if (!m_initialized || srcView == VK_NULL_HANDLE) {
+    std::lock_guard<std::mutex> recordLock(m_recordMutex);
+    if (m_state != RendererState::Ready || srcView == VK_NULL_HANDLE) {
         return 0;
     }
-    std::lock_guard<std::mutex> recordLock(m_recordMutex);
     const auto& fn = m_ctx->Fn();
     const auto [slot, cmd] = AcquireCmdBuffer();
 
@@ -2574,11 +2558,10 @@ bool VkFrameRenderer::ConvertToYuv(
     uint64_t signalValue,
     VkSemaphore waitBinarySem
 ) {
-    if (!m_initialized || dstYuv.image == VK_NULL_HANDLE) {
+    std::lock_guard<std::mutex> recordLock(m_recordMutex);
+    if (m_state != RendererState::Ready || dstYuv.image == VK_NULL_HANDLE) {
         return false;
     }
-
-    std::lock_guard<std::mutex> recordLock(m_recordMutex);
     const auto& fn = m_ctx->Fn();
     const auto [slot, cmd] = AcquireCmdBuffer();
 

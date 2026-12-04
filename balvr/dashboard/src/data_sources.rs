@@ -226,65 +226,105 @@ pub struct PolledEvent {
     pub from_dashboard: bool,
 }
 
-struct ShutdownSignal {
-    stopped: Mutex<bool>,
-    cv: Condvar,
+enum CoordinatorState {
+    Running(StreamerState),
+    Stopping,
 }
 
-impl ShutdownSignal {
-    fn new() -> Self {
+struct StreamerCoordinator {
+    state: Mutex<CoordinatorState>,
+    cv: Condvar,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl StreamerCoordinator {
+    fn new(initial: StreamerState) -> Self {
         Self {
-            stopped: Mutex::new(false),
+            state: Mutex::new(CoordinatorState::Running(initial)),
             cv: Condvar::new(),
+            stopped: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     fn is_stopped(&self) -> bool {
-        *self.stopped.lock()
+        self.stopped.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn notify_wakeup(&self) {
+    fn signal_stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        *self.state.lock() = CoordinatorState::Stopping;
         self.cv.notify_all();
     }
 
-    fn signal(&self) {
-        *self.stopped.lock() = true;
+    fn with_running<R>(&self, f: impl FnOnce(&StreamerState) -> R) -> Option<R> {
+        let guard = self.state.lock();
+        match &*guard {
+            CoordinatorState::Running(s) => Some(f(s)),
+            CoordinatorState::Stopping => None,
+        }
+    }
+
+    fn with_running_mut<R>(&self, f: impl FnOnce(&mut StreamerState) -> R) -> Option<R> {
+        let mut guard = self.state.lock();
+        match &mut *guard {
+            CoordinatorState::Running(s) => Some(f(s)),
+            CoordinatorState::Stopping => None,
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.with_running(StreamerState::is_connected)
+            .unwrap_or(false)
+    }
+
+    fn connected_kind(&self) -> Option<StreamerKind> {
+        self.with_running(StreamerState::connected_kind).flatten()
+    }
+
+    fn notify_state_change(&self) {
         self.cv.notify_all();
     }
 
     /// Waits until `deadline` or until shutdown is signaled. Returns `true` if shutting down.
     fn wait_until(&self, deadline: Instant) -> bool {
-        let mut stopped = self.stopped.lock();
-        while !*stopped {
-            if self.cv.wait_until(&mut stopped, deadline).timed_out() {
-                return false;
+        let mut guard = self.state.lock();
+        while !matches!(*guard, CoordinatorState::Stopping) {
+            if self.cv.wait_until(&mut guard, deadline).timed_out() {
+                return matches!(*guard, CoordinatorState::Stopping);
             }
         }
         true
     }
 
-    /// Waits until shutdown or any `notify_wakeup` wakeup (zero idle wakeups).
-    fn wait_until_wakeup(&self) -> bool {
-        let mut stopped = self.stopped.lock();
-        if *stopped {
-            return true;
+    /// Atomically waits until the streamer is connected or shutdown is signaled.
+    /// Returns `true` if shutting down, `false` once connected.
+    fn wait_until_connected_or_stop(&self) -> bool {
+        let mut guard = self.state.lock();
+        loop {
+            match &*guard {
+                CoordinatorState::Stopping => return true,
+                CoordinatorState::Running(s) if s.is_connected() => return false,
+                CoordinatorState::Running(_) => self.cv.wait(&mut guard),
+            }
         }
-        self.cv.wait(&mut stopped);
-        *stopped
     }
 }
 
+struct ActiveWorkers {
+    requests_sender: mpsc::Sender<ServerRequest>,
+    version_check_thread: JoinHandle<Option<()>>,
+    requests_thread: JoinHandle<()>,
+    events_thread: JoinHandle<()>,
+    ping_thread: JoinHandle<()>,
+    wired_thread: JoinHandle<()>,
+}
+
 pub struct DataSources {
-    shutdown: Arc<ShutdownSignal>,
-    requests_sender: Option<mpsc::Sender<ServerRequest>>,
+    coordinator: Arc<StreamerCoordinator>,
     events_receiver: mpsc::Receiver<PolledEvent>,
-    streamer_state: Arc<Mutex<StreamerState>>,
-    version_check_thread: Option<JoinHandle<Option<()>>>,
-    requests_thread: Option<JoinHandle<()>>,
-    events_thread: Option<JoinHandle<()>>,
-    ping_thread: Option<JoinHandle<()>>,
     wired_preparation: Arc<Mutex<WiredPreparationStatus>>,
-    wired_thread: Option<JoinHandle<()>>,
+    workers: Option<ActiveWorkers>,
 }
 
 impl DataSources {
@@ -295,20 +335,18 @@ impl DataSources {
     ) -> Self {
         let filesystem_layout = crate::get_filesystem_layout();
 
-        let shutdown = Arc::new(ShutdownSignal::new());
         let (requests_sender, requests_receiver) = mpsc::channel();
 
         let session_manager = get_local_session_source();
         let port = session_manager.settings().connection.web_server_port;
         // Start in `Probing` so `wired_thread` does not touch adb before checking for an
         // already-running streamer (version-incompatible streamers also own their USB transport).
-        let streamer_state = Arc::new(Mutex::new(StreamerState::Probing {
+        let coordinator = Arc::new(StreamerCoordinator::new(StreamerState::Probing {
             local: Box::new(session_manager),
         }));
         let wired_preparation = Arc::new(Mutex::new(WiredPreparationStatus::Checking));
         let wired_thread = thread::spawn({
-            let shutdown = Arc::clone(&shutdown);
-            let streamer_state = Arc::clone(&streamer_state);
+            let coordinator = Arc::clone(&coordinator);
             let status = Arc::clone(&wired_preparation);
             let waker = Arc::clone(&waker);
             let layout = filesystem_layout.clone();
@@ -338,7 +376,7 @@ impl DataSources {
                     phase: WiredWaitPhase::Ready,
                 };
                 let mut last_gen = crate::remote_launcher::current_usb_generation();
-                while !shutdown.is_stopped() {
+                while !coordinator.is_stopped() {
                     let publish = |next| set_wired_preparation(&status, next, &waker);
                     enum WiredAction {
                         Checking,
@@ -346,7 +384,7 @@ impl DataSources {
                         Disabled,
                         Prepare(balvr_session::ConnectionConfig),
                     }
-                    let action = match &*streamer_state.lock() {
+                    let Some(action) = coordinator.with_running(|state| match state {
                         StreamerState::Probing { .. } => WiredAction::Checking,
                         StreamerState::VersionMismatch { .. } | StreamerState::Connected { .. } => {
                             WiredAction::StreamerOwned
@@ -362,6 +400,8 @@ impl DataSources {
                                 WiredAction::Disabled
                             }
                         }
+                    }) else {
+                        return;
                     };
                     // The HTTP state is only a courtesy for older streamers. The OS lock is the
                     // authority: a new streamer acquires it before creating any runtime/thread.
@@ -498,10 +538,10 @@ impl DataSources {
                     // Sleep until USB change, state change, shutdown, or retry deadline.
                     let next_gen = crate::remote_launcher::wait_for_usb_change(
                         last_gen,
-                        || shutdown.is_stopped(),
+                        || coordinator.is_stopped(),
                         max_wait,
                     );
-                    if shutdown.is_stopped() {
+                    if coordinator.is_stopped() {
                         return;
                     }
                     if next_gen != last_gen {
@@ -516,27 +556,26 @@ impl DataSources {
 
         let version_check_thread = thread::spawn({
             let waker = Arc::clone(&waker);
-            let streamer_state = Arc::clone(&streamer_state);
+            let coordinator = Arc::clone(&coordinator);
             let events_sender = events_sender.clone();
             move || {
-                let version_requirement = {
-                    // Best-effort: the check will succeed only when the server is not already running,
-                    // no retries
-                    let mut state_lock = streamer_state.lock();
-                    let Some(session_manager_lock) = state_lock.local_mut() else {
-                        return None;
-                    };
+                let version_requirement = coordinator
+                    .with_running_mut(|state_lock| {
+                        // Best-effort: the check will succeed only when the server is not already running,
+                        // no retries
+                        let session_manager_lock = state_lock.local_mut()?;
 
-                    let version = &session_manager_lock
-                        .settings()
-                        .extra
-                        .new_version_popup
-                        .as_option()?
-                        .hide_while_version;
+                        let version = &session_manager_lock
+                            .settings()
+                            .extra
+                            .new_version_popup
+                            .as_option()?
+                            .hide_while_version;
 
-                    // The text is user-editable; an invalid requirement just skips the check.
-                    VersionReq::parse(&format!(">{version}")).ok()?
-                };
+                        // The text is user-editable; an invalid requirement just skips the check.
+                        VersionReq::parse(&format!(">{version}")).ok()
+                    })
+                    .flatten()?;
 
                 let request_agent: ureq::Agent = ureq::Agent::config_builder()
                     .timeout_global(Some(REMOTE_REQUEST_TIMEOUT))
@@ -580,9 +619,8 @@ impl DataSources {
         });
 
         let requests_thread = thread::spawn({
-            let shutdown = Arc::clone(&shutdown);
+            let coordinator = Arc::clone(&coordinator);
             let waker = Arc::clone(&waker);
-            let streamer_state = Arc::clone(&streamer_state);
             let events_sender = events_sender.clone();
             move || {
                 let base_uri = format!("http://127.0.0.1:{port}");
@@ -591,7 +629,7 @@ impl DataSources {
                     .build()
                     .into();
 
-                while !shutdown.is_stopped() {
+                while !coordinator.is_stopped() {
                     let Ok(request) = requests_receiver.recv() else {
                         break;
                     };
@@ -606,7 +644,7 @@ impl DataSources {
                         if matches!(
                             request,
                             ServerRequest::AddFirewallRules | ServerRequest::RemoveFirewallRules
-                        ) && !streamer_state.lock().is_connected()
+                        ) && !coordinator.is_connected()
                         {
                             let action = if matches!(request, ServerRequest::AddFirewallRules) {
                                 FirewallRulesAction::Add
@@ -621,93 +659,141 @@ impl DataSources {
                             continue;
                         }
 
-                        if let Some(session_manager) = streamer_state.lock().local_mut() {
-                            match request {
-                                ServerRequest::Log(_) => (),
-                                ServerRequest::GetSession => {
-                                    report_session_local(&waker, &events_sender, session_manager);
-                                }
-                                ServerRequest::UpdateSession(session) => {
-                                    *session_manager.session_mut() = *session;
-
-                                    report_session_local(&waker, &events_sender, session_manager);
-                                    crate::remote_launcher::notify_usb_change();
-                                }
-                                ServerRequest::SetSessionValues(values) => {
-                                    if let Err(e) = session_manager.set_session_values(values) {
-                                        error!("Failed to set session value: {e}")
+                        enum LocalHandled {
+                            Handled { notify_usb: bool },
+                            ForwardToServer(ServerRequest),
+                            Stopping,
+                        }
+                        let handled = coordinator
+                            .with_running_mut(|state| {
+                                let Some(session_manager) = state.local_mut() else {
+                                    return LocalHandled::ForwardToServer(request);
+                                };
+                                let mut notify_usb = false;
+                                match request {
+                                    ServerRequest::Log(_) => (),
+                                    ServerRequest::GetSession => {
+                                        report_session_local(
+                                            &waker,
+                                            &events_sender,
+                                            session_manager,
+                                        );
                                     }
+                                    ServerRequest::UpdateSession(session) => {
+                                        *session_manager.session_mut() = *session;
 
-                                    report_session_local(&waker, &events_sender, session_manager);
-                                    crate::remote_launcher::notify_usb_change();
-                                }
-                                ServerRequest::UpdateClientList { hostname, action } => {
-                                    session_manager.update_client_connections(hostname, action);
+                                        report_session_local(
+                                            &waker,
+                                            &events_sender,
+                                            session_manager,
+                                        );
+                                        notify_usb = true;
+                                    }
+                                    ServerRequest::SetSessionValues(values) => {
+                                        if let Err(e) = session_manager.set_session_values(values) {
+                                            error!("Failed to set session value: {e}")
+                                        }
 
-                                    report_session_local(&waker, &events_sender, session_manager);
-                                    crate::remote_launcher::notify_usb_change();
-                                }
-                                ServerRequest::AddFirewallRules
-                                | ServerRequest::RemoveFirewallRules => {
-                                    // Handled above, outside the session lock
-                                }
-                                ServerRequest::RegisterBalvrDriver => {
-                                    let balvr_driver_dir =
-                                        filesystem_layout.openvr_driver_root_dir.clone();
+                                        report_session_local(
+                                            &waker,
+                                            &events_sender,
+                                            session_manager,
+                                        );
+                                        notify_usb = true;
+                                    }
+                                    ServerRequest::UpdateClientList { hostname, action } => {
+                                        session_manager
+                                            .update_client_connections(hostname, action);
 
-                                    balvr_server_io::driver_registration(&[balvr_driver_dir], true)
+                                        report_session_local(
+                                            &waker,
+                                            &events_sender,
+                                            session_manager,
+                                        );
+                                        notify_usb = true;
+                                    }
+                                    ServerRequest::AddFirewallRules
+                                    | ServerRequest::RemoveFirewallRules => {
+                                        // Handled above, outside the session lock
+                                    }
+                                    ServerRequest::RegisterBalvrDriver => {
+                                        let balvr_driver_dir =
+                                            filesystem_layout.openvr_driver_root_dir.clone();
+
+                                        balvr_server_io::driver_registration(
+                                            &[balvr_driver_dir],
+                                            true,
+                                        )
                                         .ok();
 
-                                    if let Ok(list) = balvr_server_io::get_registered_drivers() {
-                                        report_event_local(
-                                            &waker,
-                                            &events_sender,
-                                            EventType::DriversList(list),
-                                        )
+                                        if let Ok(list) = balvr_server_io::get_registered_drivers()
+                                        {
+                                            report_event_local(
+                                                &waker,
+                                                &events_sender,
+                                                EventType::DriversList(list),
+                                            )
+                                        }
                                     }
-                                }
-                                ServerRequest::UnregisterDriver(path) => {
-                                    balvr_server_io::driver_registration(&[path], false).ok();
+                                    ServerRequest::UnregisterDriver(path) => {
+                                        balvr_server_io::driver_registration(&[path], false).ok();
 
-                                    if let Ok(list) = balvr_server_io::get_registered_drivers() {
-                                        report_event_local(
-                                            &waker,
-                                            &events_sender,
-                                            EventType::DriversList(list),
+                                        if let Ok(list) = balvr_server_io::get_registered_drivers()
+                                        {
+                                            report_event_local(
+                                                &waker,
+                                                &events_sender,
+                                                EventType::DriversList(list),
+                                            )
+                                        }
+                                    }
+                                    ServerRequest::GetDriverList => {
+                                        if let Ok(list) = balvr_server_io::get_registered_drivers()
+                                        {
+                                            report_event_local(
+                                                &waker,
+                                                &events_sender,
+                                                EventType::DriversList(list),
+                                            )
+                                        }
+                                    }
+                                    ServerRequest::InsertIdr
+                                    | ServerRequest::StartRecording
+                                    | ServerRequest::StopRecording => {
+                                        warn!(
+                                            "Cannot perform action, streamer (SteamVR) is not connected."
                                         )
                                     }
-                                }
-                                ServerRequest::GetDriverList => {
-                                    if let Ok(list) = balvr_server_io::get_registered_drivers() {
-                                        report_event_local(
-                                            &waker,
-                                            &events_sender,
-                                            EventType::DriversList(list),
-                                        )
+                                    ServerRequest::RestartSteamvr
+                                    | ServerRequest::ShutdownSteamvr => {
+                                        warn!("Streamer not launched, can't signal SteamVR shutdown")
+                                    }
+                                    ServerRequest::OpenVideo(path) => {
+                                        warn!(
+                                            "Can't open {}: the streamer is not running. Start the \
+                                             desktop streamer first.",
+                                            file_label(&path)
+                                        );
+                                        // Dashboard logs reach the notification bar only when the
+                                        // UI drains events, and nothing else may wake it now
+                                        waker();
                                     }
                                 }
-                                ServerRequest::InsertIdr
-                                | ServerRequest::StartRecording
-                                | ServerRequest::StopRecording => {
-                                    warn!(
-                                        "Cannot perform action, streamer (SteamVR) is not connected."
-                                    )
+                                LocalHandled::Handled { notify_usb }
+                            })
+                            .unwrap_or(LocalHandled::Stopping);
+
+                        let request = match handled {
+                            LocalHandled::Handled { notify_usb } => {
+                                if notify_usb {
+                                    crate::remote_launcher::notify_usb_change();
                                 }
-                                ServerRequest::RestartSteamvr | ServerRequest::ShutdownSteamvr => {
-                                    warn!("Streamer not launched, can't signal SteamVR shutdown")
-                                }
-                                ServerRequest::OpenVideo(path) => {
-                                    warn!(
-                                        "Can't open {}: the streamer is not running. Start the \
-                                         desktop streamer first.",
-                                        file_label(&path)
-                                    );
-                                    // Dashboard logs reach the notification bar only when the
-                                    // UI drains events, and nothing else may wake it now
-                                    waker();
-                                }
+                                continue;
                             }
-                        } else {
+                            LocalHandled::Stopping => break,
+                            LocalHandled::ForwardToServer(req) => req,
+                        };
+                        {
                             let get = |path: &str| {
                                 rq.get(format!("{base_uri}/api/{path}"))
                                     .header("X-BALVR", "true")
@@ -775,18 +861,13 @@ impl DataSources {
         });
 
         let events_thread = thread::spawn({
-            let shutdown = Arc::clone(&shutdown);
+            let coordinator = Arc::clone(&coordinator);
             let waker = Arc::clone(&waker);
-            let streamer_state = Arc::clone(&streamer_state);
             move || {
-                while !shutdown.is_stopped() {
-                    if !streamer_state.lock().is_connected() {
-                        // Woken immediately when `ping_thread` connects to a streamer or on shutdown.
-                        if shutdown.wait_until_wakeup() {
-                            return;
-                        }
-
-                        continue;
+                while !coordinator.is_stopped() {
+                    // Atomically wait until `ping_thread` connects or shutdown is signaled.
+                    if coordinator.wait_until_connected_or_stop() {
+                        return;
                     }
 
                     let uri = Uri::from_str(&format!("ws://127.0.0.1:{port}/api/events")).unwrap();
@@ -796,7 +877,7 @@ impl DataSources {
                         Duration::from_millis(500),
                     );
                     let Ok(socket) = maybe_socket else {
-                        if shutdown.wait_until(Instant::now() + Duration::from_millis(500)) {
+                        if coordinator.wait_until(Instant::now() + Duration::from_millis(500)) {
                             return;
                         }
 
@@ -810,7 +891,7 @@ impl DataSources {
                     socket.set_read_timeout(Some(Duration::from_secs(2))).ok();
 
                     let Ok((mut ws, _)) = tungstenite::client(req, socket) else {
-                        if shutdown.wait_until(Instant::now() + Duration::from_millis(500)) {
+                        if coordinator.wait_until(Instant::now() + Duration::from_millis(500)) {
                             return;
                         }
 
@@ -818,12 +899,12 @@ impl DataSources {
                     };
 
                     // Blocking read with a short timeout wakes immediately on incoming events
-                    // instead of polling with 50 ms sleeps, while still checking `shutdown` cleanly.
+                    // instead of polling with 50 ms sleeps, while still checking shutdown cleanly.
                     ws.get_mut()
                         .set_read_timeout(Some(Duration::from_millis(250)))
                         .ok();
 
-                    while !shutdown.is_stopped() {
+                    while !coordinator.is_stopped() {
                         match ws.read() {
                             Ok(tungstenite::Message::Text(json_string)) => {
                                 if let Ok(event) = serde_json::from_str::<Event>(&json_string) {
@@ -856,21 +937,22 @@ impl DataSources {
                     // The streamer closed the event WebSocket (or crashed). Transition immediately
                     // to `Disconnected` instead of waiting for `ping_thread`'s next poll + HTTP
                     // timeout so the UI reflects VR/Desktop shutdown right away.
-                    if !shutdown.is_stopped() {
-                        let disconnected = {
-                            let mut state = streamer_state.lock();
-                            if state.is_connected() {
-                                info!("Server disconnected");
-                                let local = state.take_local_or_reload();
-                                *state = StreamerState::Disconnected { local };
-                                true
-                            } else {
-                                false
-                            }
-                        };
+                    if !coordinator.is_stopped() {
+                        let disconnected = coordinator
+                            .with_running_mut(|state| {
+                                if state.is_connected() {
+                                    info!("Server disconnected");
+                                    let local = state.take_local_or_reload();
+                                    *state = StreamerState::Disconnected { local };
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
                         if disconnected {
+                            coordinator.notify_state_change();
                             waker();
-                            shutdown.notify_wakeup();
                             crate::remote_launcher::notify_usb_change();
                         }
                     }
@@ -879,8 +961,7 @@ impl DataSources {
         });
 
         let ping_thread = thread::spawn({
-            let shutdown = Arc::clone(&shutdown);
-            let streamer_state = Arc::clone(&streamer_state);
+            let coordinator = Arc::clone(&coordinator);
             let waker = Arc::clone(&waker);
             move || {
                 const PING_INTERVAL_CONNECTED: Duration = Duration::from_millis(500);
@@ -945,12 +1026,11 @@ impl DataSources {
                     };
 
                     // Query `/api/streamer` outside the lock only on the disconnected -> connected transition.
-                    let was_connected = streamer_state.lock().is_connected();
+                    let was_connected = coordinator.is_connected();
                     let probed_kind = (probe == VersionProbe::Matched && !was_connected)
                         .then(&probe_streamer_kind);
 
-                    let transition = {
-                        let mut state = streamer_state.lock();
+                    let Some(transition) = coordinator.with_running_mut(|state| {
                         let prev = state.connected_kind();
                         let prev_discriminant = std::mem::discriminant(&*state);
                         let mut newly_connected = false;
@@ -995,10 +1075,12 @@ impl DataSources {
                             now_connected: next.is_some(),
                             retry_immediately,
                         }
+                    }) else {
+                        return;
                     };
 
                     if transition.newly_connected {
-                        shutdown.notify_wakeup();
+                        coordinator.notify_state_change();
                     }
                     if transition.variant_changed {
                         crate::remote_launcher::notify_usb_change();
@@ -1018,7 +1100,7 @@ impl DataSources {
                     };
                     deadline = (deadline + interval).max(Instant::now());
 
-                    if shutdown.wait_until(deadline) {
+                    if coordinator.wait_until(deadline) {
                         return;
                     }
                 }
@@ -1026,22 +1108,23 @@ impl DataSources {
         });
 
         Self {
-            requests_sender: Some(requests_sender),
+            coordinator,
             events_receiver,
-            streamer_state,
-            shutdown,
-            version_check_thread: Some(version_check_thread),
-            requests_thread: Some(requests_thread),
-            events_thread: Some(events_thread),
-            ping_thread: Some(ping_thread),
             wired_preparation,
-            wired_thread: Some(wired_thread),
+            workers: Some(ActiveWorkers {
+                requests_sender,
+                version_check_thread,
+                requests_thread,
+                events_thread,
+                ping_thread,
+                wired_thread,
+            }),
         }
     }
 
     pub fn request(&self, request: ServerRequest) {
-        if let Some(sender) = &self.requests_sender {
-            sender.send(request).ok();
+        if let Some(workers) = &self.workers {
+            workers.requests_sender.send(request).ok();
         }
     }
 
@@ -1050,7 +1133,7 @@ impl DataSources {
     }
 
     pub fn connected_streamer(&self) -> Option<StreamerKind> {
-        self.streamer_state.lock().connected_kind()
+        self.coordinator.connected_kind()
     }
 
     pub fn wired_preparation(&self) -> WiredPreparationStatus {
@@ -1060,14 +1143,17 @@ impl DataSources {
 
 impl Drop for DataSources {
     fn drop(&mut self) {
-        self.requests_sender.take();
-        self.shutdown.signal();
+        let workers = self.workers.take();
+        self.coordinator.signal_stop();
         crate::remote_launcher::notify_usb_change();
 
-        self.version_check_thread.take().unwrap().join().ok();
-        self.requests_thread.take().unwrap().join().ok();
-        self.events_thread.take().unwrap().join().ok();
-        self.ping_thread.take().unwrap().join().ok();
-        self.wired_thread.take().unwrap().join().ok();
+        if let Some(workers) = workers {
+            drop(workers.requests_sender);
+            workers.version_check_thread.join().ok();
+            workers.requests_thread.join().ok();
+            workers.events_thread.join().ok();
+            workers.ping_thread.join().ok();
+            workers.wired_thread.join().ok();
+        }
     }
 }

@@ -255,6 +255,7 @@ struct DesktopFoveation {
 /// One desktop stream's encoder, at the picture size and rate in the settings it was built with.
 pub struct DesktopEncoder {
     session: *mut DesktopEncodeSession,
+    stream: u8,
 }
 
 impl DesktopEncoder {
@@ -281,7 +282,7 @@ impl DesktopEncoder {
             views,
         });
         // A new encoder starts at its default bitrate until it is given one.
-        DESKTOP_RATES.lock().entry(stream).or_default().sent = None;
+        DESKTOP_RATES.lock().remove(&stream);
         let session = unsafe {
             balvr_desktop_session_create(
                 settings,
@@ -291,7 +292,7 @@ impl DesktopEncoder {
                     .map_or(std::ptr::null(), |foveation| foveation),
             )
         };
-        (!session.is_null()).then_some(Self { session })
+        (!session.is_null()).then_some(Self { session, stream })
     }
 
     pub fn request_idr(&self) {
@@ -307,13 +308,18 @@ impl DesktopEncoder {
 
 impl Drop for DesktopEncoder {
     fn drop(&mut self) {
+        DESKTOP_RATES.lock().remove(&self.stream);
         unsafe { balvr_desktop_session_destroy(self.session) };
     }
 }
 
 /// Bitrate and rate `stream`'s encoder should run at. Each encoder is handed a change once.
 pub fn set_desktop_stream_rate(stream: u8, bitrate_bps: u64, framerate: f32) {
-    DESKTOP_RATES.lock().entry(stream).or_default().target = (bitrate_bps, framerate);
+    DESKTOP_RATES
+        .lock()
+        .entry(stream)
+        .or_default()
+        .set_target(bitrate_bps, framerate);
 }
 
 /// What one desktop encode call did.

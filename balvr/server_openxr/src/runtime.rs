@@ -576,10 +576,23 @@ fn shared_handles(images: &[SwapchainImage]) -> Option<Vec<SharedImageHandle>> {
         .collect::<Option<Vec<SharedImageHandle>>>()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum FrameCycle {
+    Idle,
+    InProgress,
+}
+
 enum SessionPhase {
     Idle,
-    Running { frame_deadline: Option<Instant> },
-    Stopping { frame_deadline: Option<Instant> },
+    Running {
+        frame_deadline: Option<Instant>,
+        frame: FrameCycle,
+    },
+    Stopping {
+        frame_deadline: Option<Instant>,
+        frame: FrameCycle,
+    },
 }
 
 impl SessionPhase {
@@ -594,16 +607,44 @@ impl SessionPhase {
     fn frame_deadline(&self) -> Option<Instant> {
         match *self {
             Self::Idle => None,
-            Self::Running { frame_deadline } | Self::Stopping { frame_deadline } => frame_deadline,
+            Self::Running { frame_deadline, .. } | Self::Stopping { frame_deadline, .. } => {
+                frame_deadline
+            }
         }
     }
 
     fn set_frame_deadline(&mut self, deadline: Option<Instant>) {
         match self {
             Self::Idle => {}
-            Self::Running { frame_deadline } | Self::Stopping { frame_deadline } => {
+            Self::Running { frame_deadline, .. } | Self::Stopping { frame_deadline, .. } => {
                 *frame_deadline = deadline;
             }
+        }
+    }
+
+    fn begin_frame(&mut self) -> xr::Result {
+        match self {
+            Self::Idle => xr::Result::ERROR_SESSION_NOT_RUNNING,
+            Self::Running { frame, .. } | Self::Stopping { frame, .. } => match *frame {
+                FrameCycle::InProgress => xr::Result::FRAME_DISCARDED,
+                FrameCycle::Idle => {
+                    *frame = FrameCycle::InProgress;
+                    xr::Result::SUCCESS
+                }
+            },
+        }
+    }
+
+    fn end_frame(&mut self) -> xr::Result {
+        match self {
+            Self::Idle => xr::Result::ERROR_SESSION_NOT_RUNNING,
+            Self::Running { frame, .. } | Self::Stopping { frame, .. } => match *frame {
+                FrameCycle::Idle => xr::Result::ERROR_CALL_ORDER_INVALID,
+                FrameCycle::InProgress => {
+                    *frame = FrameCycle::Idle;
+                    xr::Result::SUCCESS
+                }
+            },
         }
     }
 }
@@ -613,7 +654,46 @@ struct SessionRec {
     phase: SessionPhase,
     frame_period: Duration,
     wait_timer: Arc<WaitTimer>,
-    frame_in_progress: bool,
+    spaces: HashMap<u64, SpaceRec>,
+    swapchains: HashMap<u64, SwapchainRec>,
+    hand_trackers: HashMap<u64, HandTrackerRec>,
+    face_trackers: HashSet<u64>,
+    facial_trackers: HashMap<u64, i32>,
+    eye_trackers: HashSet<u64>,
+    body_trackers: HashMap<u64, i32>,
+    action_set_state: ActionSetState,
+    tracking: VecDeque<(i64, EyeViews)>,
+    /// Eye-level yaw-only origin captured on the first non-identity head pose for `LOCAL` space.
+    local_origin: Option<balvr_common::Pose>,
+    last_input: HashMap<(u64, u64), (f32, f32, i64)>,
+    synced_inputs: HashMap<(u64, u64), SyncedInput>,
+    color_space: i32,
+    simultaneous_hands_active: bool,
+}
+
+impl SessionRec {
+    fn new(device: SessionDevice, refresh_hz: f32) -> Self {
+        Self {
+            device,
+            phase: SessionPhase::Idle,
+            frame_period: Duration::from_nanos((1_000_000_000.0 / refresh_hz.max(1.0)) as u64),
+            wait_timer: Arc::new(WaitTimer::new()),
+            spaces: HashMap::new(),
+            swapchains: HashMap::new(),
+            hand_trackers: HashMap::new(),
+            face_trackers: HashSet::new(),
+            facial_trackers: HashMap::new(),
+            eye_trackers: HashSet::new(),
+            body_trackers: HashMap::new(),
+            action_set_state: ActionSetState::Detached,
+            tracking: VecDeque::with_capacity(TRACKING_HISTORY_CAPACITY),
+            local_origin: None,
+            last_input: HashMap::new(),
+            synced_inputs: HashMap::new(),
+            color_space: xr::COLOR_SPACE_REC709_FB,
+            simultaneous_hands_active: true,
+        }
+    }
 }
 
 const TRACKING_HISTORY_CAPACITY: usize = 32;
@@ -648,17 +728,9 @@ struct Runtime {
     /// waits, so the render thread can still release swapchain images.
     link: Arc<Mutex<CompositorLink>>,
     session: Option<SessionRec>,
-    spaces: HashMap<u64, SpaceRec>,
-    swapchains: HashMap<u64, SwapchainRec>,
-    hand_trackers: HashMap<u64, HandTrackerRec>,
-    face_trackers: HashSet<u64>,
-    facial_trackers: HashMap<u64, i32>,
-    eye_trackers: HashSet<u64>,
-    body_trackers: HashMap<u64, i32>,
     action_sets: HashSet<u64>,
     action_set_priorities: HashMap<u64, u32>,
     actions: HashMap<u64, ActionRec>,
-    action_set_state: ActionSetState,
     paths: HashMap<u64, String>,
     path_by_string: HashMap<String, u64>,
     next_id: u64,
@@ -670,9 +742,6 @@ struct Runtime {
     adapter_luid: u64,
     refresh_hz: f32,
     offered_refresh_rates: Vec<f32>,
-    tracking: VecDeque<(i64, EyeViews)>,
-    /// Eye-level yaw-only origin captured on the first non-identity head pose for `LOCAL` space.
-    local_origin: Option<balvr_common::Pose>,
     bindings: Vec<Binding>,
     dpad_bindings: Vec<DpadBindingConfig>,
     analog_thresholds: Vec<AnalogThresholdConfig>,
@@ -709,12 +778,8 @@ struct Runtime {
     play_area_bounds: Option<[f32; 2]>,
     user_present: bool,
     last_recenter_epoch: u64,
-    color_space: i32,
-    simultaneous_hands_active: bool,
     debug_utils: DebugUtilsState,
     buttons: HashMap<u64, f32>,
-    last_input: HashMap<(u64, u64), (f32, f32, i64)>,
-    synced_inputs: HashMap<(u64, u64), SyncedInput>,
     sync_keys: HashSet<(u64, u64)>,
     logged_extra_layers: bool,
 }
@@ -1180,25 +1245,15 @@ unsafe extern "system" fn xr_create_instance(
         offered_refresh_rates,
         link: Arc::new(Mutex::new(link)),
         session: None,
-        spaces: HashMap::new(),
-        swapchains: HashMap::new(),
-        hand_trackers: HashMap::new(),
-        face_trackers: HashSet::new(),
-        facial_trackers: HashMap::new(),
-        eye_trackers: HashSet::new(),
-        body_trackers: HashMap::new(),
         action_sets: HashSet::new(),
         action_set_priorities: HashMap::new(),
         actions: HashMap::new(),
-        action_set_state: ActionSetState::Detached,
         paths: HashMap::new(),
         path_by_string: HashMap::new(),
         next_id: 10,
         events: VecDeque::new(),
         qpc_origin: qpc_now(),
         qpc_freq: qpc_freq(),
-        tracking: VecDeque::with_capacity(TRACKING_HISTORY_CAPACITY),
-        local_origin: None,
         bindings: Vec::new(),
         dpad_bindings: Vec::new(),
         analog_thresholds: Vec::new(),
@@ -1229,12 +1284,8 @@ unsafe extern "system" fn xr_create_instance(
         play_area_bounds: None,
         user_present: true,
         last_recenter_epoch: 0,
-        color_space: xr::COLOR_SPACE_REC709_FB,
-        simultaneous_hands_active: true,
         debug_utils: DebugUtilsState::default(),
         buttons: HashMap::new(),
-        last_input: HashMap::new(),
-        synced_inputs: HashMap::new(),
         sync_keys: HashSet::new(),
         logged_extra_layers: false,
     });
@@ -1373,7 +1424,10 @@ unsafe extern "system" fn xr_get_system_properties(
             runtime.body_tracking_supported,
             runtime.has_ext("XR_EXT_user_presence"),
             runtime.has_ext("XR_META_simultaneous_hands_and_controllers"),
-            runtime.color_space,
+            runtime
+                .session
+                .as_ref()
+                .map_or(xr::COLOR_SPACE_REC709_FB, |s| s.color_space),
         )
     })
     .unwrap_or((
@@ -1673,15 +1727,7 @@ unsafe extern "system" fn xr_create_session(
             );
             return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
         }
-        runtime.session = Some(SessionRec {
-            device,
-            phase: SessionPhase::Idle,
-            frame_period: Duration::from_nanos(
-                (1_000_000_000.0 / runtime.refresh_hz.max(1.0)) as u64,
-            ),
-            wait_timer: Arc::new(WaitTimer::new()),
-            frame_in_progress: false,
-        });
+        runtime.session = Some(SessionRec::new(device, runtime.refresh_hz));
         runtime.push_event(RuntimeEvent::SessionState(xr::SessionState::IDLE));
         runtime.push_event(RuntimeEvent::SessionState(xr::SessionState::READY));
         xr::Result::SUCCESS
@@ -1697,23 +1743,10 @@ unsafe extern "system" fn xr_destroy_session(session: xr::Session) -> xr::Result
         return xr::Result::ERROR_HANDLE_INVALID;
     }
     let Ok(Some((link, swapchains))) = with_runtime(|runtime| {
-        runtime.session.take()?;
+        let session = runtime.session.take()?;
         runtime.events.clear();
-        runtime.tracking.clear();
-        runtime.local_origin = None;
-        runtime.action_set_state = ActionSetState::Detached;
-        runtime.last_input.clear();
-        runtime.synced_inputs.clear();
-        runtime.hand_trackers.clear();
-        runtime.face_trackers.clear();
-        runtime.facial_trackers.clear();
-        runtime.eye_trackers.clear();
-        runtime.body_trackers.clear();
         runtime.debug_utils.session_labels.clear();
-        Some((
-            Arc::clone(&runtime.link),
-            std::mem::take(&mut runtime.swapchains),
-        ))
+        Some((Arc::clone(&runtime.link), session.swapchains))
     }) else {
         return xr::Result::ERROR_HANDLE_INVALID;
     };
@@ -1835,12 +1868,29 @@ fn relative_pose_and_velocity(
 }
 
 impl Runtime {
+    fn active_session(&self) -> Result<&SessionRec, xr::Result> {
+        self.session
+            .as_ref()
+            .ok_or(xr::Result::ERROR_HANDLE_INVALID)
+    }
+
+    fn active_session_mut(&mut self) -> Result<&mut SessionRec, xr::Result> {
+        self.session
+            .as_mut()
+            .ok_or(xr::Result::ERROR_HANDLE_INVALID)
+    }
+
     fn tracking_at(&self, display_time: xr::Time) -> EyeViews {
-        self.tracking
-            .iter()
-            .rev()
-            .find(|(time, _)| *time == display_time.as_nanos())
-            .or_else(|| self.tracking.back())
+        self.session
+            .as_ref()
+            .and_then(|session| {
+                session
+                    .tracking
+                    .iter()
+                    .rev()
+                    .find(|(time, _)| *time == display_time.as_nanos())
+                    .or_else(|| session.tracking.back())
+            })
             .map_or_else(
                 || EyeViews {
                     head: PoseMsg::IDENTITY,
@@ -1947,7 +1997,9 @@ impl Runtime {
         }
         if msg.recenter_epoch != 0 && msg.recenter_epoch != self.last_recenter_epoch {
             self.last_recenter_epoch = msg.recenter_epoch;
-            self.local_origin = None;
+            if let Some(session) = self.session.as_mut() {
+                session.local_origin = None;
+            }
             for space_type in [
                 xr::ReferenceSpaceType::LOCAL,
                 xr::ReferenceSpaceType::LOCAL_FLOOR,
@@ -2054,7 +2106,8 @@ impl Runtime {
 
     fn active_action_set_priority(&self, action: u64, subaction: u64) -> Option<u32> {
         let rec = self.actions.get(&action)?;
-        let ActionSetState::Attached { active, .. } = &self.action_set_state else {
+        let ActionSetState::Attached { active, .. } = &self.session.as_ref()?.action_set_state
+        else {
             return None;
         };
         active
@@ -2101,8 +2154,9 @@ impl Runtime {
                         .is_some_and(|p| p == base)
             });
             let was_active = self
-                .last_input
-                .get(&(binding.action, 0))
+                .session
+                .as_ref()
+                .and_then(|s| s.last_input.get(&(binding.action, 0)))
                 .is_some_and(|&(px, _, _)| px > 0.5);
             return if eval_dpad_direction(dir, x, y, force, was_active, cfg) {
                 1.0
@@ -2184,7 +2238,11 @@ impl Runtime {
                     .or_insert(prio);
             }
         }
-        let mut next_synced = std::mem::take(&mut self.synced_inputs);
+        let mut next_synced = self
+            .session
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.synced_inputs))
+            .unwrap_or_default();
         next_synced.clear();
         next_synced.reserve(keys.len());
         for &(action, subaction) in &keys {
@@ -2236,8 +2294,9 @@ impl Runtime {
                         // jitter never flips `changed_since_last_sync`.
                         if action_type == Some(ActionType::BooleanInput) {
                             let was_active = self
-                                .last_input
-                                .get(&(action, subaction))
+                                .session
+                                .as_ref()
+                                .and_then(|s| s.last_input.get(&(action, subaction)))
                                 .is_some_and(|&(px, _, _)| px > 0.5);
                             let pressed = eval_analog_threshold(max_val, was_active, best_cfg);
                             (if pressed { 1.0 } else { 0.0 }, 0.0)
@@ -2251,13 +2310,19 @@ impl Runtime {
             } else {
                 (0.0, 0.0)
             };
-            let prev = self.last_input.get(&(action, subaction)).copied();
+            let prev = self
+                .session
+                .as_ref()
+                .and_then(|s| s.last_input.get(&(action, subaction)))
+                .copied();
             let changed = match prev {
                 Some((px, py, _)) => (px - x).abs() > 0.001 || (py - y).abs() > 0.001,
                 None => x.abs() > 0.001 || y.abs() > 0.001,
             };
             let last_change_time = if changed {
-                self.last_input.insert((action, subaction), (x, y, now));
+                if let Some(session) = self.session.as_mut() {
+                    session.last_input.insert((action, subaction), (x, y, now));
+                }
                 now
             } else {
                 prev.map_or(now, |(_, _, time)| time)
@@ -2273,7 +2338,9 @@ impl Runtime {
                 },
             );
         }
-        self.synced_inputs = next_synced;
+        if let Some(session) = self.session.as_mut() {
+            session.synced_inputs = next_synced;
+        }
         self.sync_keys = keys;
     }
 
@@ -2380,7 +2447,8 @@ impl Runtime {
         )>,
         xr::Result,
     > {
-        let Some(rec) = self.spaces.get(&space_id) else {
+        let session = self.active_session()?;
+        let Some(rec) = session.spaces.get(&space_id) else {
             return Err(xr::Result::ERROR_HANDLE_INVALID);
         };
         let tracked = xr::SpaceLocationFlags::ORIENTATION_VALID
@@ -2400,7 +2468,7 @@ impl Runtime {
                 Ok(Some((pose, offset_lin, ang, tracked, None)))
             }
             SpaceKind::Reference(xr::ReferenceSpaceType::LOCAL) => {
-                let origin = self.local_origin.unwrap_or(balvr_common::Pose::IDENTITY);
+                let origin = session.local_origin.unwrap_or(balvr_common::Pose::IDENTITY);
                 Ok(Some((
                     origin * rec.offset,
                     Vec3::ZERO,
@@ -2410,7 +2478,7 @@ impl Runtime {
                 )))
             }
             SpaceKind::Reference(xr::ReferenceSpaceType::LOCAL_FLOOR) => {
-                let origin = self
+                let origin = session
                     .local_origin
                     .map(|p| balvr_common::Pose {
                         position: Vec3::new(p.position.x, 0.0, p.position.z),
@@ -2508,8 +2576,9 @@ unsafe extern "system" fn xr_begin_session(
         }
         session.phase = SessionPhase::Running {
             frame_deadline: None,
+            frame: FrameCycle::Idle,
         };
-        runtime.tracking.clear();
+        session.tracking.clear();
         runtime
             .events
             .push_back(RuntimeEvent::SessionState(xr::SessionState::SYNCHRONIZED));
@@ -2560,8 +2629,14 @@ unsafe extern "system" fn xr_request_exit_session(session: xr::Session) -> xr::R
         };
         match session.phase {
             SessionPhase::Idle => return xr::Result::ERROR_SESSION_NOT_RUNNING,
-            SessionPhase::Running { frame_deadline } => {
-                session.phase = SessionPhase::Stopping { frame_deadline };
+            SessionPhase::Running {
+                frame_deadline,
+                frame,
+            } => {
+                session.phase = SessionPhase::Stopping {
+                    frame_deadline,
+                    frame,
+                };
                 runtime
                     .events
                     .push_back(RuntimeEvent::SessionState(xr::SessionState::VISIBLE));
@@ -2869,8 +2944,9 @@ unsafe extern "system" fn xr_locate_views(
     let located = with_runtime(|runtime| {
         let base = runtime.space_in_stage(info.space.into_raw(), info.display_time)?;
         #[cfg(debug_assertions)]
-        if !runtime.tracking.is_empty()
-            && !runtime
+        if let Some(session) = runtime.session.as_ref()
+            && !session.tracking.is_empty()
+            && !session
                 .tracking
                 .iter()
                 .any(|(time, _)| *time == info.display_time.as_nanos())
@@ -2878,8 +2954,8 @@ unsafe extern "system" fn xr_locate_views(
             crate::ipc::trace_runtime(&format!(
                 "[JUMP-DIAG] xrLocateViews missed display_time={} (tracking len={}, newest={})",
                 info.display_time.as_nanos(),
-                runtime.tracking.len(),
-                runtime.tracking.back().map_or(0, |(t, _)| *t),
+                session.tracking.len(),
+                session.tracking.back().map_or(0, |(t, _)| *t),
             ));
         }
         let tracking = runtime.tracking_at(info.display_time);
@@ -2964,8 +3040,16 @@ unsafe extern "system" fn xr_create_reference_space(
     };
     let offset = pose_from_xr(info.pose_in_reference_space);
     let id = with_runtime(|runtime| {
+        if runtime.session.is_none() {
+            return 0;
+        }
         let id = runtime.alloc_id();
-        runtime.spaces.insert(id, SpaceRec { kind, offset });
+        runtime
+            .session
+            .as_mut()
+            .unwrap()
+            .spaces
+            .insert(id, SpaceRec { kind, offset });
         id
     })
     .unwrap_or(0);
@@ -3010,8 +3094,11 @@ unsafe extern "system" fn xr_create_action_space(
     let info = unsafe { &*info };
     let offset = pose_from_xr(info.pose_in_action_space);
     let id = with_runtime(|runtime| {
+        if runtime.session.is_none() {
+            return 0;
+        }
         let id = runtime.alloc_id();
-        runtime.spaces.insert(
+        runtime.session.as_mut().unwrap().spaces.insert(
             id,
             SpaceRec {
                 kind: SpaceKind::Action {
@@ -3124,7 +3211,9 @@ unsafe extern "system" fn xr_locate_space(
 
 unsafe extern "system" fn xr_destroy_space(space: xr::Space) -> xr::Result {
     with_runtime(|runtime| {
-        runtime.spaces.remove(&space.into_raw());
+        if let Some(session) = runtime.session.as_mut() {
+            session.spaces.remove(&space.into_raw());
+        }
         xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -3238,7 +3327,7 @@ unsafe extern "system" fn xr_create_swapchain(
             .first()
             .map(SwapchainImage::height)
             .unwrap_or(info.height);
-        runtime.swapchains.insert(
+        runtime.session.as_mut().unwrap().swapchains.insert(
             id,
             SwapchainRec {
                 images,
@@ -3270,7 +3359,11 @@ unsafe extern "system" fn xr_create_swapchain(
 
 unsafe extern "system" fn xr_destroy_swapchain(swapchain: xr::Swapchain) -> xr::Result {
     let Ok(Some((chain, link))) = with_runtime(|runtime| {
-        let chain = runtime.swapchains.remove(&swapchain.into_raw())?;
+        let chain = runtime
+            .session
+            .as_mut()?
+            .swapchains
+            .remove(&swapchain.into_raw())?;
         Some((chain, Arc::clone(&runtime.link)))
     }) else {
         return xr::Result::ERROR_HANDLE_INVALID;
@@ -3297,18 +3390,22 @@ unsafe extern "system" fn xr_enumerate_swapchain_images(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let enumerated = with_runtime(|runtime| {
-        runtime.swapchains.get(&swapchain.into_raw()).map(|chain| {
-            let api = chain
-                .images
-                .first()
-                .map_or(SwapchainImageApi::D3D11, SwapchainImage::api);
-            let entries = chain
-                .images
-                .iter()
-                .map(|image| (image.texture_ptr(), image.vk_image(), image.gl_texture()))
-                .collect::<Vec<_>>();
-            (api, entries)
-        })
+        runtime
+            .session
+            .as_ref()
+            .and_then(|s| s.swapchains.get(&swapchain.into_raw()))
+            .map(|chain| {
+                let api = chain
+                    .images
+                    .first()
+                    .map_or(SwapchainImageApi::D3D11, SwapchainImage::api);
+                let entries = chain
+                    .images
+                    .iter()
+                    .map(|image| (image.texture_ptr(), image.vk_image(), image.gl_texture()))
+                    .collect::<Vec<_>>();
+                (api, entries)
+            })
     });
     let Ok(Some((api, entries))) = enumerated else {
         return xr::Result::ERROR_HANDLE_INVALID;
@@ -3378,7 +3475,11 @@ unsafe extern "system" fn xr_acquire_swapchain_image(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     with_runtime(|runtime| {
-        let Some(chain) = runtime.swapchains.get_mut(&swapchain.into_raw()) else {
+        let Some(chain) = runtime
+            .session
+            .as_mut()
+            .and_then(|s| s.swapchains.get_mut(&swapchain.into_raw()))
+        else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
         let next = match &mut chain.mode {
@@ -3430,6 +3531,7 @@ unsafe extern "system" fn xr_wait_swapchain_image(
     let handle = swapchain.into_raw();
     let (index, waiter) = match with_runtime(|runtime| {
         let chain = runtime
+            .active_session_mut()?
             .swapchains
             .get_mut(&handle)
             .ok_or(xr::Result::ERROR_HANDLE_INVALID)?;
@@ -3451,7 +3553,11 @@ unsafe extern "system" fn xr_wait_swapchain_image(
     };
     let acquired = waiter.acquire(timeout_ms);
     with_runtime(|runtime| {
-        let Some(chain) = runtime.swapchains.get_mut(&handle) else {
+        let Some(chain) = runtime
+            .session
+            .as_mut()
+            .and_then(|s| s.swapchains.get_mut(&handle))
+        else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
         if chain.wait_state != (ImageWaitState::Waiting { index }) {
@@ -3488,17 +3594,14 @@ unsafe extern "system" fn xr_release_swapchain_image(
 ) -> xr::Result {
     let handle = swapchain.into_raw();
     let (index, device) = match with_runtime(|runtime| {
-        let chain = runtime
+        let session = runtime.active_session_mut()?;
+        let chain = session
             .swapchains
             .get_mut(&handle)
             .ok_or(xr::Result::ERROR_HANDLE_INVALID)?;
         let ImageWaitState::Ready { index } = chain.wait_state else {
             return Err(xr::Result::ERROR_CALL_ORDER_INVALID);
         };
-        let session = runtime
-            .session
-            .as_ref()
-            .ok_or(xr::Result::ERROR_HANDLE_INVALID)?;
         chain.wait_state = ImageWaitState::Releasing { index };
         Ok((
             index,
@@ -3517,7 +3620,11 @@ unsafe extern "system" fn xr_release_swapchain_image(
         device.flush_before_release();
     }
     with_runtime(|runtime| {
-        let Some(chain) = runtime.swapchains.get_mut(&handle) else {
+        let Some(chain) = runtime
+            .session
+            .as_mut()
+            .and_then(|s| s.swapchains.get_mut(&handle))
+        else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
         if chain.wait_state != (ImageWaitState::Releasing { index }) {
@@ -3602,10 +3709,16 @@ unsafe extern "system" fn xr_wait_frame(
         } else {
             runtime.refresh_hz = next_hz;
         }
-        if runtime.local_origin.is_none() {
+        if runtime
+            .session
+            .as_ref()
+            .is_some_and(|s| s.local_origin.is_none())
+        {
             let head = glam_pose(paced.views.head);
-            if head.position.length_squared() > 1e-4 {
-                runtime.local_origin = Some(balvr_common::Pose {
+            if head.position.length_squared() > 1e-4
+                && let Some(session) = runtime.session.as_mut()
+            {
+                session.local_origin = Some(balvr_common::Pose {
                     position: head.position,
                     orientation: yaw_only_orientation(head.orientation),
                 });
@@ -3617,15 +3730,16 @@ unsafe extern "system" fn xr_wait_frame(
             views.eyes = last.eyes;
             views.fov = last.fov;
         }
+        let session = runtime.session.as_mut()?;
         let time = now.saturating_add(paced.latency_ns.max(0));
-        let time = runtime
+        let time = session
             .tracking
             .back()
             .map_or(time, |(last, _)| time.max(last.saturating_add(1)));
-        if runtime.tracking.len() == TRACKING_HISTORY_CAPACITY {
-            runtime.tracking.pop_front();
+        if session.tracking.len() == TRACKING_HISTORY_CAPACITY {
+            session.tracking.pop_front();
         }
-        runtime.tracking.push_back((time, views));
+        session.tracking.push_back((time, views));
         Some((time, exit_requested))
     }) else {
         return xr::Result::ERROR_SESSION_NOT_RUNNING;
@@ -3653,14 +3767,7 @@ unsafe extern "system" fn xr_begin_frame(
         let Some(session) = runtime.session.as_mut() else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        if !session.phase.is_running() {
-            return xr::Result::ERROR_SESSION_NOT_RUNNING;
-        }
-        if session.frame_in_progress {
-            return xr::Result::FRAME_DISCARDED;
-        }
-        session.frame_in_progress = true;
-        xr::Result::SUCCESS
+        session.phase.begin_frame()
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
 }
@@ -3752,11 +3859,16 @@ unsafe extern "system" fn xr_end_frame(
     {
         return xr::Result::ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED;
     }
-    let _ = with_runtime(|runtime| {
-        if let Some(session) = runtime.session.as_mut() {
-            session.frame_in_progress = false;
-        }
-    });
+    let end_res = with_runtime(|runtime| {
+        let Some(session) = runtime.session.as_mut() else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        session.phase.end_frame()
+    })
+    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID);
+    if end_res != xr::Result::SUCCESS {
+        return end_res;
+    }
     if info.layer_count == 0 || info.layers.is_null() {
         return xr::Result::SUCCESS;
     }
@@ -3769,8 +3881,9 @@ unsafe extern "system" fn xr_end_frame(
     const MAX_FENCE_ALLOCS: usize = 64;
     let prepared = with_runtime(|runtime| -> Result<Option<(Submit, [(u64, u32); MAX_FENCE_ALLOCS], usize)>, xr::Result> {
         #[cfg(debug_assertions)]
-        if !runtime.tracking.is_empty()
-            && !runtime
+        if let Some(session) = runtime.session.as_ref()
+            && !session.tracking.is_empty()
+            && !session
                 .tracking
                 .iter()
                 .any(|(time, _)| *time == info.display_time.as_nanos())
@@ -3778,8 +3891,8 @@ unsafe extern "system" fn xr_end_frame(
             crate::ipc::trace_runtime(&format!(
                 "[JUMP-DIAG] xrEndFrame missed display_time={} (tracking len={}, newest={})",
                 info.display_time.as_nanos(),
-                runtime.tracking.len(),
-                runtime.tracking.back().map_or(0, |(t, _)| *t),
+                session.tracking.len(),
+                session.tracking.back().map_or(0, |(t, _)| *t),
             ));
         }
         let tracking = runtime.tracking_at(info.display_time);
@@ -3887,6 +4000,7 @@ unsafe extern "system" fn xr_end_frame(
                     let right_chain_id = right.sub_image.swapchain.into_raw();
                     let (left_index, left_handle, left_w, left_h, left_arr) = {
                         let chain = runtime
+                            .active_session()?
                             .swapchains
                             .get(&left_chain_id)
                             .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
@@ -3900,6 +4014,7 @@ unsafe extern "system" fn xr_end_frame(
                     };
                     let (right_index, right_handle, right_w, right_h, right_arr) = {
                         let chain = runtime
+                            .active_session()?
                             .swapchains
                             .get(&right_chain_id)
                             .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
@@ -3911,10 +4026,14 @@ unsafe extern "system" fn xr_end_frame(
                             .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
                         (idx, handle, chain.width, chain.height, chain.array_size)
                     };
-                    let (left_fence_wait, left_fence_signal) =
-                        get_fence_sync(&mut runtime.swapchains, left_chain_id, left_index);
-                    let (right_fence_wait, right_fence_signal) =
-                        get_fence_sync(&mut runtime.swapchains, right_chain_id, right_index);
+                    let (left_fence_wait, left_fence_signal) = {
+                        let session = runtime.active_session_mut()?;
+                        get_fence_sync(&mut session.swapchains, left_chain_id, left_index)
+                    };
+                    let (right_fence_wait, right_fence_signal) = {
+                        let session = runtime.active_session_mut()?;
+                        get_fence_sync(&mut session.swapchains, right_chain_id, right_index)
+                    };
                     if projections.is_empty() {
                         static LOGGED_SUBMIT: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
@@ -3941,8 +4060,9 @@ unsafe extern "system" fn xr_end_frame(
                     let (left_depth_handle, depth_range) = find_depth_info(left.next)
                         .map(|(cid, range)| {
                             let h = runtime
-                                .swapchains
-                                .get(&cid)
+                                .session
+                                .as_ref()
+                                .and_then(|s| s.swapchains.get(&cid))
                                 .and_then(|c| {
                                     c.last_released.and_then(|idx| {
                                         c.images
@@ -3956,13 +4076,17 @@ unsafe extern "system" fn xr_end_frame(
                         .unwrap_or((0, [0.0, 1.0, 0.1, 100.0]));
                     let right_depth_handle = find_depth_info(right.next)
                         .and_then(|(cid, _)| {
-                            runtime.swapchains.get(&cid).and_then(|c| {
-                                c.last_released.and_then(|idx| {
-                                    c.images
-                                        .get(idx as usize)
-                                        .and_then(SwapchainImage::shared_handle)
+                            runtime
+                                .session
+                                .as_ref()
+                                .and_then(|s| s.swapchains.get(&cid))
+                                .and_then(|c| {
+                                    c.last_released.and_then(|idx| {
+                                        c.images
+                                            .get(idx as usize)
+                                            .and_then(SwapchainImage::shared_handle)
+                                    })
                                 })
-                            })
                         })
                         .unwrap_or(0);
                     projections.push(ProjectionLayerMsg {
@@ -4021,6 +4145,7 @@ unsafe extern "system" fn xr_end_frame(
                     let chain_id = quad.sub_image.swapchain.into_raw();
                     let (image_index, handle, chain_w, chain_h) = {
                         let chain = runtime
+                            .active_session()?
                             .swapchains
                             .get(&chain_id)
                             .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
@@ -4034,8 +4159,10 @@ unsafe extern "system" fn xr_end_frame(
                             .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
                         (idx, handle, chain.width, chain.height)
                     };
-                    let (fence_wait, fence_signal) =
-                        get_fence_sync(&mut runtime.swapchains, chain_id, image_index);
+                    let (fence_wait, fence_signal) = {
+                        let session = runtime.active_session_mut()?;
+                        get_fence_sync(&mut session.swapchains, chain_id, image_index)
+                    };
                     let (color_scale, color_bias, blend_factors, v_flip) =
                         extract_layer_extras(quad.next);
                     let quad_in_stage = space_stage * pose_from_xr(quad.pose);
@@ -4081,6 +4208,7 @@ unsafe extern "system" fn xr_end_frame(
                     let chain_id = cyl.sub_image.swapchain.into_raw();
                     let (image_index, handle, chain_w, chain_h) = {
                         let chain = runtime
+                            .active_session()?
                             .swapchains
                             .get(&chain_id)
                             .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
@@ -4094,8 +4222,10 @@ unsafe extern "system" fn xr_end_frame(
                             .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
                         (idx, handle, chain.width, chain.height)
                     };
-                    let (fence_wait, fence_signal) =
-                        get_fence_sync(&mut runtime.swapchains, chain_id, image_index);
+                    let (fence_wait, fence_signal) = {
+                        let session = runtime.active_session_mut()?;
+                        get_fence_sync(&mut session.swapchains, chain_id, image_index)
+                    };
                     let (color_scale, color_bias, blend_factors, v_flip) =
                         extract_layer_extras(cyl.next);
                     let cyl_pose = pose_from_xr(cyl.pose);
@@ -4187,6 +4317,7 @@ unsafe extern "system" fn xr_end_frame(
                     let chain_id = sub_image.swapchain.into_raw();
                     let (image_index, handle, chain_w, chain_h) = {
                         let chain = runtime
+                            .active_session()?
                             .swapchains
                             .get(&chain_id)
                             .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
@@ -4200,8 +4331,10 @@ unsafe extern "system" fn xr_end_frame(
                             .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
                         (idx, handle, chain.width, chain.height)
                     };
-                    let (fence_wait, fence_signal) =
-                        get_fence_sync(&mut runtime.swapchains, chain_id, image_index);
+                    let (fence_wait, fence_signal) = {
+                        let session = runtime.active_session_mut()?;
+                        get_fence_sync(&mut session.swapchains, chain_id, image_index)
+                    };
                     let (color_scale, color_bias, blend_factors, v_flip) =
                         extract_layer_extras(next_ptr);
                     let pose_in_head =
@@ -4243,6 +4376,7 @@ unsafe extern "system" fn xr_end_frame(
                     let chain_id = cube.swapchain.into_raw();
                     let (image_index, handle) = {
                         let chain = runtime
+                            .active_session()?
                             .swapchains
                             .get(&chain_id)
                             .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
@@ -4256,8 +4390,10 @@ unsafe extern "system" fn xr_end_frame(
                             .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
                         (idx, handle)
                     };
-                    let (fence_wait, fence_signal) =
-                        get_fence_sync(&mut runtime.swapchains, chain_id, image_index);
+                    let (fence_wait, fence_signal) = {
+                        let session = runtime.active_session_mut()?;
+                        get_fence_sync(&mut session.swapchains, chain_id, image_index)
+                    };
                     let (color_scale, color_bias, blend_factors, _v_flip) =
                         extract_layer_extras(cube.next);
                     let cube_pose = balvr_common::Pose {
@@ -4302,11 +4438,13 @@ unsafe extern "system" fn xr_end_frame(
         })();
         if let Err(err) = build_result {
             // Roll back any D3D12 fence allocations made before the mid-frame error.
-            for alloc in &fence_alloc[..fence_alloc_len] {
-                if let Some(chain) = runtime.swapchains.get_mut(&alloc.chain_id)
-                    && let Some(image) = chain.images.get_mut(alloc.image_index as usize)
-                {
-                    image.rollback_submit();
+            if let Some(session) = runtime.session.as_mut() {
+                for alloc in &fence_alloc[..fence_alloc_len] {
+                    if let Some(chain) = session.swapchains.get_mut(&alloc.chain_id)
+                        && let Some(image) = chain.images.get_mut(alloc.image_index as usize)
+                    {
+                        image.rollback_submit();
+                    }
                 }
             }
             return Err(err);
@@ -4351,11 +4489,13 @@ unsafe extern "system" fn xr_end_frame(
             return;
         }
         let _ = with_runtime(|runtime| {
-            for &(chain_id, img_idx) in rollbacks {
-                if let Some(chain) = runtime.swapchains.get_mut(&chain_id)
-                    && let Some(image) = chain.images.get_mut(img_idx as usize)
-                {
-                    image.rollback_submit();
+            if let Some(session) = runtime.session.as_mut() {
+                for &(chain_id, img_idx) in rollbacks {
+                    if let Some(chain) = session.swapchains.get_mut(&chain_id)
+                        && let Some(image) = chain.images.get_mut(img_idx as usize)
+                    {
+                        image.rollback_submit();
+                    }
                 }
             }
         });
@@ -4465,7 +4605,9 @@ unsafe extern "system" fn xr_destroy_action_set(action_set: xr::ActionSet) -> xr
             return xr::Result::ERROR_HANDLE_INVALID;
         }
         runtime.action_set_priorities.remove(&set_id);
-        if let ActionSetState::Attached { attached, active } = &mut runtime.action_set_state {
+        if let Some(session) = runtime.session.as_mut()
+            && let ActionSetState::Attached { attached, active } = &mut session.action_set_state
+        {
             attached.remove(&set_id);
             active.retain(|&(id, _, _)| id != set_id);
         }
@@ -4481,12 +4623,14 @@ unsafe extern "system" fn xr_destroy_action_set(action_set: xr::ActionSet) -> xr
             .bindings
             .retain(|b| !removed_actions.contains(&b.action));
         runtime.refresh_active_profiles();
-        runtime
-            .synced_inputs
-            .retain(|(a, _), _| !removed_actions.contains(a));
-        runtime
-            .last_input
-            .retain(|(a, _), _| !removed_actions.contains(a));
+        if let Some(session) = runtime.session.as_mut() {
+            session
+                .synced_inputs
+                .retain(|(a, _), _| !removed_actions.contains(a));
+            session
+                .last_input
+                .retain(|(a, _), _| !removed_actions.contains(a));
+        }
         xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -4543,8 +4687,10 @@ unsafe extern "system" fn xr_destroy_action(action: xr::Action) -> xr::Result {
         }
         runtime.bindings.retain(|b| b.action != action_id);
         runtime.refresh_active_profiles();
-        runtime.synced_inputs.retain(|(a, _), _| *a != action_id);
-        runtime.last_input.retain(|(a, _), _| *a != action_id);
+        if let Some(session) = runtime.session.as_mut() {
+            session.synced_inputs.retain(|(a, _), _| *a != action_id);
+            session.last_input.retain(|(a, _), _| *a != action_id);
+        }
         xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -4670,7 +4816,10 @@ unsafe extern "system" fn xr_attach_session_action_sets(
         sets.push(unsafe { *info.action_sets.add(index) }.into_raw());
     }
     with_runtime(|runtime| {
-        if matches!(runtime.action_set_state, ActionSetState::Attached { .. }) {
+        let Some(session) = runtime.session.as_ref() else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        if matches!(session.action_set_state, ActionSetState::Attached { .. }) {
             return xr::Result::ERROR_ACTIONSETS_ALREADY_ATTACHED;
         }
         for &set_id in &sets {
@@ -4678,7 +4827,7 @@ unsafe extern "system" fn xr_attach_session_action_sets(
                 return xr::Result::ERROR_HANDLE_INVALID;
             }
         }
-        runtime.action_set_state = ActionSetState::Attached {
+        runtime.session.as_mut().unwrap().action_set_state = ActionSetState::Attached {
             attached: sets.into_iter().collect(),
             active: Vec::new(),
         };
@@ -4763,7 +4912,10 @@ unsafe extern "system" fn xr_sync_actions(
         active_sets.push((entry.action_set.into_raw(), entry.subaction_path.into_raw()));
     }
     let valid = with_runtime(|runtime| {
-        match &runtime.action_set_state {
+        let Some(session) = runtime.session.as_ref() else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        match &session.action_set_state {
             ActionSetState::Detached => {
                 if !active_sets.is_empty() {
                     return xr::Result::ERROR_ACTIONSET_NOT_ATTACHED;
@@ -4798,7 +4950,9 @@ unsafe extern "system" fn xr_sync_actions(
                 (set_id, sub, prio)
             })
             .collect();
-        if let ActionSetState::Attached { active, .. } = &mut runtime.action_set_state {
+        if let Some(session) = runtime.session.as_mut()
+            && let ActionSetState::Attached { active, .. } = &mut session.action_set_state
+        {
             *active = resolved;
         }
         if let Some(msg) = controllers {
@@ -4831,8 +4985,9 @@ unsafe extern "system" fn xr_get_action_state_boolean(
     };
     let synced = with_runtime(|runtime| {
         runtime
-            .synced_inputs
-            .get(&(action, subaction))
+            .session
+            .as_ref()
+            .and_then(|s| s.synced_inputs.get(&(action, subaction)))
             .copied()
             .unwrap_or_default()
     })
@@ -4863,8 +5018,9 @@ unsafe extern "system" fn xr_get_action_state_float(
     };
     let synced = with_runtime(|runtime| {
         runtime
-            .synced_inputs
-            .get(&(action, subaction))
+            .session
+            .as_ref()
+            .and_then(|s| s.synced_inputs.get(&(action, subaction)))
             .copied()
             .unwrap_or_default()
     })
@@ -4891,8 +5047,9 @@ unsafe extern "system" fn xr_get_action_state_vector2f(
     };
     let synced = with_runtime(|runtime| {
         runtime
-            .synced_inputs
-            .get(&(action, subaction))
+            .session
+            .as_ref()
+            .and_then(|s| s.synced_inputs.get(&(action, subaction)))
             .copied()
             .unwrap_or_default()
     })
@@ -5271,8 +5428,16 @@ unsafe extern "system" fn xr_create_hand_tracker_ext(
         if !runtime.has_ext(HAND_TRACKING_EXTENSION) {
             return Err(xr::Result::ERROR_FUNCTION_UNSUPPORTED);
         }
+        if runtime.session.is_none() {
+            return Err(xr::Result::ERROR_HANDLE_INVALID);
+        }
         let id = runtime.alloc_id();
-        runtime.hand_trackers.insert(id, HandTrackerRec { hand });
+        runtime
+            .session
+            .as_mut()
+            .unwrap()
+            .hand_trackers
+            .insert(id, HandTrackerRec { hand });
         Ok(id)
     })
     .and_then(|r| r);
@@ -5290,8 +5455,9 @@ unsafe extern "system" fn xr_destroy_hand_tracker_ext(
 ) -> xr::Result {
     with_runtime(|runtime| {
         if runtime
-            .hand_trackers
-            .remove(&hand_tracker.into_raw())
+            .session
+            .as_mut()
+            .and_then(|s| s.hand_trackers.remove(&hand_tracker.into_raw()))
             .is_some()
         {
             xr::Result::SUCCESS
@@ -5316,7 +5482,11 @@ unsafe extern "system" fn xr_locate_hand_joints_ext(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let located = with_runtime(|runtime| {
-        let Some(rec) = runtime.hand_trackers.get(&hand_tracker.into_raw()) else {
+        let Some(rec) = runtime
+            .active_session()?
+            .hand_trackers
+            .get(&hand_tracker.into_raw())
+        else {
             return Err(xr::Result::ERROR_HANDLE_INVALID);
         };
         let base = runtime.space_in_stage(locate_info.base_space.into_raw(), locate_info.time)?;
@@ -5799,7 +5969,10 @@ unsafe extern "system" fn xr_set_color_space_fb(
         return xr::Result::ERROR_COLOR_SPACE_UNSUPPORTED_FB;
     }
     with_runtime(|runtime| {
-        runtime.color_space = color_space;
+        let Some(session) = runtime.session.as_mut() else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        session.color_space = color_space;
         xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -5978,7 +6151,10 @@ unsafe extern "system" fn xr_resume_simultaneous_hands_and_controllers_meta(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     with_runtime(|runtime| {
-        runtime.simultaneous_hands_active = true;
+        let Some(session) = runtime.session.as_mut() else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        session.simultaneous_hands_active = true;
         xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -5992,7 +6168,10 @@ unsafe extern "system" fn xr_pause_simultaneous_hands_and_controllers_meta(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     with_runtime(|runtime| {
-        runtime.simultaneous_hands_active = false;
+        let Some(session) = runtime.session.as_mut() else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        session.simultaneous_hands_active = false;
         xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -6054,8 +6233,11 @@ unsafe extern "system" fn xr_create_face_tracker2_fb(
         if !runtime.has_ext("XR_FB_face_tracking2") {
             return Err(xr::Result::ERROR_FUNCTION_UNSUPPORTED);
         }
+        if runtime.session.is_none() {
+            return Err(xr::Result::ERROR_HANDLE_INVALID);
+        }
         let id = runtime.alloc_id();
-        runtime.face_trackers.insert(id);
+        runtime.session.as_mut().unwrap().face_trackers.insert(id);
         Ok(id)
     })
     .and_then(|r| r);
@@ -6072,7 +6254,11 @@ unsafe extern "system" fn xr_destroy_face_tracker2_fb(
     face_tracker: xr::FaceTracker2FB,
 ) -> xr::Result {
     with_runtime(|runtime| {
-        if runtime.face_trackers.remove(&face_tracker.into_raw()) {
+        if runtime
+            .session
+            .as_mut()
+            .is_some_and(|s| s.face_trackers.remove(&face_tracker.into_raw()))
+        {
             xr::Result::SUCCESS
         } else {
             xr::Result::ERROR_HANDLE_INVALID
@@ -6091,7 +6277,11 @@ unsafe extern "system" fn xr_get_face_expression_weights2_fb(
     }
     let out = unsafe { &mut *expression_weights };
     let data = with_runtime(|runtime| {
-        if !runtime.face_trackers.contains(&face_tracker.into_raw()) {
+        if !runtime
+            .active_session()?
+            .face_trackers
+            .contains(&face_tracker.into_raw())
+        {
             return Err(xr::Result::ERROR_HANDLE_INVALID);
         }
         Ok((
@@ -6147,8 +6337,16 @@ unsafe extern "system" fn xr_create_facial_tracker_htc(
         if !runtime.has_ext("XR_HTC_facial_tracking") {
             return Err(xr::Result::ERROR_FUNCTION_UNSUPPORTED);
         }
+        if runtime.session.is_none() {
+            return Err(xr::Result::ERROR_HANDLE_INVALID);
+        }
         let id = runtime.alloc_id();
-        runtime.facial_trackers.insert(id, ty);
+        runtime
+            .session
+            .as_mut()
+            .unwrap()
+            .facial_trackers
+            .insert(id, ty);
         Ok(id)
     })
     .and_then(|r| r);
@@ -6166,8 +6364,9 @@ unsafe extern "system" fn xr_destroy_facial_tracker_htc(
 ) -> xr::Result {
     with_runtime(|runtime| {
         if runtime
-            .facial_trackers
-            .remove(&facial_tracker.into_raw())
+            .session
+            .as_mut()
+            .and_then(|s| s.facial_trackers.remove(&facial_tracker.into_raw()))
             .is_some()
         {
             xr::Result::SUCCESS
@@ -6187,7 +6386,11 @@ unsafe extern "system" fn xr_get_facial_expressions_htc(
     }
     let out = unsafe { &mut *expressions };
     let data = with_runtime(|runtime| {
-        let Some(&ty) = runtime.facial_trackers.get(&facial_tracker.into_raw()) else {
+        let Some(&ty) = runtime
+            .active_session()?
+            .facial_trackers
+            .get(&facial_tracker.into_raw())
+        else {
             return Err(xr::Result::ERROR_HANDLE_INVALID);
         };
         let values: Option<Vec<f32>> = if ty == xr::FACIAL_TRACKING_TYPE_EYE_DEFAULT_HTC {
@@ -6230,8 +6433,11 @@ unsafe extern "system" fn xr_create_eye_tracker_fb(
         if !runtime.has_ext("XR_FB_eye_tracking_social") {
             return Err(xr::Result::ERROR_FUNCTION_UNSUPPORTED);
         }
+        if runtime.session.is_none() {
+            return Err(xr::Result::ERROR_HANDLE_INVALID);
+        }
         let id = runtime.alloc_id();
-        runtime.eye_trackers.insert(id);
+        runtime.session.as_mut().unwrap().eye_trackers.insert(id);
         Ok(id)
     })
     .and_then(|r| r);
@@ -6246,7 +6452,11 @@ unsafe extern "system" fn xr_create_eye_tracker_fb(
 
 unsafe extern "system" fn xr_destroy_eye_tracker_fb(eye_tracker: xr::EyeTrackerFB) -> xr::Result {
     with_runtime(|runtime| {
-        if runtime.eye_trackers.remove(&eye_tracker.into_raw()) {
+        if runtime
+            .session
+            .as_mut()
+            .is_some_and(|s| s.eye_trackers.remove(&eye_tracker.into_raw()))
+        {
             xr::Result::SUCCESS
         } else {
             xr::Result::ERROR_HANDLE_INVALID
@@ -6266,7 +6476,11 @@ unsafe extern "system" fn xr_get_eye_gazes_fb(
     let info = unsafe { &*gaze_info };
     let out = unsafe { &mut *eye_gazes };
     let data = with_runtime(|runtime| {
-        if !runtime.eye_trackers.contains(&eye_tracker.into_raw()) {
+        if !runtime
+            .active_session()?
+            .eye_trackers
+            .contains(&eye_tracker.into_raw())
+        {
             return Err(xr::Result::ERROR_HANDLE_INVALID);
         }
         let base = runtime.space_in_stage(info.base_space.into_raw(), info.time)?;
@@ -6324,8 +6538,16 @@ unsafe extern "system" fn xr_create_body_tracker_fb(
         {
             return Err(xr::Result::ERROR_FUNCTION_UNSUPPORTED);
         }
+        if runtime.session.is_none() {
+            return Err(xr::Result::ERROR_HANDLE_INVALID);
+        }
         let id = runtime.alloc_id();
-        runtime.body_trackers.insert(id, joint_set);
+        runtime
+            .session
+            .as_mut()
+            .unwrap()
+            .body_trackers
+            .insert(id, joint_set);
         Ok(id)
     })
     .and_then(|r| r);
@@ -6343,8 +6565,9 @@ unsafe extern "system" fn xr_destroy_body_tracker_fb(
 ) -> xr::Result {
     with_runtime(|runtime| {
         if runtime
-            .body_trackers
-            .remove(&body_tracker.into_raw())
+            .session
+            .as_mut()
+            .and_then(|s| s.body_trackers.remove(&body_tracker.into_raw()))
             .is_some()
         {
             xr::Result::SUCCESS
@@ -6366,7 +6589,11 @@ unsafe extern "system" fn xr_locate_body_joints_fb(
     let info = unsafe { &*locate_info };
     let out = unsafe { &mut *locations };
     let data = with_runtime(|runtime| {
-        if !runtime.body_trackers.contains_key(&body_tracker.into_raw()) {
+        if !runtime
+            .active_session()?
+            .body_trackers
+            .contains_key(&body_tracker.into_raw())
+        {
             return Err(xr::Result::ERROR_HANDLE_INVALID);
         }
         let base = runtime.space_in_stage(info.base_space.into_raw(), info.time)?;
@@ -6432,6 +6659,7 @@ unsafe extern "system" fn xr_get_body_skeleton_fb(
     let out = unsafe { &mut *skeleton };
     let joint_set = match with_runtime(|runtime| {
         runtime
+            .active_session()?
             .body_trackers
             .get(&body_tracker.into_raw())
             .copied()

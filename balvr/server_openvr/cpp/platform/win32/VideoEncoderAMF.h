@@ -184,6 +184,7 @@ private:
     amf::AMFVulkanDevice m_amfVkDevice{};
     static constexpr uint32_t kVkYuvRingSize = 4;
     enum class SurfacePropState : uint8_t { Clean, HasRoi, HasIdr };
+    enum class RingSlotSemState : uint8_t { Uncaptured, AmfNative, Fallback0, Fallback1 };
     // VCN-native linear multi-planar surfaces allocated by AMFContext::AllocSurface so SubmitInput
     // feeds VCN directly (~0.06 ms) with zero internal detile/copy pass. Our rgb_to_yuv.comp writes
     // directly into their PLANE_0 / PLANE_1 storage views.
@@ -193,23 +194,35 @@ private:
         // Fallback ping-pong binary semaphores only used if an AMF AllocSurface doesn't provide its own.
         VkSemaphore amfOrigSem = VK_NULL_HANDLE;
         VkSemaphore fallbackSem[2]{};
-        uint32_t fallbackSemIdx = 0;
+        RingSlotSemState semState = RingSlotSemState::Uncaptured;
+        uint8_t fallbackSignaledMask = 0;
         SurfacePropState propState = SurfacePropState::Clean;
 
         // Restore AMF's original AllocSurface semaphore before dropping `surface` so AMF destroys
         // its own semaphore (no leak) and never double-destroys `fallbackSem`.
         void ReleaseSurface(balvr::vk::VkContext& ctx) {
             ctx.DestroyYuvImage(yuv);
-            if (surface && surface->GetMemoryType() == amf::AMF_MEMORY_VULKAN) {
-                amf::AMFPlane* plane0 = surface->GetPlaneAt(0);
-                auto* view0
-                    = plane0 ? static_cast<amf::AMFVulkanView*>(plane0->GetNative()) : nullptr;
-                if (view0 && view0->pSurface) {
-                    view0->pSurface->Sync.hSemaphore = amfOrigSem;
-                    view0->pSurface->Sync.bSubmitted = false;
+            if (surface && semState != RingSlotSemState::Uncaptured) {
+                if (surface->GetMemoryType() == amf::AMF_MEMORY_VULKAN) {
+                    amf::AMFPlane* plane0 = surface->GetPlaneAt(0);
+                    auto* view0
+                        = plane0 ? static_cast<amf::AMFVulkanView*>(plane0->GetNative()) : nullptr;
+                    if (view0 && view0->pSurface) {
+                        view0->pSurface->Sync.hSemaphore = amfOrigSem;
+                        view0->pSurface->Sync.bSubmitted = false;
+                    }
+                } else if (semState == RingSlotSemState::Fallback0) {
+                    // Surface was converted out of AMF_MEMORY_VULKAN while our fallback semaphore
+                    // was installed; detach our handle to avoid double-destroy.
+                    fallbackSem[0] = VK_NULL_HANDLE;
+                    fallbackSignaledMask &= ~uint8_t{ 1u << 0 };
+                } else if (semState == RingSlotSemState::Fallback1) {
+                    fallbackSem[1] = VK_NULL_HANDLE;
+                    fallbackSignaledMask &= ~uint8_t{ 1u << 1 };
                 }
             }
             amfOrigSem = VK_NULL_HANDLE;
+            semState = RingSlotSemState::Uncaptured;
             surface = nullptr;
             propState = SurfacePropState::Clean;
         }
@@ -267,8 +280,36 @@ private:
     };
     enum class SliceBoundaryMode : uint8_t {
         Detecting,
+        DriverBufferTypeFirstFrame,
         DriverBufferType,
+        VclCountFallbackFirstFrame,
         VclCountFallback,
+    };
+    struct AmfOutputConfig {
+        AmfOutputMode mode = AmfOutputMode::WholeFrame;
+        int slicesPerFrame = 1;
+        SliceBoundaryMode boundaryMode = SliceBoundaryMode::Detecting;
+
+        void ResetToWholeFrame() {
+            mode = AmfOutputMode::WholeFrame;
+            slicesPerFrame = 1;
+            boundaryMode = SliceBoundaryMode::Detecting;
+        }
+        bool UsesDriverBufferType() const {
+            return boundaryMode == SliceBoundaryMode::DriverBufferTypeFirstFrame
+                || boundaryMode == SliceBoundaryMode::DriverBufferType;
+        }
+        bool HasLoggedFirstFrame() const {
+            return boundaryMode == SliceBoundaryMode::DriverBufferType
+                || boundaryMode == SliceBoundaryMode::VclCountFallback;
+        }
+        void MarkFirstFrameLogged() {
+            if (boundaryMode == SliceBoundaryMode::DriverBufferTypeFirstFrame) {
+                boundaryMode = SliceBoundaryMode::DriverBufferType;
+            } else if (boundaryMode == SliceBoundaryMode::VclCountFallbackFirstFrame) {
+                boundaryMode = SliceBoundaryMode::VclCountFallback;
+            }
+        }
     };
     enum class FrameDrainPhase : uint8_t {
         Idle,
@@ -280,13 +321,15 @@ private:
         FrameDrainPhase phase = FrameDrainPhase::Idle;
         uint64_t submittedTimestampNs = 0;
         uint64_t assemblingTimestampNs = 0;
-        bool isIdr = false;
+        bool submittedIsIdr = false;
+        bool outputIsIdr = false;
         bool receivedCurrentFrame = false;
         int slicesSeen = 0;
         int buffersSeen = 0;
 
         void ResetToIdle() {
             phase = FrameDrainPhase::Idle;
+            outputIsIdr = false;
             receivedCurrentFrame = false;
             slicesSeen = 0;
             buffersSeen = 0;
@@ -295,7 +338,8 @@ private:
             phase = FrameDrainPhase::Submitted;
             submittedTimestampNs = ts;
             assemblingTimestampNs = ts;
-            isIdr = idr;
+            submittedIsIdr = idr;
+            outputIsIdr = false;
             receivedCurrentFrame = false;
             slicesSeen = 0;
             buffersSeen = 0;
@@ -307,10 +351,7 @@ private:
         }
     };
 
-    AmfOutputMode m_outputMode = AmfOutputMode::WholeFrame;
-    int m_slicesPerFrame = 1;
-    SliceBoundaryMode m_sliceBoundaryMode = SliceBoundaryMode::Detecting;
-    bool m_loggedSlices = false;
+    AmfOutputConfig m_outputConfig{};
     AmfFrameState m_frameState{};
     struct OutputReport {
         amf_pts start = amf_high_precision_clock();

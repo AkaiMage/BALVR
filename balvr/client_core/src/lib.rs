@@ -204,6 +204,7 @@ impl ClientCoreContext {
         dbg_client_core!("request_idle");
 
         *self.lifecycle_state.write() = LifecycleState::Idle;
+        self.connection_context.request_disconnect();
     }
 
     /// Pause or resume video decoding without tearing down the network connection (used during
@@ -232,6 +233,7 @@ impl ClientCoreContext {
         dbg_client_core!("pause");
 
         *self.lifecycle_state.write() = LifecycleState::Idle;
+        self.connection_context.request_disconnect();
 
         if !self
             .connection_context
@@ -666,6 +668,7 @@ impl Drop for ClientCoreContext {
         dbg_client_core!("Drop");
 
         *self.lifecycle_state.write() = LifecycleState::ShuttingDown;
+        self.connection_context.request_disconnect();
 
         if let Some(thread) = self.connection_thread.lock().take() {
             thread.join().ok();

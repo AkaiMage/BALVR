@@ -24,13 +24,6 @@ Hmd::Hmd()
       ) {
     Debug("Hmd::constructor");
 
-    auto dummy_fov = FfiFov { -1.0, 1.0, 1.0, -1.0 };
-    auto dummy_pose = FfiPose { { 0, 0, 0, 1 }, { 0, 0, 0 } };
-    auto dummy_m_viewParams = FfiViewParams { dummy_pose, dummy_fov };
-
-    this->m_viewParams[0] = dummy_m_viewParams;
-    this->m_viewParams[1] = dummy_m_viewParams;
-
     m_poseHistory = std::make_shared<PoseHistory>();
 
     if (Settings_Instance()->m_enableViveTrackerProxy) {
@@ -50,18 +43,51 @@ Hmd::~Hmd() {
     ShutdownRuntime();
 
 #ifdef _WIN32
-    if (m_encoder) {
+    std::shared_ptr<CEncoder> encoder;
+    std::shared_ptr<CD3DRender> d3dRender;
+    {
+        std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+        if (auto* stream = std::get_if<StreamReadyState>(&m_lifecycle)) {
+            encoder = std::move(stream->encoder);
+            d3dRender = std::move(stream->d3dRender);
+        } else if (auto* base = std::get_if<BaseReadyState>(&m_lifecycle)) {
+            d3dRender = std::move(base->d3dRender);
+        }
+        m_lifecycle = UnactivatedState{};
+    }
+    if (encoder) {
         Debug("Hmd::~Hmd(): Stopping encoder...\n");
-        m_encoder->Stop();
-        m_encoder.reset();
+        encoder->Stop();
+        encoder.reset();
     }
 
-    if (m_D3DRender) {
-        m_D3DRender->Shutdown();
-        m_D3DRender.reset();
+    if (d3dRender) {
+        d3dRender->Shutdown();
+        d3dRender.reset();
     }
 #endif
 }
+
+std::shared_ptr<CEncoder> Hmd::Encoder() const {
+    std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+    if (const auto* stream = std::get_if<StreamReadyState>(&m_lifecycle)) {
+        return stream->encoder;
+    }
+    return nullptr;
+}
+
+#if defined(_WIN32) || defined(__linux__)
+std::shared_ptr<OvrDirectModeComponent> Hmd::DirectModeComponent() const {
+    std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+    if (const auto* stream = std::get_if<StreamReadyState>(&m_lifecycle)) {
+        return stream->directModeComponent;
+    }
+    if (const auto* base = std::get_if<BaseReadyState>(&m_lifecycle)) {
+        return base->directModeComponent;
+    }
+    return nullptr;
+}
+#endif
 
 bool Hmd::activate() {
     Debug("Hmd::Activate");
@@ -105,7 +131,13 @@ bool Hmd::activate() {
         }
     }
 
-    vr::VRDriverInput()->CreateBooleanComponent(this->prop_container, "/proximity", &m_proximity);
+    vr::VRInputComponentHandle_t proximityHandle = vr::k_ulInvalidInputComponentHandle;
+    if (vr::VRDriverInput()->CreateBooleanComponent(
+            this->prop_container, "/proximity", &proximityHandle
+        )
+        == vr::VRInputError_None) {
+        m_proximity.store(proximityHandle, std::memory_order_release);
+    }
 
     // SteamVR serves XR_EXT_eye_gaze_interaction from this component. Its path must be
     // /eyetracking. The property comes from the session settings, set above.
@@ -113,20 +145,25 @@ bool Hmd::activate() {
     if (vr_properties->GetBoolProperty(
             this->prop_container, vr::Prop_SupportsXrEyeGazeInteraction_Bool, &eyeGazePropError
         )
-        && m_eyeTracking == vr::k_ulInvalidInputComponentHandle) {
+        && m_eyeTracking.load(std::memory_order_acquire) == vr::k_ulInvalidInputComponentHandle) {
+        vr::VRInputComponentHandle_t eyeHandle = vr::k_ulInvalidInputComponentHandle;
         const auto error = vr::VRDriverInput()->CreateEyeTrackingComponent(
-            this->prop_container, "/eyetracking", &m_eyeTracking
+            this->prop_container, "/eyetracking", &eyeHandle
         );
         if (error != vr::VRInputError_None) {
             Warn("Could not create the SteamVR eye tracking component: %d\n", static_cast<int>(error));
-            m_eyeTracking = vr::k_ulInvalidInputComponentHandle;
+        } else {
+            m_eyeTracking.store(eyeHandle, std::memory_order_release);
         }
     }
 
-    HmdMatrix_SetIdentity(&m_eyeToHeadLeft);
-    HmdMatrix_SetIdentity(&m_eyeToHeadRight);
-
-    if (m_lifecycleState == HmdLifecycleState::Unactivated) {
+    bool needBaseInit = false;
+    {
+        std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+        needBaseInit = std::holds_alternative<UnactivatedState>(m_lifecycle);
+    }
+    if (needBaseInit) {
+        BaseReadyState baseState{};
         if (this->device_class == vr::TrackedDeviceClass_HMD) {
 #ifdef _WIN32
             auto d3dRender = std::make_shared<CD3DRender>();
@@ -155,15 +192,18 @@ bool Hmd::activate() {
             Info("Using %ls as primary graphics adapter.\n", m_adapterName.c_str());
             Info("OSVer: %ls\n", GetWindowsOSVersion().c_str());
 
-            m_D3DRender = std::move(d3dRender);
-            m_directModeComponent
-                = std::make_shared<OvrDirectModeComponent>(m_D3DRender, m_poseHistory);
+            baseState.d3dRender = std::move(d3dRender);
+            baseState.directModeComponent
+                = std::make_shared<OvrDirectModeComponent>(baseState.d3dRender, m_poseHistory);
 #elif __linux__
-            m_directModeComponent = std::make_shared<OvrDirectModeComponent>(m_poseHistory);
+            baseState.directModeComponent = std::make_shared<OvrDirectModeComponent>(m_poseHistory);
 #endif
         }
 
-        m_lifecycleState = HmdLifecycleState::BaseReady;
+        {
+            std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+            m_lifecycle = std::move(baseState);
+        }
         DriverReadyIdle(this->device_class == vr::TrackedDeviceClass_HMD);
     }
 
@@ -190,7 +230,7 @@ void* Hmd::get_component(const char* component_name_and_version) {
 
 #ifndef __APPLE__
     if (name_and_vers == vr::IVRDriverDirectModeComponent_Version) {
-        return m_directModeComponent.get();
+        return DirectModeComponent().get();
     }
 #endif
 
@@ -301,25 +341,39 @@ void Hmd::AdvertiseRefreshRate() {
 void Hmd::RebuildEncoderForRefreshRate() {
 #ifdef _WIN32
     const int refreshRate = Settings_Instance()->m_refreshRate;
-    if (m_encoder && m_encoderRefreshRate != refreshRate) {
+    std::shared_ptr<CEncoder> encoder;
+    std::shared_ptr<CD3DRender> d3dRender;
+    int builtRefreshRate = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+        if (const auto* stream = std::get_if<StreamReadyState>(&m_lifecycle)) {
+            encoder = stream->encoder;
+            d3dRender = stream->d3dRender;
+            builtRefreshRate = stream->encoderRefreshRate;
+        }
+    }
+    if (encoder && builtRefreshRate != refreshRate) {
         Info(
             "Hmd::RebuildEncoderForRefreshRate: refresh rate changed %d -> %d Hz, recreating video "
             "encoder\n",
-            m_encoderRefreshRate,
+            builtRefreshRate,
             refreshRate
         );
-        if (m_encoder->RecreateVideoEncoder(m_D3DRender)) {
-            m_encoderRefreshRate = refreshRate;
+        if (encoder->RecreateVideoEncoder(d3dRender)) {
+            std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+            if (auto* stream = std::get_if<StreamReadyState>(&m_lifecycle)) {
+                stream->encoderRefreshRate = refreshRate;
+            }
         } else {
             Warn("Hmd::RebuildEncoderForRefreshRate: video encoder not recreated, still at %d Hz\n",
-                 m_encoderRefreshRate);
+                 builtRefreshRate);
         }
     }
 #elif defined(__linux__)
     // The encoder pipeline reads the rate when it is created. Reset it the way a new connection
     // does.
-    if (m_directModeComponent) {
-        m_directModeComponent->RequestEncoderReset();
+    if (auto directMode = DirectModeComponent()) {
+        directMode->RequestEncoderReset();
     }
 #endif
 }
@@ -333,44 +387,77 @@ void Hmd::ChangeRefreshRate() {
 
 void Hmd::RebuildEncoderForStreamSettings() {
     const auto* settings = Settings_Instance();
-    const bool streamChanged = settings->m_streamGeneration != m_builtStreamGeneration;
-    const bool frameChanged = settings->m_framePipelineGeneration != m_builtFramePipelineGeneration;
-    if (!streamChanged && !frameChanged) {
-        return;
+    unsigned long long prevStreamGen = 0;
+    unsigned long long prevFrameGen = 0;
+#ifdef _WIN32
+    std::shared_ptr<CEncoder> encoder;
+    std::shared_ptr<CD3DRender> d3dRender;
+#elif defined(__linux__)
+    std::shared_ptr<OvrDirectModeComponent> directMode;
+#endif
+    {
+        std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+        const auto* stream = std::get_if<StreamReadyState>(&m_lifecycle);
+        if (!stream) {
+            // StartStreaming records the generations when it builds the encoder.
+            return;
+        }
+        prevStreamGen = stream->builtStreamGeneration;
+        prevFrameGen = stream->builtFramePipelineGeneration;
+#ifdef _WIN32
+        encoder = stream->encoder;
+        d3dRender = stream->d3dRender;
+#elif defined(__linux__)
+        directMode = stream->directModeComponent;
+#endif
     }
 
-    if (m_lifecycleState != HmdLifecycleState::StreamReady) {
-        // StartStreaming records the generations when it builds the encoder.
+    const bool streamChanged = settings->m_streamGeneration != prevStreamGen;
+    const bool frameChanged = settings->m_framePipelineGeneration != prevFrameGen;
+    if (!streamChanged && !frameChanged) {
         return;
     }
 
     Info(
         "Hmd::RebuildEncoderForStreamSettings: stream %llu -> %llu, frame pipeline %llu -> %llu\n",
-        m_builtStreamGeneration,
+        prevStreamGen,
         settings->m_streamGeneration,
-        m_builtFramePipelineGeneration,
+        prevFrameGen,
         settings->m_framePipelineGeneration
     );
 
 #ifdef _WIN32
-    if (m_encoder && m_encoder->RecreateVideoEncoder(m_D3DRender, frameChanged)) {
-        m_builtStreamGeneration = settings->m_streamGeneration;
-        m_builtFramePipelineGeneration = settings->m_framePipelineGeneration;
-        m_encoderRefreshRate = settings->m_refreshRate;
-    } else if (m_encoder) {
+    if (encoder && encoder->RecreateVideoEncoder(d3dRender, frameChanged)) {
+        std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+        if (auto* stream = std::get_if<StreamReadyState>(&m_lifecycle)) {
+            stream->builtStreamGeneration = settings->m_streamGeneration;
+            stream->builtFramePipelineGeneration = settings->m_framePipelineGeneration;
+            stream->encoderRefreshRate = settings->m_refreshRate;
+        }
+    } else if (encoder) {
         Warn("Hmd::RebuildEncoderForStreamSettings: video encoder was not recreated\n");
     }
 #elif defined(__linux__)
     // The encoder pipeline reads settings when it is created. Reset it the way a new connection
     // does. The composition target is recreated with that encoder.
-    if (m_directModeComponent) {
-        m_directModeComponent->RequestEncoderReset();
+    if (directMode) {
+        directMode->RequestEncoderReset();
     }
-    m_builtStreamGeneration = settings->m_streamGeneration;
-    m_builtFramePipelineGeneration = settings->m_framePipelineGeneration;
+    {
+        std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+        if (auto* stream = std::get_if<StreamReadyState>(&m_lifecycle)) {
+            stream->builtStreamGeneration = settings->m_streamGeneration;
+            stream->builtFramePipelineGeneration = settings->m_framePipelineGeneration;
+        }
+    }
 #else
-    m_builtStreamGeneration = settings->m_streamGeneration;
-    m_builtFramePipelineGeneration = settings->m_framePipelineGeneration;
+    {
+        std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+        if (auto* stream = std::get_if<StreamReadyState>(&m_lifecycle)) {
+            stream->builtStreamGeneration = settings->m_streamGeneration;
+            stream->builtFramePipelineGeneration = settings->m_framePipelineGeneration;
+        }
+    }
 #endif
 }
 
@@ -381,22 +468,37 @@ bool Hmd::StartStreaming() {
     // so it can differ from the value advertised in activate().
     AdvertiseRefreshRate();
 
-    vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, true, 0.0);
+    SetProximityState(true);
 
-    if (m_lifecycleState == HmdLifecycleState::StreamReady) {
-#ifdef _WIN32
-        RebuildEncoderForRefreshRate();
-#endif
-        // A later connection can carry new encoder settings. The first connection builds them
-        // below and records the generations there.
-        RebuildEncoderForStreamSettings();
-#ifdef _WIN32
-        if (m_encoder) {
-            m_encoder->OnStreamStart();
+    {
+        std::shared_ptr<CEncoder> existingEncoder;
+        bool alreadyStreamReady = false;
+        {
+            std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+            if (const auto* stream = std::get_if<StreamReadyState>(&m_lifecycle)) {
+                alreadyStreamReady = true;
+                existingEncoder = stream->encoder;
+            }
         }
+        if (alreadyStreamReady) {
+#ifdef _WIN32
+            RebuildEncoderForRefreshRate();
 #endif
-        return true;
+            // A later connection can carry new encoder settings. The first connection builds them
+            // below and records the generations there.
+            RebuildEncoderForStreamSettings();
+#ifdef _WIN32
+            if (existingEncoder) {
+                existingEncoder->OnStreamStart();
+            }
+#endif
+            return true;
+        }
     }
+
+    StreamReadyState nextState{};
+    nextState.builtStreamGeneration = Settings_Instance()->m_streamGeneration;
+    nextState.builtFramePipelineGeneration = Settings_Instance()->m_framePipelineGeneration;
 
     // Spin up a separate thread to handle the overlapped encoding/transmit step.
     if (this->device_class == vr::TrackedDeviceClass_HMD) {
@@ -405,24 +507,40 @@ bool Hmd::StartStreaming() {
         // immediately calls StartStreaming() before SteamVR has finished invoking Hmd::Activate()
         // on its own thread. Wait on TrackedDevice's activation condvar (which synchronizes-with
         // Activate()'s release store) instead of polling non-atomic shared_ptrs.
-        if (!this->wait_for_activation(std::chrono::milliseconds(5000)) || !m_D3DRender
-            || !m_D3DRender->GetDevice() || !m_directModeComponent) {
+        if (!this->wait_for_activation(std::chrono::milliseconds(5000))) {
             Error("Cannot start streaming before the HMD D3D11 device is activated.\n");
-            vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, false, 0.0);
+            SetProximityState(false);
             return false;
         }
-        m_encoder = std::make_shared<CEncoder>();
-        try {
-            m_encoder->Initialize(m_D3DRender);
-            if (m_hasViewParams) {
-                auto left_transform = pose_to_mat(m_viewParams[0].pose);
-                auto right_transform = pose_to_mat(m_viewParams[1].pose);
-                auto left_proj = fov_to_tangents(m_viewParams[0].fov);
-                auto right_proj = fov_to_tangents(m_viewParams[1].fov);
-                m_encoder->SetViewParams(left_proj, left_transform, right_proj, right_transform);
+        {
+            std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+            const auto* base = std::get_if<BaseReadyState>(&m_lifecycle);
+            if (!base || !base->d3dRender || !base->d3dRender->GetDevice()
+                || !base->directModeComponent) {
+                Error("Cannot start streaming before the HMD D3D11 device is activated.\n");
+                SetProximityState(false);
+                return false;
             }
-            m_encoder->OnStreamStart();
-            m_encoder->Start();
+            nextState.d3dRender = base->d3dRender;
+            nextState.directModeComponent = base->directModeComponent;
+        }
+        auto encoder = std::make_shared<CEncoder>();
+        try {
+            encoder->Initialize(nextState.d3dRender);
+            std::optional<std::array<FfiViewParams, 2>> viewParams;
+            {
+                std::lock_guard<std::mutex> lock(m_viewParamsMutex);
+                viewParams = m_viewParams;
+            }
+            if (viewParams) {
+                auto left_transform = pose_to_mat((*viewParams)[0].pose);
+                auto right_transform = pose_to_mat((*viewParams)[1].pose);
+                auto left_proj = fov_to_tangents((*viewParams)[0].fov);
+                auto right_proj = fov_to_tangents((*viewParams)[1].fov);
+                encoder->SetViewParams(left_proj, left_transform, right_proj, right_transform);
+            }
+            encoder->OnStreamStart();
+            encoder->Start();
         } catch (const std::exception& e) {
             Error(
                 "Your GPU does not meet the requirements for video encoding. %s %s\n%s %s\n",
@@ -431,39 +549,46 @@ bool Hmd::StartStreaming() {
                 "Failed to initialize CEncoder:",
                 e.what()
             );
-            m_encoder.reset();
-            vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, false, 0.0);
+            SetProximityState(false);
             return false;
         }
-        m_directModeComponent->SetEncoder(m_encoder);
-        m_encoderRefreshRate = Settings_Instance()->m_refreshRate;
-        m_builtStreamGeneration = Settings_Instance()->m_streamGeneration;
-        m_builtFramePipelineGeneration = Settings_Instance()->m_framePipelineGeneration;
+        nextState.directModeComponent->SetEncoder(encoder);
+        nextState.encoder = std::move(encoder);
+        nextState.encoderRefreshRate = Settings_Instance()->m_refreshRate;
 
+#elif defined(__linux__)
+        {
+            std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+            if (const auto* base = std::get_if<BaseReadyState>(&m_lifecycle)) {
+                nextState.directModeComponent = base->directModeComponent;
+            }
+        }
 #elif __APPLE__
-        m_encoder = std::make_shared<CEncoder>();
-        m_encoder->OnStreamStart();
+        nextState.encoder = std::make_shared<CEncoder>();
+        nextState.encoder->OnStreamStart();
 #endif
     }
 
-    m_builtStreamGeneration = Settings_Instance()->m_streamGeneration;
-    m_builtFramePipelineGeneration = Settings_Instance()->m_framePipelineGeneration;
-    m_lifecycleState = HmdLifecycleState::StreamReady;
+    {
+        std::lock_guard<std::mutex> lock(m_lifecycleMutex);
+        m_lifecycle = std::move(nextState);
+    }
     return true;
 }
 
 void Hmd::StopStreaming() {
     Debug("Hmd::StopStreaming");
 
-    vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, false, 0.0);
+    SetProximityState(false);
 }
 
 void Hmd::SetViewParams(const FfiViewParams params[2]) {
     Debug("Hmd::SetViewParams");
 
-    this->m_viewParams[0] = params[0];
-    this->m_viewParams[1] = params[1];
-    this->m_hasViewParams = true;
+    {
+        std::lock_guard<std::mutex> lock(m_viewParamsMutex);
+        m_viewParams = std::array<FfiViewParams, 2>{ params[0], params[1] };
+    }
 
     // The OpenXR spec defines the HMD position as the midpoint
     // between the eyes, so conversion to this is handled by the
@@ -477,15 +602,15 @@ void Hmd::SetViewParams(const FfiViewParams params[2]) {
     vr::VRServerDriverHost()->SetDisplayProjectionRaw(object_id, left_proj, right_proj);
 
 #ifdef _WIN32
-    if (m_encoder) {
-        m_encoder->SetViewParams(left_proj, left_transform, right_proj, right_transform);
+    if (auto encoder = Encoder()) {
+        encoder->SetViewParams(left_proj, left_transform, right_proj, right_transform);
     }
 #elif !defined(__APPLE__)
     // The direct mode component needs the FOV to build the reprojection. This
     // is the only path that delivers it, and without it the warp stays off
     // silently rather than failing.
-    if (m_directModeComponent) {
-        m_directModeComponent->SetViewParams(params);
+    if (auto directMode = DirectModeComponent()) {
+        directMode->SetViewParams(params);
     }
 #endif
 
@@ -496,11 +621,15 @@ void Hmd::SetViewParams(const FfiViewParams params[2]) {
 }
 
 void Hmd::SetProximityState(bool headsetIsWorn) {
-    vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, headsetIsWorn, 0.0);
+    const auto handle = m_proximity.load(std::memory_order_acquire);
+    if (handle != vr::k_ulInvalidInputComponentHandle) {
+        vr::VRDriverInput()->UpdateBooleanComponent(handle, headsetIsWorn, 0.0);
+    }
 }
 
 void Hmd::SetEyeGaze(const FfiEyeGaze& gaze) {
-    if (m_eyeTracking == vr::k_ulInvalidInputComponentHandle) {
+    const auto handle = m_eyeTracking.load(std::memory_order_acquire);
+    if (handle == vr::k_ulInvalidInputComponentHandle) {
         return;
     }
 
@@ -517,7 +646,7 @@ void Hmd::SetEyeGaze(const FfiEyeGaze& gaze) {
     if (!gaze.valid) {
         data.vGazeTarget.v[2] = -1.0f;
     }
-    vr::VRDriverInput()->UpdateEyeTrackingComponent(m_eyeTracking, &data, 0.0);
+    vr::VRDriverInput()->UpdateEyeTrackingComponent(handle, &data, 0.0);
 }
 
 void Hmd::GetWindowBounds(int32_t* pnX, int32_t* pnY, uint32_t* pnWidth, uint32_t* pnHeight) {
@@ -560,7 +689,14 @@ void Hmd::GetEyeOutputViewport(
 }
 
 void Hmd::GetProjectionRaw(vr::EVREye eye, float* left, float* right, float* top, float* bottom) {
-    auto proj = fov_to_tangents(this->m_viewParams[eye].fov);
+    FfiFov fov{ -1.0, 1.0, 1.0, -1.0 };
+    {
+        std::lock_guard<std::mutex> lock(m_viewParamsMutex);
+        if (m_viewParams && (eye == vr::Eye_Left || eye == vr::Eye_Right)) {
+            fov = (*m_viewParams)[eye].fov;
+        }
+    }
+    auto proj = fov_to_tangents(fov);
     *left = proj.vTopLeft.v[0];
     *right = proj.vBottomRight.v[0];
     *top = proj.vTopLeft.v[1];

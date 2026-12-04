@@ -2244,6 +2244,25 @@ impl PanelFdm {
     }
 }
 
+/// Backdrop configuration for `PanelGeometry` standalone eye passes.
+#[derive(Clone, Copy)]
+pub enum PanelBackdrop {
+    /// Transparent background (for system passthrough behind panels, or compositing over VR).
+    Transparent,
+    /// Opaque dark room background with optional per-eye hand flashlight holes.
+    DarkRoom {
+        flashlights: [[Option<FlashlightHole>; 2]; 2],
+    },
+}
+
+#[derive(Clone, Copy)]
+enum EyePanelBackdrop {
+    Transparent,
+    DarkRoom {
+        flashlights: [Option<FlashlightHole>; 2],
+    },
+}
+
 /// Draws curved panel rectangles into an eye Vulkan swapchain with a depth/stencil buffer and
 /// optional Vulkan fragment density map (runtime or app-driven eye-tracked), then draws controller
 /// rays over them.
@@ -2252,7 +2271,6 @@ pub struct PanelGeometry {
     color_format: vk::Format,
     depth_format: vk::Format,
     has_stencil: bool,
-    load_existing: bool,
     panel_ubo: DynamicUboRing,
     pointer_ubo: DynamicUboRing,
     tex_set_layout: vk::DescriptorSetLayout,
@@ -3097,7 +3115,6 @@ impl PanelGeometry {
             color_format,
             depth_format,
             has_stencil,
-            load_existing,
             panel_ubo,
             pointer_ubo,
             tex_set_layout,
@@ -3313,8 +3330,7 @@ impl PanelGeometry {
                     gaze,
                     panels,
                     pointers,
-                    false,
-                    [None, None],
+                    EyePanelBackdrop::Transparent,
                     &[],
                 );
             });
@@ -3334,8 +3350,7 @@ impl PanelGeometry {
         gaze: Vec3,
         panels: &[PanelSurface],
         pointers: &[PointerRay],
-        dark_room: bool,
-        flashlights: [[Option<FlashlightHole>; 2]; 2],
+        backdrop: PanelBackdrop,
         passthrough_rects: &[PassthroughRectDraw],
     ) {
         if swapchain.x == 0 || swapchain.y == 0 || viewport.x == 0 || viewport.y == 0 {
@@ -3462,6 +3477,12 @@ impl PanelGeometry {
         }
 
         for eye in 0..2 {
+            let eye_backdrop = match backdrop {
+                PanelBackdrop::Transparent => EyePanelBackdrop::Transparent,
+                PanelBackdrop::DarkRoom { flashlights } => EyePanelBackdrop::DarkRoom {
+                    flashlights: flashlights[eye],
+                },
+            };
             self.record_draw_eye(
                 cmd,
                 slot,
@@ -3474,8 +3495,7 @@ impl PanelGeometry {
                 gaze,
                 panels,
                 pointers,
-                dark_room,
-                flashlights[eye],
+                eye_backdrop,
                 passthrough_rects,
             );
         }
@@ -3495,14 +3515,19 @@ impl PanelGeometry {
         gaze: Vec3,
         panels: &[PanelSurface],
         pointers: &[PointerRay],
-        dark_room: bool,
-        flashlights: [Option<FlashlightHole>; 2],
+        backdrop: EyePanelBackdrop,
         passthrough_rects: &[PassthroughRectDraw],
     ) {
         let (pipes, active_fdm_image) = match (foveation_image, self.fdm.pipelines()) {
             (Some(raw), Some(fdm_pipes)) => (fdm_pipes, Some(raw)),
             _ => (&self.plain_set, None),
         };
+        let is_composite_over =
+            matches!(pipes.mode, PanelModePipelines::CompositeOverExisting { .. });
+        debug_assert!(
+            !(is_composite_over && matches!(backdrop, EyePanelBackdrop::DarkRoom { .. })),
+            "DarkRoom backdrop is only valid in Standalone PanelGeometry mode"
+        );
         let depth_view = self.ensure_depth(swapchain);
         let framebuffer = self.get_or_create_framebuffer(
             color_image,
@@ -3518,10 +3543,10 @@ impl PanelGeometry {
         let has_blend_over = panels.iter().any(|p| p.compositing.is_blend_over());
         let use_stencil = has_blend_over && self.has_stencil;
 
-        // When compositing over an existing VR swapchain (`load_existing`), restrict the
+        // When compositing over an existing VR swapchain (`CompositeOverExisting`), restrict the
         // Vulkan `render_area` to the tile-aligned screen-space bounds of visible panels and
         // pointers so Adreno's tile-based GPU only loads/stores the touched GMEM tiles.
-        let render_area = if self.load_existing {
+        let render_area = if is_composite_over {
             let Some(bounds) = overlay_screen_bounds(
                 view_proj_mat,
                 viewport,
@@ -3552,10 +3577,11 @@ impl PanelGeometry {
             max_depth: 1.0,
         }];
         let scissor = [render_area];
+        let is_dark_room = matches!(backdrop, EyePanelBackdrop::DarkRoom { .. });
         let clear_values = [
             vk::ClearValue {
                 color: vk::ClearColorValue {
-                    float32: if dark_room {
+                    float32: if is_dark_room {
                         [0.008, 0.011, 0.020, 1.0]
                     } else {
                         [0.0, 0.0, 0.0, 0.0]
@@ -3586,12 +3612,14 @@ impl PanelGeometry {
             device.cmd_set_viewport(cmd, 0, &vp);
             device.cmd_set_scissor(cmd, 0, &scissor);
 
-            if dark_room
-                && (flashlights[0].is_some() || flashlights[1].is_some())
-                && let PanelModePipelines::Standalone {
+            if let (
+                PanelModePipelines::Standalone {
                     dark_room_flashlight,
                     ..
-                } = &pipes.mode
+                },
+                EyePanelBackdrop::DarkRoom { flashlights },
+            ) = (&pipes.mode, backdrop)
+                && (flashlights[0].is_some() || flashlights[1].is_some())
             {
                 let pack = |h: Option<FlashlightHole>| match h {
                     Some(h) => [h.center_px.x, h.center_px.y, h.radius_px, h.feather_px],
@@ -3619,7 +3647,7 @@ impl PanelGeometry {
 
             // Punch 3D passthrough rectangle cutouts into the alpha channel (VR eye swapchain or
             // Desktop Dark Room background) using MIN blend so overlapping cutouts compose cleanly.
-            if (dark_room || self.load_existing)
+            if (is_dark_room || is_composite_over)
                 && passthrough_rects.iter().any(|r| r.cutout_weight > 1e-4)
             {
                 device.cmd_bind_pipeline(
@@ -4252,8 +4280,7 @@ impl DesktopFrameRecorder {
         gaze: Vec3,
         panels: &[PanelSurface],
         pointers: &[PointerRay],
-        dark_room: bool,
-        flashlights: [[Option<FlashlightHole>; 2]; 2],
+        backdrop: PanelBackdrop,
         passthrough_rects: &[PassthroughRectDraw],
     ) {
         geometry.record_draw_eyes(
@@ -4266,8 +4293,7 @@ impl DesktopFrameRecorder {
             gaze,
             panels,
             pointers,
-            dark_room,
-            flashlights,
+            backdrop,
             passthrough_rects,
         );
     }

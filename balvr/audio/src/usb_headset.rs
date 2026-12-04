@@ -24,7 +24,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -84,6 +84,32 @@ enum SpeakerOutput {
     Callback(Box<dyn FnMut(&[u8]) + Send>),
 }
 
+const USB_STATE_DETACHED: u8 = 0;
+const USB_STATE_ATTACHED: u8 = 1 << 0;
+const USB_STATE_SPEAKER: u8 = 1 << 1;
+const USB_STATE_MIC: u8 = 1 << 2;
+
+/// Exclusive RAII lease for an active USB/IP `OP_REQ_IMPORT` attachment.
+/// Guarantees at most one client is attached at a time and resets device state + Feature Unit
+/// atomics on disconnect or early error.
+struct ImportLease {
+    audio: Arc<UsbHeadsetAudio>,
+}
+
+impl Drop for ImportLease {
+    fn drop(&mut self) {
+        self.audio
+            .device_state
+            .store(USB_STATE_DETACHED, Ordering::Release);
+        let unity = 1.0f32.to_bits();
+        self.audio.speaker_muted.store(false, Ordering::Relaxed);
+        self.audio.speaker_gain_l.store(unity, Ordering::Relaxed);
+        self.audio.speaker_gain_r.store(unity, Ordering::Relaxed);
+        self.audio.mic_muted.store(false, Ordering::Relaxed);
+        self.audio.mic_gain.store(unity, Ordering::Relaxed);
+    }
+}
+
 /// Shared PCM buffers and stats between the USB/IP device and the BALVR audio pipeline.
 pub struct UsbHeadsetAudio {
     /// Stereo 48 kHz i16 LE PCM output: either a ring buffer or a direct low-latency callback.
@@ -92,11 +118,10 @@ pub struct UsbHeadsetAudio {
     mic_pcm: Mutex<VecDeque<u8>>,
     /// When enabled, downmixes `Speakers (BALVR Headset)` straight into `Microphone (BALVR Headset)`.
     pub loopback: AtomicBool,
-    pub speaker_active: AtomicBool,
-    pub mic_active: AtomicBool,
+    /// Packed `USB_STATE_*` bitmask; `USB_STATE_SPEAKER`/`USB_STATE_MIC` require `USB_STATE_ATTACHED`.
+    device_state: AtomicU8,
     pub speaker_bytes_total: AtomicU64,
     pub mic_bytes_total: AtomicU64,
-    pub attached: AtomicBool,
     /// Live Windows Feature Unit volume/mute controls (linear gain stored as `f32::to_bits`).
     speaker_muted: AtomicBool,
     speaker_gain_l: AtomicU32,
@@ -114,17 +139,60 @@ impl Default for UsbHeadsetAudio {
             ))),
             mic_pcm: Mutex::new(VecDeque::with_capacity(MIC_BYTES_PER_MS * 64)),
             loopback: AtomicBool::new(false),
-            speaker_active: AtomicBool::new(false),
-            mic_active: AtomicBool::new(false),
+            device_state: AtomicU8::new(USB_STATE_DETACHED),
             speaker_bytes_total: AtomicU64::new(0),
             mic_bytes_total: AtomicU64::new(0),
-            attached: AtomicBool::new(false),
             speaker_muted: AtomicBool::new(false),
             speaker_gain_l: AtomicU32::new(unity),
             speaker_gain_r: AtomicU32::new(unity),
             mic_muted: AtomicBool::new(false),
             mic_gain: AtomicU32::new(unity),
         }
+    }
+}
+
+impl UsbHeadsetAudio {
+    pub fn is_attached(&self) -> bool {
+        (self.device_state.load(Ordering::Acquire) & USB_STATE_ATTACHED) != 0
+    }
+
+    pub fn is_speaker_active(&self) -> bool {
+        let s = self.device_state.load(Ordering::Acquire);
+        (s & (USB_STATE_ATTACHED | USB_STATE_SPEAKER)) == (USB_STATE_ATTACHED | USB_STATE_SPEAKER)
+    }
+
+    pub fn is_mic_active(&self) -> bool {
+        let s = self.device_state.load(Ordering::Acquire);
+        (s & (USB_STATE_ATTACHED | USB_STATE_MIC)) == (USB_STATE_ATTACHED | USB_STATE_MIC)
+    }
+
+    fn try_acquire_import(self: &Arc<Self>) -> Option<ImportLease> {
+        self.device_state
+            .compare_exchange(
+                USB_STATE_DETACHED,
+                USB_STATE_ATTACHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| ImportLease {
+                audio: Arc::clone(self),
+            })
+    }
+
+    fn set_streaming_interfaces(&self, speaker: bool, mic: bool) {
+        let mut next_bits = USB_STATE_ATTACHED;
+        if speaker {
+            next_bits |= USB_STATE_SPEAKER;
+        }
+        if mic {
+            next_bits |= USB_STATE_MIC;
+        }
+        let _ = self
+            .device_state
+            .fetch_update(Ordering::Release, Ordering::Acquire, |cur| {
+                ((cur & USB_STATE_ATTACHED) != 0).then_some(next_bits)
+            });
     }
 }
 
@@ -426,7 +494,7 @@ impl UsbHeadsetServer {
 
         let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline {
-            if server.audio.attached.load(Ordering::Acquire) {
+            if server.audio.is_attached() {
                 #[cfg(windows)]
                 {
                     if server.speaker_device_id.is_none() {
@@ -457,7 +525,7 @@ impl UsbHeadsetServer {
             thread::sleep(Duration::from_millis(25));
         }
 
-        if !server.audio.attached.load(Ordering::Acquire) {
+        if !server.audio.is_attached() {
             bail!("Timed out waiting for usbip-win2 to attach BALVR Headset");
         }
         warn!(
@@ -691,9 +759,18 @@ impl IsoPacketDesc {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum UsbConfigState {
+    #[default]
+    Unconfigured,
+    Configured {
+        speaker_streaming: bool,
+        mic_streaming: bool,
+    },
+}
+
 struct ControlState {
-    configuration: u8,
-    alt_setting: [u8; 3],
+    config: UsbConfigState,
     speaker_mute: bool,
     speaker_vol: [i16; 2], // 1/256 dB, 0 = 0 dB
     mic_mute: bool,
@@ -703,8 +780,7 @@ struct ControlState {
 impl Default for ControlState {
     fn default() -> Self {
         Self {
-            configuration: 0,
-            alt_setting: [0; 3],
+            config: UsbConfigState::Unconfigured,
             speaker_mute: false,
             speaker_vol: [0, 0],
             mic_mute: false,
@@ -1137,20 +1213,55 @@ fn handle_control_setup(
             }
             // GET_CONFIGURATION
             0x08 if is_in => {
-                let mut data = vec![state.configuration];
+                let cfg = match state.config {
+                    UsbConfigState::Unconfigured => 0u8,
+                    UsbConfigState::Configured { .. } => 1u8,
+                };
+                let mut data = vec![cfg];
                 data.truncate(w_length);
                 return (0, data);
             }
             // SET_CONFIGURATION
             0x09 => {
-                state.configuration = (w_value & 0xFF) as u8;
-                debug!("USB/IP headset: SET_CONFIGURATION({})", state.configuration);
-                return (0, Vec::new());
+                let cfg = (w_value & 0xFF) as u8;
+                match cfg {
+                    0 => {
+                        state.config = UsbConfigState::Unconfigured;
+                        audio.set_streaming_interfaces(false, false);
+                        debug!("USB/IP headset: SET_CONFIGURATION(0)");
+                        return (0, Vec::new());
+                    }
+                    1 => {
+                        state.config = UsbConfigState::Configured {
+                            speaker_streaming: false,
+                            mic_streaming: false,
+                        };
+                        audio.set_streaming_interfaces(false, false);
+                        debug!("USB/IP headset: SET_CONFIGURATION(1)");
+                        return (0, Vec::new());
+                    }
+                    other => {
+                        debug!("USB/IP headset: rejecting invalid SET_CONFIGURATION({other})");
+                        return (LINUX_EPIPE, Vec::new());
+                    }
+                }
             }
             // GET_INTERFACE
             0x0A if is_in => {
                 let iface = (w_index & 0xFF) as usize;
-                let alt = state.alt_setting.get(iface).copied().unwrap_or(0);
+                let UsbConfigState::Configured {
+                    speaker_streaming,
+                    mic_streaming,
+                } = state.config
+                else {
+                    return (LINUX_EPIPE, Vec::new());
+                };
+                let alt = match iface {
+                    0 => 0u8,
+                    1 => u8::from(speaker_streaming),
+                    2 => u8::from(mic_streaming),
+                    _ => return (LINUX_EPIPE, Vec::new()),
+                };
                 let mut data = vec![alt];
                 data.truncate(w_length);
                 return (0, data);
@@ -1159,24 +1270,39 @@ fn handle_control_setup(
             0x0B => {
                 let iface = (w_index & 0xFF) as usize;
                 let alt = (w_value & 0xFF) as u8;
-                if iface < state.alt_setting.len() {
-                    state.alt_setting[iface] = alt;
-                    if iface == 1 {
-                        audio.speaker_active.store(alt == 1, Ordering::Release);
+                let UsbConfigState::Configured {
+                    speaker_streaming,
+                    mic_streaming,
+                } = &mut state.config
+                else {
+                    return (LINUX_EPIPE, Vec::new());
+                };
+                match (iface, alt) {
+                    (0, 0) => return (0, Vec::new()),
+                    (1, 0 | 1) => {
+                        *speaker_streaming = alt == 1;
+                        audio.set_streaming_interfaces(*speaker_streaming, *mic_streaming);
                         info!(
                             "USB/IP headset: Speakers stream {}",
-                            if alt == 1 { "STARTED" } else { "stopped" }
+                            if *speaker_streaming {
+                                "STARTED"
+                            } else {
+                                "stopped"
+                            }
                         );
-                    } else if iface == 2 {
-                        audio.mic_active.store(alt == 1, Ordering::Release);
+                        return (0, Vec::new());
+                    }
+                    (2, 0 | 1) => {
+                        *mic_streaming = alt == 1;
+                        audio.set_streaming_interfaces(*speaker_streaming, *mic_streaming);
                         info!(
                             "USB/IP headset: Microphone stream {}",
-                            if alt == 1 { "STARTED" } else { "stopped" }
+                            if *mic_streaming { "STARTED" } else { "stopped" }
                         );
+                        return (0, Vec::new());
                     }
-                    return (0, Vec::new());
+                    _ => return (LINUX_EPIPE, Vec::new()),
                 }
-                return (LINUX_EPIPE, Vec::new());
             }
             _ => {
                 debug!(
@@ -1592,7 +1718,7 @@ fn handle_client(
         warn!("USB/IP client {peer} sent unexpected version 0x{version:04x}");
     }
 
-    match code {
+    let _import_lease = match code {
         OP_REQ_DEVLIST => {
             let reply = build_devlist_reply();
             stream.write_all(&reply)?;
@@ -1605,22 +1731,35 @@ fn handle_client(
             read_exact_poll(&mut stream, &mut busid_buf, &running)?;
             let end = busid_buf.iter().position(|&b| b == 0).unwrap_or(32);
             let busid = String::from_utf8_lossy(&busid_buf[..end]).into_owned();
-            let (ok, reply) = build_import_reply(&busid);
+            let lease = if busid == USB_BUS_ID {
+                audio.try_acquire_import()
+            } else {
+                None
+            };
+            let (ok, reply) = if lease.is_some() {
+                build_import_reply(&busid)
+            } else {
+                build_import_reply("")
+            };
             stream.write_all(&reply)?;
             stream.flush()?;
-            if !ok {
-                warn!("USB/IP client {peer}: rejected import for unknown busid '{busid}'");
+            let Some(lease) = lease else {
+                if busid == USB_BUS_ID {
+                    warn!("USB/IP client {peer}: rejected import for '{busid}' (already attached)");
+                } else {
+                    warn!("USB/IP client {peer}: rejected import for unknown busid '{busid}'");
+                }
                 return Ok(());
-            }
+            };
+            debug_assert!(ok);
             info!("USB/IP headset ATTACHED by {peer} (busid '{busid}')");
+            lease
         }
         other => {
             warn!("USB/IP client {peer}: unknown op code 0x{other:04x}");
             return Ok(());
         }
-    }
-
-    audio.attached.store(true, Ordering::Release);
+    };
 
     let mut write_stream = stream.try_clone()?;
     let reply_pool = Arc::new(Mutex::new(Vec::<Vec<u8>>::with_capacity(32)));
@@ -1811,15 +1950,13 @@ fn handle_client(
         }
     }
 
-    audio.attached.store(false, Ordering::Release);
-    audio.speaker_active.store(false, Ordering::Release);
-    audio.mic_active.store(false, Ordering::Release);
     drop(tx_spk);
     drop(tx_mic);
     drop(tx_writer);
     let _ = spk_worker.join();
     let _ = mic_worker.join();
     let _ = writer_thread.join();
+    drop(_import_lease);
     info!("USB/IP headset DETACHED from {peer}");
     Ok(())
 }
@@ -1911,7 +2048,12 @@ mod tests {
 
     #[test]
     fn control_requests_serve_descriptors_and_feature_units() {
-        let audio = UsbHeadsetAudio::default();
+        let audio = Arc::new(UsbHeadsetAudio::default());
+        let lease = audio.try_acquire_import().expect("initial import succeeds");
+        assert!(
+            audio.try_acquire_import().is_none(),
+            "double import rejected"
+        );
         let mut state = ControlState::default();
 
         // GET_DESCRIPTOR(DEVICE)
@@ -1969,10 +2111,32 @@ mod tests {
         assert_eq!(st, 0);
         assert_eq!(mute, vec![1]);
 
-        // SET_INTERFACE(1, 1) activates speakers
+        // SET_INTERFACE before SET_CONFIGURATION(1) stalls
+        let (st, _) = handle_control_setup([0x01, 0x0B, 1, 0, 1, 0, 0, 0], &[], &mut state, &audio);
+        assert_eq!(st, LINUX_EPIPE);
+        assert!(!audio.is_speaker_active());
+
+        // SET_CONFIGURATION(1), then SET_INTERFACE(1, 1) activates speakers
+        let (st, _) = handle_control_setup([0x00, 0x09, 1, 0, 0, 0, 0, 0], &[], &mut state, &audio);
+        assert_eq!(st, 0);
         let (st, _) = handle_control_setup([0x01, 0x0B, 1, 0, 1, 0, 0, 0], &[], &mut state, &audio);
         assert_eq!(st, 0);
-        assert!(audio.speaker_active.load(Ordering::Acquire));
+        assert!(audio.is_speaker_active());
+
+        // Out-of-range alt setting stalls
+        let (st, _) = handle_control_setup([0x01, 0x0B, 2, 0, 1, 0, 0, 0], &[], &mut state, &audio);
+        assert_eq!(st, LINUX_EPIPE);
+        assert!(audio.is_speaker_active());
+
+        // SET_CONFIGURATION(0) deactivates streaming interfaces
+        let (st, _) = handle_control_setup([0x00, 0x09, 0, 0, 0, 0, 0, 0], &[], &mut state, &audio);
+        assert_eq!(st, 0);
+        assert!(!audio.is_speaker_active());
+
+        // Dropping the import lease detaches and resets Feature Unit mute/gain atomics
+        drop(lease);
+        assert!(!audio.is_attached());
+        assert!(!audio.speaker_muted.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -201,14 +201,32 @@ private:
         std::vector<balvr::vk::VkSemaphoreWait> waits;
         std::vector<balvr::vk::VkSemaphoreSignal> signals;
     };
-    enum class FrameSlotState {
-        Idle,
-        Compositing,
-        ReadyImmediate,
-        PendingVkFence,
-        EncodingReal,
-        Stopping,
+    struct SlotIdle {};
+    struct SlotCompositing {
+        std::variant<std::monostate, FramePayload, PendingVkFrame> staged;
     };
+    struct SlotReadyImmediate {
+        FramePayload payload;
+    };
+    struct SlotPendingVkFence {
+        PendingVkFrame pending;
+    };
+    struct SlotEncodingReal {};
+    struct SlotEncodingSyntheticWithPending {
+        // Pending deferred game frame held while Run() encodes a synthetic PC-overlay recomposite.
+        // DiscardPendingVkFrame() may clear this optional without releasing the slot to Idle until
+        // ReleaseFrameSlot() runs at the end of the synthetic encode.
+        std::optional<PendingVkFrame> pending;
+    };
+    struct SlotStopping {};
+    using FrameSlot = std::variant<
+        SlotIdle,
+        SlotCompositing,
+        SlotReadyImmediate,
+        SlotPendingVkFence,
+        SlotEncodingReal,
+        SlotEncodingSyntheticWithPending,
+        SlotStopping>;
     struct VkPyrowavePipeline {
         std::shared_ptr<VideoEncoderPyrowave> encoder;
     };
@@ -275,9 +293,7 @@ private:
     // Explicit producer/consumer frame mailbox replacing separate Win32 events & pending flags.
     std::mutex m_mailboxMutex;
     std::condition_variable m_mailboxCv;
-    FrameSlotState m_slotState = FrameSlotState::Idle;
-    std::optional<FramePayload> m_stagedImmediate;
-    std::optional<PendingVkFrame> m_stagedPendingVk;
+    FrameSlot m_slot{ SlotIdle{} };
 
     // Held shared by CopyToStaging and exclusively while the video encoder is replaced.
     std::shared_timed_mutex m_compositeMutex;

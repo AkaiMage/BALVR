@@ -157,14 +157,15 @@ OvrDirectModeComponent::~OvrDirectModeComponent() {
     StopVsyncAnnouncer();
     {
         std::lock_guard<std::mutex> lock(m_jobMutex);
-        m_mailboxState = MailboxState::Exiting;
+        if (auto* pending = std::get_if<FrameJob>(&m_mailbox)) {
+            closeWaitFds(pending->waitFds);
+        }
+        m_mailbox.emplace<MailboxExiting>();
     }
     m_jobCv.notify_one();
     if (m_encodeWorker.joinable()) {
         m_encodeWorker.join();
     }
-    // The worker is gone; whatever job was pending will never present.
-    closeWaitFds(m_job.waitFds);
     for (int fd : m_syncFds) {
         if (fd >= 0) {
             close(fd);
@@ -174,9 +175,9 @@ OvrDirectModeComponent::~OvrDirectModeComponent() {
 
 void OvrDirectModeComponent::DrainPendingJob() {
     std::lock_guard<std::mutex> lock(m_jobMutex);
-    if (m_mailboxState == MailboxState::HasJob) {
-        closeWaitFds(m_job.waitFds);
-        m_mailboxState = MailboxState::Empty;
+    if (auto* pending = std::get_if<FrameJob>(&m_mailbox)) {
+        closeWaitFds(pending->waitFds);
+        m_mailbox.emplace<MailboxEmpty>();
     }
 }
 
@@ -185,12 +186,12 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
         FrameJob job;
         {
             std::unique_lock<std::mutex> lock(m_jobMutex);
-            m_jobCv.wait(lock, [this] { return m_mailboxState != MailboxState::Empty; });
-            if (m_mailboxState == MailboxState::Exiting) {
+            m_jobCv.wait(lock, [this] { return !std::holds_alternative<MailboxEmpty>(m_mailbox); });
+            if (std::holds_alternative<MailboxExiting>(m_mailbox)) {
                 break;
             }
-            job = m_job;
-            m_mailboxState = MailboxState::Empty;
+            job = std::move(std::get<FrameJob>(m_mailbox));
+            m_mailbox.emplace<MailboxEmpty>();
         }
 
         auto const ageLimit = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -693,18 +694,17 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
 
     {
         std::lock_guard<std::mutex> lock(m_jobMutex);
-        if (m_mailboxState == MailboxState::Exiting) {
+        if (std::holds_alternative<MailboxExiting>(m_mailbox)) {
             // Teardown already drained the mailbox; do not repopulate it.
             closeWaitFds(job.waitFds);
             return;
         }
         // Latest wins: a still-pending job is replaced, and its fences will
         // never be waited on, so close them here.
-        if (m_mailboxState == MailboxState::HasJob) {
-            closeWaitFds(m_job.waitFds);
+        if (auto* pending = std::get_if<FrameJob>(&m_mailbox)) {
+            closeWaitFds(pending->waitFds);
         }
-        m_job = job;
-        m_mailboxState = MailboxState::HasJob;
+        m_mailbox.emplace<FrameJob>(std::move(job));
     }
     m_jobCv.notify_one();
 }

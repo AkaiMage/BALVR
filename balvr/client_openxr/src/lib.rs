@@ -302,11 +302,81 @@ impl PendingDesktopEvents {
     }
 }
 
+const VR_OVERLAY_INIT_RETRY: Duration = Duration::from_secs(2);
+const VR_OVERLAY_MAX_INIT_ATTEMPTS: u8 = 5;
+const VR_OVERLAY_REFRESH_RATE_HZ: f32 = 60.0;
+
+/// Explicit lifecycle for the lazy in-VR desktop overlay host so init failures back off
+/// instead of retrying Vulkan/OpenXR allocations every display frame.
+enum VrOverlayState {
+    Uninitialized,
+    Ready(Box<DesktopStreamContext>),
+    RetryBackoff { retry_at: Instant, attempts: u8 },
+    Unavailable,
+}
+
+impl VrOverlayState {
+    fn as_ref(&self) -> Option<&DesktopStreamContext> {
+        match self {
+            Self::Ready(ctx) => Some(ctx),
+            Self::Uninitialized | Self::RetryBackoff { .. } | Self::Unavailable => None,
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut DesktopStreamContext> {
+        match self {
+            Self::Ready(ctx) => Some(ctx),
+            Self::Uninitialized | Self::RetryBackoff { .. } | Self::Unavailable => None,
+        }
+    }
+
+    fn ensure_initialized(
+        &mut self,
+        now: Instant,
+        force: bool,
+        create: impl FnOnce() -> balvr_common::anyhow::Result<DesktopStreamContext>,
+    ) -> Option<&mut DesktopStreamContext> {
+        match *self {
+            Self::Ready(_) => return self.as_mut(),
+            Self::Unavailable => return None,
+            Self::RetryBackoff { retry_at, .. } if !force && now < retry_at => return None,
+            Self::Uninitialized | Self::RetryBackoff { .. } => {}
+        }
+        let next_attempts = match *self {
+            Self::RetryBackoff { attempts, .. } => attempts.saturating_add(1),
+            _ => 1,
+        };
+        match create() {
+            Ok(ctx) => {
+                *self = Self::Ready(Box::new(ctx));
+                self.as_mut()
+            }
+            Err(error) => {
+                if next_attempts >= VR_OVERLAY_MAX_INIT_ATTEMPTS {
+                    error!(
+                        "Failed to initialize VR overlay host after {next_attempts} attempts; disabling for this session: {error:#}"
+                    );
+                    *self = Self::Unavailable;
+                } else {
+                    error!(
+                        "Failed to initialize VR overlay host (attempt {next_attempts}/{VR_OVERLAY_MAX_INIT_ATTEMPTS}): {error:#}"
+                    );
+                    *self = Self::RetryBackoff {
+                        retry_at: now + VR_OVERLAY_INIT_RETRY,
+                        attempts: next_attempts,
+                    };
+                }
+                None
+            }
+        }
+    }
+}
+
 /// The running stream: a VR game view (with its optional in-VR desktop overlay) or a desktop session.
 enum ActiveStream {
     Vr {
         stream: StreamContext,
-        overlay: Option<DesktopStreamContext>,
+        overlay: VrOverlayState,
     },
     Desktop(DesktopStreamContext),
 }
@@ -365,14 +435,18 @@ enum FrameLayers<'a, 'b> {
     Desktop(DesktopFrame<'a>),
 }
 
-/// Explicit lifecycle for the OpenXR passthrough layer, including stall-recovery recreation and
-/// retry backoff so stale recreate/retry timers can never outlive a session stop or recreate.
+/// Explicit lifecycle for the OpenXR passthrough layer, including unsupported runtimes,
+/// stall-recovery recreation, owned stall timestamps, and retry backoff.
 enum PassthroughState<'a> {
+    Unsupported,
     Off,
     RetryBackoff {
         retry_at: Instant,
     },
-    Active(PassthroughLayer<'a>),
+    Active {
+        layer: PassthroughLayer<'a>,
+        last_frame_began: Option<Instant>,
+    },
     PendingRecreate {
         layer: PassthroughLayer<'a>,
         frames_left: u32,
@@ -380,85 +454,132 @@ enum PassthroughState<'a> {
 }
 
 impl<'a> PassthroughState<'a> {
+    fn new(xr_session: &xr::Session<xr::Vulkan>) -> Self {
+        if PassthroughLayer::supported(xr_session) {
+            Self::Off
+        } else {
+            Self::Unsupported
+        }
+    }
+
+    fn on_session_stop(&mut self) {
+        if !matches!(*self, Self::Unsupported) {
+            *self = Self::Off;
+        }
+    }
+
     fn clear(&mut self) {
-        *self = Self::Off;
+        self.on_session_stop();
     }
 
     fn is_active(&self) -> bool {
-        matches!(self, Self::Active(_) | Self::PendingRecreate { .. })
+        matches!(self, Self::Active { .. } | Self::PendingRecreate { .. })
     }
 
     fn layer(&self) -> Option<&xr::CompositionLayerBase<'a, xr::Vulkan>> {
         match self {
-            Self::Active(layer) | Self::PendingRecreate { layer, .. } => Some(layer),
-            Self::Off | Self::RetryBackoff { .. } => None,
+            Self::Active { layer, .. } | Self::PendingRecreate { layer, .. } => Some(layer),
+            Self::Unsupported | Self::Off | Self::RetryBackoff { .. } => None,
         }
     }
 
-    fn create_or_off(&mut self, xr_session: &'a xr::Session<xr::Vulkan>, platform: Platform) {
+    fn try_create(
+        &mut self,
+        xr_session: &'a xr::Session<xr::Vulkan>,
+        platform: Platform,
+        now: Instant,
+    ) {
+        if matches!(*self, Self::Unsupported) {
+            return;
+        }
         // Drop any old layer first: runtimes keep one passthrough at a time.
         *self = Self::Off;
-        if let Some(layer) = create_passthrough_layer(xr_session, platform) {
-            *self = Self::Active(layer);
-        }
+        *self = match create_passthrough_layer(xr_session, platform) {
+            Some(layer) => Self::Active {
+                layer,
+                last_frame_began: None,
+            },
+            None => Self::RetryBackoff {
+                retry_at: now + PASSTHROUGH_RETRY,
+            },
+        };
     }
 
     fn sync(&mut self, xr_session: &'a xr::Session<xr::Vulkan>, platform: Platform, want: bool) {
-        if want && !self.is_active() {
-            self.create_or_off(xr_session, platform);
-        } else if !want {
+        if matches!(*self, Self::Unsupported) {
+            return;
+        }
+        if !want {
             *self = Self::Off;
+            return;
+        }
+        let now = Instant::now();
+        match *self {
+            Self::Off => self.try_create(xr_session, platform, now),
+            Self::RetryBackoff { retry_at } if now >= retry_at => {
+                self.try_create(xr_session, platform, now);
+            }
+            Self::RetryBackoff { .. }
+            | Self::Active { .. }
+            | Self::PendingRecreate { .. }
+            | Self::Unsupported => {}
         }
     }
 
     fn recreate_if_active(&mut self, xr_session: &'a xr::Session<xr::Vulkan>, platform: Platform) {
         if self.is_active() {
-            self.create_or_off(xr_session, platform);
+            self.try_create(xr_session, platform, Instant::now());
         }
     }
 
-    fn retry_if_needed(
+    fn on_frame_begin(
         &mut self,
         xr_session: &'a xr::Session<xr::Vulkan>,
         platform: Platform,
+        now: Instant,
         want: bool,
     ) {
-        if !want || !PassthroughLayer::supported(xr_session) {
+        if matches!(*self, Self::Unsupported) {
             return;
         }
-        let now = Instant::now();
-        let ready = match *self {
-            Self::Off => true,
-            Self::RetryBackoff { retry_at } => now >= retry_at,
-            Self::Active(_) | Self::PendingRecreate { .. } => false,
-        };
-        if ready {
-            *self = match create_passthrough_layer(xr_session, platform) {
-                Some(layer) => Self::Active(layer),
-                None => Self::RetryBackoff {
-                    retry_at: now + PASSTHROUGH_RETRY,
-                },
-            };
+        if !want {
+            *self = Self::Off;
+            return;
         }
-    }
-
-    fn schedule_recreate(&mut self, frames_left: u32) {
-        if let Self::Active(layer) | Self::PendingRecreate { layer, .. } =
-            std::mem::replace(self, Self::Off)
-        {
-            *self = Self::PendingRecreate { layer, frames_left };
-        }
-    }
-
-    fn tick_recreate(&mut self, xr_session: &'a xr::Session<xr::Vulkan>, platform: Platform) {
         match self {
+            Self::Off => self.try_create(xr_session, platform, now),
+            Self::RetryBackoff { retry_at } => {
+                if now >= *retry_at {
+                    self.try_create(xr_session, platform, now);
+                }
+            }
+            Self::Active {
+                last_frame_began, ..
+            } => {
+                if let Some(last) = *last_frame_began
+                    && now.saturating_duration_since(last) > PASSTHROUGH_STALL
+                {
+                    warn!(
+                        "No frame for {} ms; recreating the passthrough layer",
+                        now.saturating_duration_since(last).as_millis()
+                    );
+                    if let Self::Active { layer, .. } = std::mem::replace(self, Self::Off) {
+                        *self = Self::PendingRecreate {
+                            layer,
+                            frames_left: PASSTHROUGH_RECREATE_FRAMES,
+                        };
+                    }
+                } else {
+                    *last_frame_began = Some(now);
+                }
+            }
             Self::PendingRecreate { frames_left: 0, .. } => {
-                self.create_or_off(xr_session, platform);
+                self.try_create(xr_session, platform, now);
             }
             Self::PendingRecreate { frames_left, .. } => {
                 *frames_left -= 1;
             }
-            Self::Off | Self::RetryBackoff { .. } | Self::Active(_) => {}
+            Self::Unsupported => {}
         }
     }
 }
@@ -496,7 +617,7 @@ fn try_start_stream<'a>(
             }
             ActiveStream::Vr {
                 stream: context,
-                overlay: None,
+                overlay: VrOverlayState::Uninitialized,
             }
         }),
         ClientStreamConfig::Desktop(config) => DesktopStreamContext::new(
@@ -588,7 +709,7 @@ fn stop_xr_session(
             stopped_at: Instant::now(),
         }
     };
-    passthrough_layer.clear();
+    passthrough_layer.on_session_stop();
     // xrEndSession is only valid in STOPPING. Instance loss often skips that
     // state; a failed end is followed by destroying the session.
     if disconnect {
@@ -966,10 +1087,9 @@ pub fn entry_point() {
                     pico_color::app_files_dir().map(|dir| format!("{dir}/passthrough_shapes.json")),
                 ),
             ));
-            let mut passthrough_layer = PassthroughState::Off;
+            let mut passthrough_layer = PassthroughState::new(&xr_session);
             let mut configured_gpu_perf_level = None::<PerformanceLevel>;
             let mut passthrough_gpu_boosted = false;
-            let mut last_frame_began = None::<Instant>;
             // Applied once the session is running. Creating swapchains while the
             // session is stopped fails, and a config that arrives before the stream
             // exists used to be dropped, leaving the stream cleared to black.
@@ -1360,23 +1480,21 @@ pub fn entry_point() {
                 // the PC desktop sidecar until Edit Mode or a pinned panel is activated).
                 if session_state.is_running()
                     && let Some(ActiveStream::Vr { stream, overlay }) = &mut stream_context
-                    && overlay.is_none()
                 {
-                    match DesktopStreamContext::new_overlay(
-                        Arc::clone(&core_context),
-                        xr_session.clone(),
-                        Rc::clone(&graphics_context),
-                        Arc::clone(&interaction_context),
-                        Arc::clone(&shared_desktop_panel),
-                        Arc::clone(&shared_passthrough_shapes),
-                        default_view_resolution,
-                        UVec2::min(max_view_resolution, UVec2::splat(2160)),
-                        30.0,
-                        stream.enable_hdr(),
-                    ) {
-                        Ok(ctx) => *overlay = Some(ctx),
-                        Err(error) => error!("Failed to initialize VR overlay host: {error:#}"),
-                    }
+                    overlay.ensure_initialized(Instant::now(), false, || {
+                        DesktopStreamContext::new_overlay(
+                            Arc::clone(&core_context),
+                            xr_session.clone(),
+                            Rc::clone(&graphics_context),
+                            Arc::clone(&interaction_context),
+                            Arc::clone(&shared_desktop_panel),
+                            Arc::clone(&shared_passthrough_shapes),
+                            default_view_resolution,
+                            UVec2::min(max_view_resolution, UVec2::splat(2160)),
+                            VR_OVERLAY_REFRESH_RATE_HZ,
+                            stream.enable_hdr(),
+                        )
+                    });
                 }
 
                 if session_state.is_running()
@@ -1404,7 +1522,7 @@ pub fn entry_point() {
                         if let Some((codec, config_nal)) = pending_decoder_config.take() {
                             stream.maybe_initialize_decoder(codec, config_nal);
                         }
-                        if let Some(overlay) = overlay {
+                        if let Some(overlay) = overlay.as_mut() {
                             pending_desktop.drain_into(overlay);
                         }
                     }
@@ -1429,13 +1547,6 @@ pub fn entry_point() {
                     thread::sleep(Duration::from_millis(100));
                     continue;
                 }
-
-                // A stream that wants passthrough and has none asks again: the runtime can refuse
-                // a new one right after it tore the last one down.
-                let want_passthrough = stream_context
-                    .as_ref()
-                    .is_some_and(ActiveStream::wants_passthrough_layer);
-                passthrough_layer.retry_if_needed(&xr_session, platform, want_passthrough);
 
                 let frame_state = match xr_frame_waiter.wait() {
                     Ok(state) => state,
@@ -1493,29 +1604,16 @@ pub fn entry_point() {
                 // can happen while a stream starts. It sends no event, and the layer kept here is
                 // then submitted dead, black around the panels. A few frames after such a stall,
                 // once the runtime is done, the layer is created again.
-                let frame_began = Instant::now();
-                if let Some(last) = last_frame_began
-                    && frame_began - last > PASSTHROUGH_STALL
-                    && passthrough_layer.is_active()
-                {
-                    warn!(
-                        "No frame for {} ms; recreating the passthrough layer",
-                        (frame_began - last).as_millis()
-                    );
-                    passthrough_layer.schedule_recreate(PASSTHROUGH_RECREATE_FRAMES);
-                }
-                last_frame_began = Some(frame_began);
                 let want_passthrough = stream_context.as_ref().map_or(
                     lobby.wants_passthrough(),
                     ActiveStream::wants_passthrough_layer,
                 );
-                sync_passthrough_layer(
+                passthrough_layer.on_frame_begin(
                     &xr_session,
                     platform,
+                    Instant::now(),
                     want_passthrough,
-                    &mut passthrough_layer,
                 );
-                passthrough_layer.tick_recreate(&xr_session, platform);
 
                 // Boost GPU clocks while VR + passthrough share the Adreno GPU, and restore the
                 // configured level once passthrough turns off.
@@ -1751,30 +1849,23 @@ fn apply_capture_actions<'a>(
     default_view_resolution: UVec2,
     max_view_resolution: UVec2,
 ) {
-    let ensure_vr_overlay = |overlay: &mut Option<DesktopStreamContext>, vr_hdr: bool| {
-        if overlay.is_none() {
-            match DesktopStreamContext::new_overlay(
-                Arc::clone(core_context),
-                xr_session.clone(),
-                Rc::clone(graphics_context),
-                Arc::clone(interaction_context),
-                Arc::clone(shared_desktop_panel),
-                Arc::clone(shared_passthrough_shapes),
-                default_view_resolution,
-                UVec2::min(max_view_resolution, UVec2::splat(2160)),
-                90.0,
-                vr_hdr,
-            ) {
-                Ok(ctx) => {
-                    *overlay = Some(ctx);
-                }
-                Err(error) => {
-                    error!("Failed to initialize in-VR desktop overlay: {error:#}");
-                    return false;
-                }
-            }
-        }
-        true
+    let ensure_vr_overlay = |overlay: &mut VrOverlayState, vr_hdr: bool| -> bool {
+        overlay
+            .ensure_initialized(Instant::now(), true, || {
+                DesktopStreamContext::new_overlay(
+                    Arc::clone(core_context),
+                    xr_session.clone(),
+                    Rc::clone(graphics_context),
+                    Arc::clone(interaction_context),
+                    Arc::clone(shared_desktop_panel),
+                    Arc::clone(shared_passthrough_shapes),
+                    default_view_resolution,
+                    UVec2::min(max_view_resolution, UVec2::splat(2160)),
+                    VR_OVERLAY_REFRESH_RATE_HZ,
+                    vr_hdr,
+                )
+            })
+            .is_some()
     };
 
     for action in capture_button::drain() {
@@ -1925,7 +2016,7 @@ fn apply_quick_menu_actions<'a>(
         match action {
             quick_menu::QuickMenuAction::ResumeGame => {
                 if let Some(ActiveStream::Vr {
-                    overlay: Some(overlay),
+                    overlay: VrOverlayState::Ready(overlay),
                     ..
                 }) = stream_context.as_mut()
                 {

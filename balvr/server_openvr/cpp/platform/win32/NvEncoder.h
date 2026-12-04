@@ -264,10 +264,23 @@ protected:
         NV_ENC_BUFFER_FORMAT eBufferFormat, uint32_t nOutputDelay, bool bMotionEstimationOnly, bool bOutputInVideoMemory = false, bool bDX12Encode = false,
         bool bUseIVFContainer = true);
 
+    enum class NvEncoderState : uint8_t {
+        Unloaded,
+        ApiLoaded,
+        SessionOpen,
+        Initializing,
+        Ready,
+        Destroyed,
+    };
+
     /**
     *  @brief This function is used to check if hardware encoder is properly initialized.
     */
-    bool IsHWEncoderInitialized() const { return m_hEncoder != NULL && m_bEncoderInitialized; }
+    bool IsHWEncoderInitialized() const { return m_hEncoder != NULL && m_state == NvEncoderState::Ready; }
+    bool IsEncoderInitializingOrReady() const {
+        return m_hEncoder != NULL
+            && (m_state == NvEncoderState::Initializing || m_state == NvEncoderState::Ready);
+    }
 
     /**
     *  @brief This function is used to register CUDA, D3D or OpenGL input buffers with NvEncodeAPI.
@@ -438,7 +451,7 @@ private:
     void *m_pDevice;
     NV_ENC_DEVICE_TYPE m_eDeviceType;
     NV_ENC_CONFIG m_encodeConfig = {};
-    bool m_bEncoderInitialized = false;
+    NvEncoderState m_state = NvEncoderState::Unloaded;
     uint32_t m_nExtraOutputDelay = 3; // To ensure encode and graphics can work in parallel, m_nExtraOutputDelay should be set to at least 1
     std::vector<NV_ENC_OUTPUT_PTR> m_vBitstreamOutputBuffer;
     std::vector<NV_ENC_OUTPUT_PTR> m_vMVDataOutputBuffer;

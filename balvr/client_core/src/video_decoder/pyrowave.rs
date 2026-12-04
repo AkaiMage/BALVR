@@ -181,6 +181,9 @@ struct ActiveFrames {
 enum FramesState {
     Uninitialized,
     Active(ActiveFrames),
+    /// Decoder exited; retain the `OutputPool` so any live `PyroWaveLease` keeps its backing
+    /// `AHardwareBuffer`s valid until dropped, while dropping `ready`/`slots` immediately.
+    Closed(Option<OutputPool>),
 }
 
 struct PyroWaveLease {
@@ -209,45 +212,60 @@ struct Job {
     payload: Vec<u8>,
 }
 
-#[derive(Default)]
-struct JobQueue {
-    pending: Option<Job>,
-    /// Recycled payload buffer returned by `decode_loop` so `push_frame` avoids a 150 KB–1.4 MB
-    /// heap allocation on `vr_video_receive_loop` every frame.
-    recycle: Option<Vec<u8>>,
+enum JobQueueState {
+    Open {
+        pending: Option<Job>,
+        /// Recycled payload buffer returned by `decode_loop` so `push_frame` avoids a
+        /// 150 KB–1.4 MB heap allocation on `vr_video_receive_loop` every frame.
+        recycle: Option<Vec<u8>>,
+    },
+    Closed,
+}
+
+impl Default for JobQueueState {
+    fn default() -> Self {
+        Self::Open {
+            pending: None,
+            recycle: None,
+        }
+    }
 }
 
 pub struct DecoderSink {
-    queue: Arc<Mutex<JobQueue>>,
+    queue: Arc<Mutex<JobQueueState>>,
     notify: Arc<Condvar>,
-    running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl DecoderSink {
     pub fn push_frame(&mut self, timestamp: Duration, payload: &[u8]) -> bool {
-        if payload.is_empty() || !self.running.load(Ordering::Relaxed) {
+        if payload.is_empty() {
             return false;
         }
         // Keep one allocation across frames: take the recycled buffer (or overwrite an unconsumed
         // pending job's buffer) in a single lock acquisition, copy outside the lock, then publish.
         let mut buffer = {
             let mut queue = self.queue.lock();
-            queue
-                .pending
-                .take()
-                .map(|job| job.payload)
-                .or_else(|| queue.recycle.take())
-                .unwrap_or_default()
+            match &mut *queue {
+                JobQueueState::Open { pending, recycle } => pending
+                    .take()
+                    .map(|job| job.payload)
+                    .or_else(|| recycle.take())
+                    .unwrap_or_default(),
+                JobQueueState::Closed => return false,
+            }
         };
         buffer.clear();
         buffer.extend_from_slice(payload);
         let mut queue = self.queue.lock();
-        if let Some(old) = queue.pending.replace(Job {
+        let JobQueueState::Open { pending, recycle } = &mut *queue else {
+            return false;
+        };
+        if let Some(old) = pending.replace(Job {
             timestamp,
             payload: buffer,
         }) {
-            queue.recycle = Some(old.payload);
+            *recycle = Some(old.payload);
         }
         self.notify.notify_one();
         true
@@ -256,8 +274,11 @@ impl DecoderSink {
 
 impl Drop for DecoderSink {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
-        self.notify.notify_one();
+        {
+            let mut queue = self.queue.lock();
+            *queue = JobQueueState::Closed;
+            self.notify.notify_all();
+        }
         if let Some(thread) = self.thread.take() {
             // The decode thread can be inside a GPU wait that never returns.
             // Detach it instead of freezing whichever thread drops the sink.
@@ -281,7 +302,7 @@ impl DecoderSource {
         let frames = self.frames.lock();
         match &*frames {
             FramesState::Active(active) => active.ready.back().map(|entry| entry.timestamp),
-            FramesState::Uninitialized => None,
+            FramesState::Uninitialized | FramesState::Closed(_) => None,
         }
     }
 
@@ -292,7 +313,7 @@ impl DecoderSource {
                 .ready
                 .iter()
                 .any(|entry| entry.timestamp == timestamp),
-            FramesState::Uninitialized => false,
+            FramesState::Uninitialized | FramesState::Closed(_) => false,
         }
     }
 
@@ -304,7 +325,7 @@ impl DecoderSource {
             if let Some(frame) = take_ready(&self.frames, &mut frames) {
                 return Some(frame);
             }
-            if Instant::now() >= deadline {
+            if matches!(*frames, FramesState::Closed(_)) || Instant::now() >= deadline {
                 return None;
             }
             self.notify.wait_until(&mut frames, deadline);
@@ -318,7 +339,10 @@ impl DecoderSource {
         let mut frames = self.frames.lock();
         loop {
             let frame = take_ready_at(&self.frames, &mut frames, timestamp);
-            if !matches!(frame, FrameAt::Pending) || Instant::now() >= deadline {
+            if !matches!(frame, FrameAt::Pending)
+                || matches!(*frames, FramesState::Closed(_))
+                || Instant::now() >= deadline
+            {
                 return frame;
             }
             self.notify.wait_until(&mut frames, deadline);
@@ -423,16 +447,14 @@ pub fn create(
     config: VideoDecoderConfig,
     report_frame_decoded: impl Fn(Result<Duration>) + Send + Sync + 'static,
 ) -> (DecoderSink, DecoderSource) {
-    let queue = Arc::new(Mutex::new(JobQueue::default()));
+    let queue = Arc::new(Mutex::new(JobQueueState::default()));
     let notify = Arc::new(Condvar::new());
-    let running = Arc::new(AtomicBool::new(true));
     let frames = Arc::new(Mutex::new(FramesState::Uninitialized));
     let ready_notify = Arc::new(Condvar::new());
 
     let thread = thread::spawn({
         let queue = Arc::clone(&queue);
         let notify = Arc::clone(&notify);
-        let running = Arc::clone(&running);
         let frames = Arc::clone(&frames);
         let ready_notify = Arc::clone(&ready_notify);
         move || {
@@ -441,7 +463,6 @@ pub fn create(
                 report_frame_decoded,
                 queue,
                 notify,
-                running,
                 frames,
                 ready_notify,
             )
@@ -452,7 +473,6 @@ pub fn create(
         DecoderSink {
             queue,
             notify,
-            running,
             thread: Some(thread),
         },
         DecoderSource {
@@ -549,15 +569,47 @@ fn init_gpu_decoder(width: i32, height: i32, chroma: i32) -> Result<(Arc<GpuDeco
     Ok((gpu, OutputPool::Ahb(buffers)))
 }
 
+struct DecodeExitGuard {
+    queue: Arc<Mutex<JobQueueState>>,
+    notify: Arc<Condvar>,
+    frames: Arc<Mutex<FramesState>>,
+    ready_notify: Arc<Condvar>,
+}
+
+impl Drop for DecodeExitGuard {
+    fn drop(&mut self) {
+        {
+            let mut queue = self.queue.lock();
+            *queue = JobQueueState::Closed;
+            self.notify.notify_all();
+        }
+        {
+            let mut frames = self.frames.lock();
+            let prev = std::mem::replace(&mut *frames, FramesState::Closed(None));
+            *frames = match prev {
+                FramesState::Active(active) => FramesState::Closed(Some(active.pool)),
+                FramesState::Uninitialized => FramesState::Closed(None),
+                FramesState::Closed(pool) => FramesState::Closed(pool),
+            };
+            self.ready_notify.notify_all();
+        }
+    }
+}
+
 fn decode_loop(
     config: VideoDecoderConfig,
     report_frame_decoded: impl Fn(Result<Duration>),
-    queue: Arc<Mutex<JobQueue>>,
+    queue: Arc<Mutex<JobQueueState>>,
     notify: Arc<Condvar>,
-    running: Arc<AtomicBool>,
     frames: Arc<Mutex<FramesState>>,
     ready_notify: Arc<Condvar>,
 ) {
+    let _exit_guard = DecodeExitGuard {
+        queue: Arc::clone(&queue),
+        notify: Arc::clone(&notify),
+        frames: Arc::clone(&frames),
+        ready_notify: Arc::clone(&ready_notify),
+    };
     crate::raise_thread_priority();
     let (width, height, chroma) = match parse_config(&config.config_buffer) {
         Ok(size) => size,
@@ -593,10 +645,17 @@ fn decode_loop(
     loop {
         let job = {
             let mut queue = queue.lock();
-            while queue.pending.is_none() && running.load(Ordering::Relaxed) {
-                notify.wait(&mut queue);
+            loop {
+                match &mut *queue {
+                    JobQueueState::Open { pending, .. } => {
+                        if let Some(job) = pending.take() {
+                            break Some(job);
+                        }
+                        notify.wait(&mut queue);
+                    }
+                    JobQueueState::Closed => break None,
+                }
             }
-            queue.pending.take()
         };
         let Some(job) = job else {
             break;
@@ -614,8 +673,10 @@ fn decode_loop(
         // Return the payload Vec to the sink so `push_frame` can reuse its backing allocation.
         {
             let mut queue = queue.lock();
-            if queue.recycle.is_none() {
-                queue.recycle = Some(job.payload);
+            if let JobQueueState::Open { recycle, .. } = &mut *queue
+                && recycle.is_none()
+            {
+                *recycle = Some(job.payload);
             }
         }
         match result {
@@ -631,16 +692,6 @@ fn decode_loop(
                 report_frame_decoded(Ok(job.timestamp));
             }
             Err(error) => error!("PyroWave dropped a frame: {error:#}"),
-        }
-    }
-
-    // Clear unconsumed ready frames so their `Arc<GpuDecoder>` refs release immediately; any
-    // frame still leased by the renderer will drop `GpuDecoder` cleanly once queue 0 finishes.
-    if let FramesState::Active(active) = &mut *frames.lock() {
-        for dropped in active.ready.drain(..) {
-            if active.slots[dropped.index] == SlotState::Ready {
-                active.slots[dropped.index] = SlotState::Free;
-            }
         }
     }
 }

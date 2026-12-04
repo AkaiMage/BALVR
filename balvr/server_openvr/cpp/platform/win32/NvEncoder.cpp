@@ -38,21 +38,40 @@ NvEncoder::NvEncoder(NV_ENC_DEVICE_TYPE eDeviceType, void *pDevice, uint32_t nWi
     m_nExtraOutputDelay(nExtraOutputDelay), 
     m_hEncoder(nullptr)
 {
-    LoadNvEncApi();
-
-    if (!m_nvenc.nvEncOpenEncodeSession) 
+    try
     {
-        m_nEncoderBuffer = 0;
-        NVENC_THROW_ERROR("EncodeAPI not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
-    }
+        LoadNvEncApi();
+        m_state = NvEncoderState::ApiLoaded;
 
-    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS encodeSessionExParams = { NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER };
-    encodeSessionExParams.device = m_pDevice;
-    encodeSessionExParams.deviceType = m_eDeviceType;
-    encodeSessionExParams.apiVersion = NVENCAPI_VERSION;
-    void *hEncoder = NULL;
-    NVENC_API_CALL(m_nvenc.nvEncOpenEncodeSessionEx(&encodeSessionExParams, &hEncoder));
-    m_hEncoder = hEncoder;
+        if (!m_nvenc.nvEncOpenEncodeSession) 
+        {
+            m_nEncoderBuffer = 0;
+            NVENC_THROW_ERROR("EncodeAPI not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
+        }
+
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS encodeSessionExParams = { NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER };
+        encodeSessionExParams.device = m_pDevice;
+        encodeSessionExParams.deviceType = m_eDeviceType;
+        encodeSessionExParams.apiVersion = NVENCAPI_VERSION;
+        void *hEncoder = NULL;
+        NVENC_API_CALL(m_nvenc.nvEncOpenEncodeSessionEx(&encodeSessionExParams, &hEncoder));
+        m_hEncoder = hEncoder;
+        m_state = NvEncoderState::SessionOpen;
+    }
+    catch (...)
+    {
+        if (m_hModule)
+        {
+#if defined(_WIN32)
+            FreeLibrary((HMODULE)m_hModule);
+#else
+            dlclose(m_hModule);
+#endif
+            m_hModule = nullptr;
+        }
+        m_state = NvEncoderState::Unloaded;
+        throw;
+    }
 }
 
 void NvEncoder::LoadNvEncApi()
@@ -337,7 +356,7 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS* pEncoderParams)
 
     NVENC_API_CALL(m_nvenc.nvEncInitializeEncoder(m_hEncoder, &m_initializeParams));
 
-    m_bEncoderInitialized = true;
+    m_state = NvEncoderState::Initializing;
     m_nWidth = m_initializeParams.encodeWidth;
     m_nHeight = m_initializeParams.encodeHeight;
     m_nMaxEncodeWidth = m_initializeParams.maxEncodeWidth;
@@ -346,45 +365,54 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS* pEncoderParams)
     m_nEncoderBuffer = m_encodeConfig.frameIntervalP + m_encodeConfig.rcParams.lookaheadDepth + m_nExtraOutputDelay;
     m_nOutputDelay = m_nEncoderBuffer - 1;
 
-    if (!m_bOutputInVideoMemory)
+    try
     {
-        m_vpCompletionEvent.resize(m_nEncoderBuffer, nullptr);
-    }
-
-#if defined(_WIN32)
-    for (uint32_t i = 0; i < m_vpCompletionEvent.size(); i++) 
-    {
-        m_vpCompletionEvent[i] = CreateEvent(NULL, FALSE, FALSE, NULL);
-        if (!m_bIsDX12Encode)
-        {
-            NV_ENC_EVENT_PARAMS eventParams = { NV_ENC_EVENT_PARAMS_VER };
-            eventParams.completionEvent = m_vpCompletionEvent[i];
-            m_nvenc.nvEncRegisterAsyncEvent(m_hEncoder, &eventParams);
-        }
-    }
-#endif
-
-    m_vMappedInputBuffers.resize(m_nEncoderBuffer, nullptr);
-
-    if (m_bMotionEstimationOnly)
-    {
-        m_vMappedRefBuffers.resize(m_nEncoderBuffer, nullptr);
-
         if (!m_bOutputInVideoMemory)
         {
-            InitializeMVOutputBuffer();
+            m_vpCompletionEvent.resize(m_nEncoderBuffer, nullptr);
         }
-    }
-    else
-    {
-        if (!m_bOutputInVideoMemory && !m_bIsDX12Encode)
-        {
-            m_vBitstreamOutputBuffer.resize(m_nEncoderBuffer, nullptr);
-            InitializeBitstreamBuffer();
-        }
-    }
 
-    AllocateInputBuffers(m_nEncoderBuffer);
+#if defined(_WIN32)
+        for (uint32_t i = 0; i < m_vpCompletionEvent.size(); i++) 
+        {
+            m_vpCompletionEvent[i] = CreateEvent(NULL, FALSE, FALSE, NULL);
+            if (!m_bIsDX12Encode)
+            {
+                NV_ENC_EVENT_PARAMS eventParams = { NV_ENC_EVENT_PARAMS_VER };
+                eventParams.completionEvent = m_vpCompletionEvent[i];
+                m_nvenc.nvEncRegisterAsyncEvent(m_hEncoder, &eventParams);
+            }
+        }
+#endif
+
+        m_vMappedInputBuffers.resize(m_nEncoderBuffer, nullptr);
+
+        if (m_bMotionEstimationOnly)
+        {
+            m_vMappedRefBuffers.resize(m_nEncoderBuffer, nullptr);
+
+            if (!m_bOutputInVideoMemory)
+            {
+                InitializeMVOutputBuffer();
+            }
+        }
+        else
+        {
+            if (!m_bOutputInVideoMemory && !m_bIsDX12Encode)
+            {
+                m_vBitstreamOutputBuffer.resize(m_nEncoderBuffer, nullptr);
+                InitializeBitstreamBuffer();
+            }
+        }
+
+        AllocateInputBuffers(m_nEncoderBuffer);
+        m_state = NvEncoderState::Ready;
+    }
+    catch (...)
+    {
+        m_state = NvEncoderState::SessionOpen;
+        throw;
+    }
 }
 
 void NvEncoder::DestroyEncoder()
@@ -437,17 +465,25 @@ void NvEncoder::DestroyHWEncoder()
 
     m_hEncoder = nullptr;
 
-    m_bEncoderInitialized = false;
+    m_state = NvEncoderState::Destroyed;
 }
 
 const NvEncInputFrame* NvEncoder::GetNextInputFrame()
 {
+    if (!IsHWEncoderInitialized() || m_nEncoderBuffer <= 0)
+    {
+        NVENC_THROW_ERROR("Encoder not initialized", NV_ENC_ERR_ENCODER_NOT_INITIALIZED);
+    }
     int i = m_iToSend % m_nEncoderBuffer;
     return &m_vInputFrames[i];
 }
 
 const NvEncInputFrame* NvEncoder::GetNextReferenceFrame()
 {
+    if (!IsHWEncoderInitialized() || m_nEncoderBuffer <= 0)
+    {
+        NVENC_THROW_ERROR("Encoder not initialized", NV_ENC_ERR_ENCODER_NOT_INITIALIZED);
+    }
     int i = m_iToSend % m_nEncoderBuffer;
     return &m_vReferenceFrames[i];
 }
@@ -471,7 +507,7 @@ void NvEncoder::MapResources(uint32_t bfrIdx)
 void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_PIC_PARAMS *pPicParams)
 {
     vPacket.clear();
-    if (!IsHWEncoderInitialized())
+    if (!IsHWEncoderInitialized() || m_nEncoderBuffer <= 0)
     {
         NVENC_THROW_ERROR("Encoder device not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
     }
@@ -480,10 +516,26 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_P
 
     MapResources(bfrIdx);
 
+    struct MappedSlotGuard {
+        NvEncoder* self;
+        int idx;
+        bool active = true;
+        ~MappedSlotGuard() {
+            if (!active || !self->m_hEncoder) {
+                return;
+            }
+            if (self->m_vMappedInputBuffers[idx]) {
+                self->m_nvenc.nvEncUnmapInputResource(self->m_hEncoder, self->m_vMappedInputBuffers[idx]);
+                self->m_vMappedInputBuffers[idx] = nullptr;
+            }
+        }
+    } unmapOnError{ this, bfrIdx };
+
     NVENCSTATUS nvStatus = DoEncode(m_vMappedInputBuffers[bfrIdx], m_vBitstreamOutputBuffer[bfrIdx], pPicParams);
 
     if (nvStatus == NV_ENC_SUCCESS || nvStatus == NV_ENC_ERR_NEED_MORE_INPUT)
     {
+        unmapOnError.active = false;
         m_iToSend++;
         GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
     }
@@ -495,7 +547,7 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_P
 
 void NvEncoder::RunMotionEstimation(std::vector<uint8_t> &mvData)
 {
-    if (!m_hEncoder)
+    if (!IsHWEncoderInitialized() || m_nEncoderBuffer <= 0)
     {
         NVENC_THROW_ERROR("Encoder Initialization failed", NV_ENC_ERR_NO_ENCODE_DEVICE);
         return;
@@ -505,10 +557,30 @@ void NvEncoder::RunMotionEstimation(std::vector<uint8_t> &mvData)
 
     MapResources(bfrIdx);
 
+    struct MappedMeGuard {
+        NvEncoder* self;
+        uint32_t idx;
+        bool active = true;
+        ~MappedMeGuard() {
+            if (!active || !self->m_hEncoder) {
+                return;
+            }
+            if (self->m_vMappedInputBuffers[idx]) {
+                self->m_nvenc.nvEncUnmapInputResource(self->m_hEncoder, self->m_vMappedInputBuffers[idx]);
+                self->m_vMappedInputBuffers[idx] = nullptr;
+            }
+            if (self->m_bMotionEstimationOnly && self->m_vMappedRefBuffers[idx]) {
+                self->m_nvenc.nvEncUnmapInputResource(self->m_hEncoder, self->m_vMappedRefBuffers[idx]);
+                self->m_vMappedRefBuffers[idx] = nullptr;
+            }
+        }
+    } unmapOnError{ this, bfrIdx };
+
     NVENCSTATUS nvStatus = DoMotionEstimation(m_vMappedInputBuffers[bfrIdx], m_vMappedRefBuffers[bfrIdx], m_vMVDataOutputBuffer[bfrIdx]);
 
     if (nvStatus == NV_ENC_SUCCESS)
     {
+        unmapOnError.active = false;
         m_iToSend++;
         std::vector<std::vector<uint8_t>> vPacket;
         GetEncodedPacket(m_vMVDataOutputBuffer, vPacket, true);
@@ -562,6 +634,10 @@ NVENCSTATUS NvEncoder::DoEncode(NV_ENC_INPUT_PTR inputBuffer, NV_ENC_OUTPUT_PTR 
 
 void NvEncoder::SendEOS()
 {
+    if (!IsHWEncoderInitialized() || m_nEncoderBuffer <= 0)
+    {
+        NVENC_THROW_ERROR("Encoder device not initialized", NV_ENC_ERR_ENCODER_NOT_INITIALIZED);
+    }
     NV_ENC_PIC_PARAMS picParams = { NV_ENC_PIC_PARAMS_VER };
     picParams.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
     picParams.completionEvent = GetCompletionEvent(m_iToSend % m_nEncoderBuffer);

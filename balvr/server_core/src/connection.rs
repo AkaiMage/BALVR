@@ -899,22 +899,66 @@ mod tests {
     }
 
     #[test]
-    fn forgotten_wifi_fallback_stays_forgotten_until_replug() {
-        use super::WifiFallbackProbe;
+    fn wired_ready_flicker_during_wifi_switch_does_not_downgrade_scope() {
+        use super::{WIRED_SWITCH_WINDOW, WiredAttempt, WiredPreference};
 
+        let start = Instant::now();
+        let mut attempt = WiredAttempt::new();
+
+        // Cable plugged in while Wi-Fi is streaming and USB is ready.
+        assert_eq!(
+            attempt.observe(true, true, false, true, start),
+            WiredPreference::Wired
+        );
+        // Wi-Fi drops and wired_ready momentarily flickers false -> true.
+        assert_eq!(
+            attempt.observe(true, false, false, false, start + Duration::from_secs(1)),
+            WiredPreference::Wired
+        );
+        let flicker_back = start + Duration::from_secs(2);
+        assert_eq!(
+            attempt.observe(true, true, false, false, flicker_back),
+            WiredPreference::Wired
+        );
+        // Window expires without USB connecting: must still be exhausted against Wi-Fi.
+        assert_eq!(
+            attempt.observe(true, true, false, false, flicker_back + WIRED_SWITCH_WINDOW),
+            WiredPreference::GaveUp
+        );
+        assert!(attempt.exhausted_against_wifi());
+        assert_eq!(
+            attempt.observe(
+                true,
+                true,
+                false,
+                true,
+                flicker_back + WIRED_SWITCH_WINDOW + Duration::from_secs(1),
+            ),
+            WiredPreference::Wifi
+        );
+    }
+
+    #[test]
+    fn forgotten_wifi_fallback_stays_forgotten_until_replug() {
+        use super::{RETRY_CONNECT_MIN_INTERVAL, WifiFallbackProbe};
+
+        let mut now = Instant::now();
         let mut probe = WifiFallbackProbe::default();
-        assert!(!probe.wants_probe(false, false));
-        // Wi-Fi off at plug-in: keep probing until an address is saved.
-        assert!(probe.wants_probe(true, false));
-        assert!(probe.wants_probe(true, false));
+        assert!(!probe.probe_if_due(now, false, false));
+        // Wi-Fi off at plug-in: first probe is immediate, then throttled by RETRY_CONNECT_MIN_INTERVAL.
+        assert!(probe.probe_if_due(now, true, false));
+        assert!(!probe.probe_if_due(now, true, false));
+        now += RETRY_CONNECT_MIN_INTERVAL;
+        assert!(probe.probe_if_due(now, true, false));
         probe.mark_saved();
-        assert!(!probe.wants_probe(true, true));
+        now += RETRY_CONNECT_MIN_INTERVAL;
+        assert!(!probe.probe_if_due(now, true, true));
         // Forget in the dashboard while plugged in.
-        assert!(!probe.wants_probe(true, false));
-        assert!(!probe.wants_probe(true, false));
-        // Replug saves it again.
-        assert!(!probe.wants_probe(false, false));
-        assert!(probe.wants_probe(true, false));
+        assert!(!probe.probe_if_due(now, true, false));
+        assert!(!probe.probe_if_due(now + RETRY_CONNECT_MIN_INTERVAL, true, false));
+        // Replug resets throttle and saves it again immediately.
+        assert!(!probe.probe_if_due(now, false, false));
+        assert!(probe.probe_if_due(now, true, false));
     }
 
     #[test]
@@ -1113,16 +1157,22 @@ enum WiredPreference {
 /// a window that expired while nothing was streaming (`tried_against_wifi == false`) never tested
 /// USB against an awake headset. If a Wi-Fi stream later appears while USB is still ready, open
 /// one switch window against that live stream before giving up on USB.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwitchScope {
+    Idle,
+    AgainstWifi,
+}
+
 enum WiredAttempt {
     Absent,
     TryingWindow {
         was_ready: bool,
-        tried_against_wifi: bool,
+        scope: SwitchScope,
         until: Instant,
     },
     Exhausted {
         was_ready: bool,
-        tried_against_wifi: bool,
+        scope: SwitchScope,
     },
 }
 
@@ -1135,7 +1185,7 @@ impl WiredAttempt {
         matches!(
             *self,
             Self::Exhausted {
-                tried_against_wifi: true,
+                scope: SwitchScope::AgainstWifi,
                 ..
             }
         )
@@ -1157,63 +1207,75 @@ impl WiredAttempt {
         }
 
         let live_wifi = wired_ready && other_streaming;
+        let escalate = |scope: SwitchScope, against_wifi: bool| {
+            if scope == SwitchScope::AgainstWifi || against_wifi {
+                SwitchScope::AgainstWifi
+            } else {
+                SwitchScope::Idle
+            }
+        };
+
         match *self {
             Self::Absent => {
                 *self = Self::TryingWindow {
                     was_ready: wired_ready,
-                    tried_against_wifi: live_wifi,
+                    scope: escalate(SwitchScope::Idle, live_wifi),
                     until: now + WIRED_SWITCH_WINDOW,
                 };
                 WiredPreference::Wired
             }
-            Self::TryingWindow { was_ready, .. } | Self::Exhausted { was_ready, .. }
-                if wired_ready && !was_ready =>
-            {
+            Self::TryingWindow {
+                was_ready: false,
+                scope,
+                ..
+            } if wired_ready => {
                 *self = Self::TryingWindow {
                     was_ready: true,
-                    tried_against_wifi: other_streaming,
+                    scope: escalate(scope, other_streaming),
                     until: now + WIRED_SWITCH_WINDOW,
                 };
                 WiredPreference::Wired
             }
             Self::Exhausted {
-                tried_against_wifi: false,
+                was_ready: false, ..
+            } if wired_ready => {
+                *self = Self::TryingWindow {
+                    was_ready: true,
+                    scope: escalate(SwitchScope::Idle, other_streaming),
+                    until: now + WIRED_SWITCH_WINDOW,
+                };
+                WiredPreference::Wired
+            }
+            Self::Exhausted {
+                scope: SwitchScope::Idle,
                 ..
             } if live_wifi => {
                 *self = Self::TryingWindow {
                     was_ready: true,
-                    tried_against_wifi: true,
+                    scope: SwitchScope::AgainstWifi,
                     until: now + WIRED_SWITCH_WINDOW,
                 };
                 WiredPreference::Wired
             }
-            Self::TryingWindow {
-                tried_against_wifi,
-                until,
-                ..
-            } if now < until => {
+            Self::TryingWindow { scope, until, .. } if now < until => {
                 *self = Self::TryingWindow {
                     was_ready: wired_ready,
-                    tried_against_wifi: tried_against_wifi || live_wifi,
+                    scope: escalate(scope, live_wifi),
                     until,
                 };
                 WiredPreference::Wired
             }
-            Self::TryingWindow {
-                tried_against_wifi, ..
-            } => {
+            Self::TryingWindow { scope, .. } => {
                 *self = Self::Exhausted {
                     was_ready: wired_ready,
-                    tried_against_wifi: tried_against_wifi || live_wifi,
+                    scope: escalate(scope, live_wifi),
                 };
                 WiredPreference::GaveUp
             }
-            Self::Exhausted {
-                tried_against_wifi, ..
-            } => {
+            Self::Exhausted { scope, .. } => {
                 *self = Self::Exhausted {
                     was_ready: wired_ready,
-                    tried_against_wifi,
+                    scope,
                 };
                 WiredPreference::Wifi
             }
@@ -1251,12 +1313,18 @@ fn transport_step(
 
 /// Saves the headset Wi-Fi address once per cable plug-in. Forgetting the saved address in the
 /// dashboard holds until the cable is plugged in again.
-#[derive(Default)]
 enum WifiFallbackProbe {
-    #[default]
-    Pending,
+    Pending { next_probe_at: Option<Instant> },
     Saved,
     ForgottenUntilUnplug,
+}
+
+impl Default for WifiFallbackProbe {
+    fn default() -> Self {
+        Self::Pending {
+            next_probe_at: None,
+        }
+    }
 }
 
 impl WifiFallbackProbe {
@@ -1264,16 +1332,33 @@ impl WifiFallbackProbe {
         *self = Self::Saved;
     }
 
-    fn wants_probe(&mut self, device_present: bool, fallback_in_session: bool) -> bool {
+    fn probe_if_due(
+        &mut self,
+        now: Instant,
+        device_present: bool,
+        fallback_in_session: bool,
+    ) -> bool {
         if !device_present {
-            *self = Self::Pending;
+            *self = Self::Pending {
+                next_probe_at: None,
+            };
             return false;
         }
         if matches!(*self, Self::Saved) && !fallback_in_session {
             *self = Self::ForgottenUntilUnplug;
         }
 
-        matches!(*self, Self::Pending)
+        match self {
+            Self::Pending { next_probe_at } => {
+                if next_probe_at.is_none_or(|due| now >= due) {
+                    *next_probe_at = Some(now + RETRY_CONNECT_MIN_INTERVAL);
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Saved | Self::ForgottenUntilUnplug => false,
+        }
     }
 }
 
@@ -1391,7 +1476,6 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
     };
 
     let mut wired_connection = None;
-    let mut next_wifi_probe = Instant::now();
     let mut wifi_fallback_probe = WifiFallbackProbe::default();
     let mut wired_attempt = WiredAttempt::new();
 
@@ -1492,10 +1576,8 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                 .session()
                 .wired_fallback_hostname
                 .is_some();
-            if wifi_fallback_probe.wants_probe(device_present, fallback_in_session)
-                && Instant::now() >= next_wifi_probe
+            if wifi_fallback_probe.probe_if_due(Instant::now(), device_present, fallback_in_session)
             {
-                next_wifi_probe = Instant::now() + RETRY_CONNECT_MIN_INTERVAL;
                 match wired_connection.wifi_ipv4() {
                     Ok(Some(ip)) => {
                         remember_wireless_address(IpAddr::V4(ip));

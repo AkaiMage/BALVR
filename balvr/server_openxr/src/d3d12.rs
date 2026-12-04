@@ -4,8 +4,10 @@
 use std::{
     ffi::c_void,
     mem::ManuallyDrop,
+    num::NonZeroU64,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use windows::{
@@ -127,25 +129,95 @@ enum ResourceLayout {
 #[derive(Clone, Copy)]
 enum FenceOwnership {
     Unused,
-    Released { release_fence: u64 },
-    CompositorInFlight { release_fence: u64, done_fence: u64 },
+    AppOwned {
+        wait_fence: Option<NonZeroU64>,
+    },
+    Released {
+        release_fence: NonZeroU64,
+    },
+    CompositorInFlight {
+        release_fence: Option<NonZeroU64>,
+        done_fence: NonZeroU64,
+        prev_done_fence: Option<NonZeroU64>,
+    },
 }
 
 impl FenceOwnership {
     fn wait_target(self) -> u64 {
         match self {
-            Self::Unused => 0,
-            Self::Released { release_fence } => release_fence,
-            Self::CompositorInFlight { done_fence, .. } => done_fence,
+            Self::Unused | Self::AppOwned { .. } => 0,
+            Self::Released { release_fence } => release_fence.get(),
+            Self::CompositorInFlight { done_fence, .. } => done_fence.get(),
         }
     }
 
-    fn release_fence(self) -> u64 {
+    fn release_fence(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Unused | Self::AppOwned { .. } => None,
+            Self::Released { release_fence } => Some(release_fence),
+            Self::CompositorInFlight { release_fence, .. } => release_fence,
+        }
+    }
+
+    fn drop_wait_target(self) -> u64 {
         match self {
             Self::Unused => 0,
-            Self::Released { release_fence } | Self::CompositorInFlight { release_fence, .. } => {
-                release_fence
+            Self::AppOwned { wait_fence } => wait_fence.map_or(0, NonZeroU64::get),
+            Self::Released { release_fence } => release_fence.get(),
+            Self::CompositorInFlight { release_fence, .. } => {
+                release_fence.map_or(0, NonZeroU64::get)
             }
+        }
+    }
+}
+
+fn wait_for_fence(
+    fence: &ID3D12Fence,
+    raw_event: HANDLE,
+    expected: u64,
+    timeout_ms: u32,
+) -> Result<bool, ()> {
+    let deadline = if timeout_ms == u32::MAX {
+        None
+    } else {
+        Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+    };
+    loop {
+        let completed = unsafe { fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            return Err(());
+        }
+        if completed >= expected {
+            return Ok(true);
+        }
+        let remaining_ms = match deadline {
+            None => u32::MAX,
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Ok(false);
+                }
+                dl.saturating_duration_since(now)
+                    .as_millis()
+                    .min(u128::from(u32::MAX - 1)) as u32
+            }
+        };
+        if unsafe { fence.SetEventOnCompletion(expected, raw_event) }.is_err() {
+            return Err(());
+        }
+        let res = unsafe { WaitForSingleObject(raw_event, remaining_ms) };
+        if res == WAIT_OBJECT_0 {
+            // Re-check GetCompletedValue() in case a stale auto-reset signal from an earlier
+            // timed-out wait woke WaitForSingleObject before `expected` was reached.
+            continue;
+        } else if res == WAIT_TIMEOUT {
+            let completed = unsafe { fence.GetCompletedValue() };
+            if completed == u64::MAX {
+                return Err(());
+            }
+            return Ok(completed >= expected);
+        } else {
+            return Err(());
         }
     }
 }
@@ -176,12 +248,10 @@ unsafe impl Send for D3D12Image {}
 impl Drop for D3D12Image {
     fn drop(&mut self) {
         if let Some(sync) = &self.sync {
-            let target = sync.ownership.release_fence();
-            if target > 0 && unsafe { sync.fence.GetCompletedValue() } < target {
+            let target = sync.ownership.drop_wait_target();
+            if target > 0 {
                 let raw_event = HANDLE(sync.event.as_raw_handle());
-                if unsafe { sync.fence.SetEventOnCompletion(target, raw_event) }.is_ok() {
-                    unsafe { WaitForSingleObject(raw_event, 500) };
-                }
+                let _ = wait_for_fence(&sync.fence, raw_event, target, 500);
             }
         }
     }
@@ -223,31 +293,38 @@ impl D3D12Image {
         let Some(sync) = &mut self.sync else {
             return Ok(());
         };
-        let ResourceLayout::Direct {
-            wait_alloc,
-            wait_list,
-            state,
-        } = &mut sync.layout
-        else {
-            return Ok(());
-        };
-        if *state != DirectBarrierState::Common {
-            return Ok(());
-        }
-        unsafe {
-            wait_alloc.Reset()?;
-            wait_list.Reset(&*wait_alloc, None)?;
-            record_transition(
+        let submitted_barrier = match &mut sync.layout {
+            ResourceLayout::Direct {
+                wait_alloc,
                 wait_list,
-                &self.texture,
-                D3D12_RESOURCE_STATE_COMMON,
-                sync.app_state,
-            );
-            wait_list.Close()?;
-            let cmd: ID3D12CommandList = wait_list.cast()?;
-            sync.queue.ExecuteCommandLists(&[Some(cmd)]);
-        }
-        *state = DirectBarrierState::AppState;
+                state,
+            } if *state == DirectBarrierState::Common => {
+                unsafe {
+                    wait_alloc.Reset()?;
+                    wait_list.Reset(&*wait_alloc, None)?;
+                    record_transition(
+                        wait_list,
+                        &self.texture,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        sync.app_state,
+                    );
+                    wait_list.Close()?;
+                    let cmd: ID3D12CommandList = wait_list.cast()?;
+                    sync.queue.ExecuteCommandLists(&[Some(cmd)]);
+                }
+                *state = DirectBarrierState::AppState;
+                true
+            }
+            _ => false,
+        };
+        let wait_fence = if submitted_barrier {
+            sync.fence_value += 1;
+            unsafe { sync.queue.Signal(&sync.fence, sync.fence_value)? };
+            NonZeroU64::new(sync.fence_value)
+        } else {
+            None
+        };
+        sync.ownership = FenceOwnership::AppOwned { wait_fence };
         Ok(())
     }
 
@@ -334,9 +411,9 @@ impl D3D12Image {
         }
         sync.fence_value += 1;
         unsafe { sync.queue.Signal(&sync.fence, sync.fence_value)? };
-        sync.ownership = FenceOwnership::Released {
-            release_fence: sync.fence_value,
-        };
+        if let Some(release_fence) = NonZeroU64::new(sync.fence_value) {
+            sync.ownership = FenceOwnership::Released { release_fence };
+        }
         Ok(())
     }
 
@@ -346,24 +423,40 @@ impl D3D12Image {
             return (0, 0);
         };
         let release_fence = sync.ownership.release_fence();
+        let release_val = release_fence.map_or(0, NonZeroU64::get);
         if is_static {
-            return (release_fence, 0);
+            return (release_val, 0);
         }
+        let prev_done_fence = match sync.ownership {
+            FenceOwnership::CompositorInFlight { done_fence, .. } => Some(done_fence),
+            _ => None,
+        };
         sync.fence_value += 1;
-        let done_fence = sync.fence_value;
+        let done_fence = NonZeroU64::new(sync.fence_value).expect("fence_value > 0");
         sync.ownership = FenceOwnership::CompositorInFlight {
             release_fence,
             done_fence,
+            prev_done_fence,
         };
-        (release_fence, done_fence)
+        (release_val, done_fence.get())
     }
 
     /// Restores fence ownership if the compositor dropped the frame without signaling the fence.
     pub fn rollback_submit(&mut self) {
         if let Some(sync) = &mut self.sync
-            && let FenceOwnership::CompositorInFlight { release_fence, .. } = sync.ownership
+            && let FenceOwnership::CompositorInFlight {
+                release_fence,
+                prev_done_fence,
+                ..
+            } = sync.ownership
         {
-            sync.ownership = if release_fence > 0 {
+            sync.ownership = if let Some(prev) = prev_done_fence {
+                FenceOwnership::CompositorInFlight {
+                    release_fence,
+                    done_fence: prev,
+                    prev_done_fence: None,
+                }
+            } else if let Some(release_fence) = release_fence {
                 FenceOwnership::Released { release_fence }
             } else {
                 FenceOwnership::Unused
@@ -387,31 +480,8 @@ impl D3D12ImageWait {
         let Some(pending) = &self.0 else {
             return Ok(true);
         };
-        let completed = unsafe { pending.fence.GetCompletedValue() };
-        if completed == u64::MAX {
-            return Err(());
-        }
-        if completed >= pending.expected {
-            return Ok(true);
-        }
         let raw_event = HANDLE(pending.event.as_raw_handle());
-        if unsafe {
-            pending
-                .fence
-                .SetEventOnCompletion(pending.expected, raw_event)
-        }
-        .is_err()
-        {
-            return Err(());
-        }
-        let res = unsafe { WaitForSingleObject(raw_event, timeout_ms) };
-        if res == WAIT_OBJECT_0 {
-            Ok(true)
-        } else if res == WAIT_TIMEOUT {
-            Ok(false)
-        } else {
-            Err(())
-        }
+        wait_for_fence(&pending.fence, raw_event, pending.expected, timeout_ms)
     }
 }
 

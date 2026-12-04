@@ -573,15 +573,58 @@ struct Hold {
     repeat_at: Option<Instant>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Touch {
+#[derive(Clone, Copy, Debug)]
+struct TipContact {
+    tip: Vec3,
+    /// The tip dropped straight onto the keys.
+    surface: Vec3,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TouchState {
     /// Not near the keys.
     Away,
     /// Above the keys, ready to press.
-    Hover,
-    Pressed,
+    Hover(TipContact),
+    Pressed(TipContact),
     /// Came in from the side or reached through: presses nothing until it rises above the keys.
-    Blocked,
+    Blocked(TipContact),
+}
+
+impl TouchState {
+    #[inline]
+    fn is_away(self) -> bool {
+        matches!(self, Self::Away)
+    }
+
+    #[inline]
+    fn is_pressed(self) -> bool {
+        matches!(self, Self::Pressed(_))
+    }
+
+    #[inline]
+    fn tip_mark(self) -> Option<TipMark> {
+        match self {
+            Self::Away => None,
+            Self::Hover(c) | Self::Blocked(c) => Some(TipMark {
+                tip: c.tip,
+                surface: c.surface,
+                pressed: false,
+            }),
+            Self::Pressed(c) => Some(TipMark {
+                tip: c.tip,
+                surface: c.surface,
+                pressed: true,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShownKeyboard {
+    pose: Pose,
+    hovered: [Option<usize>; 2],
+    touch: [TouchState; 2],
 }
 
 /// Where a ray meets the keyboard's face.
@@ -605,8 +648,7 @@ pub struct TipMark {
 }
 
 pub struct VirtualKeyboard {
-    shown: bool,
-    pose: Pose,
+    visibility: Option<ShownKeyboard>,
     width: f32,
     keys: Vec<Key>,
     labels: Vec<String>,
@@ -616,9 +658,6 @@ pub struct VirtualKeyboard {
     /// What Caps Lock and Num Lock were toggled to here. The PC may have started either way.
     caps_lock: bool,
     num_lock: bool,
-    hovered: [Option<usize>; 2],
-    touch: [Touch; 2],
-    tips: [Option<TipMark>; 2],
     /// Index tips, when a tracked hand is poking. None keeps the controller aim's tip.
     poke_tips: [Option<Vec3>; 2],
     events: Vec<DesktopKey>,
@@ -640,8 +679,7 @@ impl VirtualKeyboard {
         let (keys, labels) = us_ansi();
         let modifiers = vec![Modifier::Off; keys.len()];
         Self {
-            shown: false,
-            pose: Pose::IDENTITY,
+            visibility: None,
             width: DEFAULT_WIDTH_M,
             keys,
             labels,
@@ -649,9 +687,6 @@ impl VirtualKeyboard {
             modifiers,
             caps_lock: false,
             num_lock: false,
-            hovered: [None; 2],
-            touch: [Touch::Away; 2],
-            tips: [None; 2],
             poke_tips: [None; 2],
             events: Vec::new(),
             haptics: Vec::new(),
@@ -670,25 +705,29 @@ impl VirtualKeyboard {
 
     #[inline]
     fn set_hovered(&mut self, hand: usize, key: Option<usize>) {
-        if self.hovered[hand] != key {
-            self.hovered[hand] = key;
+        if let Some(vis) = &mut self.visibility
+            && vis.hovered[hand] != key
+        {
+            vis.hovered[hand] = key;
             self.mark_visual_dirty();
         }
     }
 
     pub fn shown(&self) -> bool {
-        self.shown
+        self.visibility.is_some()
     }
 
     pub fn pose(&self) -> Pose {
-        self.pose
+        self.visibility.map_or(Pose::IDENTITY, |vis| vis.pose)
     }
 
     pub fn set_pose(&mut self, pose: Pose) {
-        self.pose = Pose {
-            orientation: pose.orientation.normalize(),
-            position: pose.position,
-        };
+        if let Some(vis) = &mut self.visibility {
+            vis.pose = Pose {
+                orientation: pose.orientation.normalize(),
+                position: pose.position,
+            };
+        }
     }
 
     pub fn size(&self) -> (f32, f32) {
@@ -713,27 +752,35 @@ impl VirtualKeyboard {
             Vec3::NEG_Z
         };
         let position = head.position + forward * POP_FORWARD_M - Vec3::Y * POP_BELOW_M;
-        self.pose = Pose {
+        let pose = Pose {
             orientation: facing(head.position, position),
             position,
         };
-        self.shown = true;
+        let had_hover = self.visibility.is_some_and(|vis| vis.hovered != [None; 2]);
+        self.visibility = Some(ShownKeyboard {
+            pose,
+            hovered: [None; 2],
+            touch: [TouchState::Away; 2],
+        });
+        if had_hover {
+            self.mark_visual_dirty();
+        }
     }
 
     /// Lets go of every key and modifier still down on the PC, then disappears.
     pub fn hide(&mut self) {
         self.release_everything();
-        self.shown = false;
-        if self.hovered != [None; 2] {
-            self.hovered = [None; 2];
+        let had_hover = self
+            .visibility
+            .take()
+            .is_some_and(|vis| vis.hovered != [None; 2]);
+        if had_hover {
             self.mark_visual_dirty();
         }
-        self.touch = [Touch::Away; 2];
-        self.tips = [None; 2];
     }
 
     pub fn toggle(&mut self, head: Pose) {
-        if self.shown {
+        if self.shown() {
             self.hide();
         } else {
             self.show(head);
@@ -757,26 +804,27 @@ impl VirtualKeyboard {
 
     /// The tip of each hand near the keys, for the ring drawn under it.
     pub fn tips(&self) -> [Option<TipMark>; 2] {
-        self.tips
+        match self.visibility {
+            Some(vis) => [vis.touch[0].tip_mark(), vis.touch[1].tip_mark()],
+            None => [None; 2],
+        }
     }
 
     /// Where `aim`'s ray meets the front of the keyboard.
     pub fn ray_hit(&self, aim: Pose) -> Option<KeyboardHit> {
-        if !self.shown {
-            return None;
-        }
-        let normal = self.pose.orientation * Vec3::Z;
+        let pose = self.visibility?.pose;
+        let normal = pose.orientation * Vec3::Z;
         let direction = aim.orientation * Vec3::NEG_Z;
         let denom = direction.dot(normal);
         if denom > -1e-4 {
             return None;
         }
-        let t = (self.pose.position - aim.position).dot(normal) / denom;
+        let t = (pose.position - aim.position).dot(normal) / denom;
         if t <= 0.0 {
             return None;
         }
         let point = aim.position + direction * t;
-        let local = self.pose.orientation.inverse() * (point - self.pose.position);
+        let local = pose.orientation.inverse() * (point - pose.position);
         let (width, height) = self.size();
         if local.x.abs() > width * 0.5 + 0.001 || local.y.abs() > height * 0.5 + 0.001 {
             return None;
@@ -813,15 +861,18 @@ impl VirtualKeyboard {
         if holding && !down {
             self.release(presser);
         }
-        if self.touch[hand] != Touch::Away {
+        let Some(vis) = self.visibility else {
+            return false;
+        };
+        if !vis.touch[hand].is_away() {
             return true;
         }
         let next_hover = hit.and_then(|(u, v)| self.key_at(u, v));
         self.set_hovered(hand, next_hover);
-        if rising && let Some(key) = self.hovered[hand] {
+        if rising && let Some(key) = next_hover {
             self.press(key, presser, now);
         }
-        hit.is_some() || self.holds.iter().any(|hold| hold.by == presser)
+        self.shown() && (hit.is_some() || self.holds.iter().any(|hold| hold.by == presser))
     }
 
     /// The keyboard is still holding a key for this hand's ray.
@@ -834,15 +885,22 @@ impl VirtualKeyboard {
     /// Moves each hand's tip over the keys, pressing and releasing what it pokes. Returns which
     /// hands are near enough that their rays should leave the keyboard alone.
     pub fn poll_touch(&mut self, aims: [Option<Pose>; 2], now: Instant) -> [bool; 2] {
+        if self.visibility.is_none() {
+            return [false; 2];
+        }
         let mut near = [false; 2];
+        let (width, height) = self.size();
         for hand in 0..2 {
+            let Some(vis) = self.visibility else {
+                break;
+            };
+            let pose = vis.pose;
+            let cur_touch = vis.touch[hand];
             let presser = Presser::Touch(hand);
             let tip = self.poke_tips[hand].or_else(|| {
                 aims[hand].map(|aim| aim.position + aim.orientation * Vec3::NEG_Z * TIP_FORWARD_M)
             });
-            let tip = tip.filter(|_| self.shown);
-            let local = tip.map(|tip| self.pose.orientation.inverse() * (tip - self.pose.position));
-            let (width, height) = self.size();
+            let local = tip.map(|tip| pose.orientation.inverse() * (tip - pose.position));
             let over = local.filter(|local| {
                 local.x.abs() <= width * 0.5 + TOUCH_EDGE_M
                     && local.y.abs() <= height * 0.5 + TOUCH_EDGE_M
@@ -850,14 +908,15 @@ impl VirtualKeyboard {
                     && local.z >= -TOUCH_THROUGH_M
             });
             let Some(local) = over else {
-                if self.touch[hand] == Touch::Pressed {
+                if cur_touch.is_pressed() {
                     self.release(presser);
                 }
-                if self.touch[hand] != Touch::Away {
+                if !cur_touch.is_away() {
                     self.set_hovered(hand, None);
                 }
-                self.touch[hand] = Touch::Away;
-                self.tips[hand] = None;
+                if let Some(vis) = &mut self.visibility {
+                    vis.touch[hand] = TouchState::Away;
+                }
                 continue;
             };
             near[hand] = true;
@@ -865,36 +924,40 @@ impl VirtualKeyboard {
             let v = (0.5 - local.y / height).clamp(0.0, 1.0);
             let key = self.key_at(u, v);
             let depth = local.z;
-            self.touch[hand] = match self.touch[hand] {
-                Touch::Pressed if depth > TOUCH_RELEASE_M => {
+            let tip = tip.unwrap();
+            let contact = TipContact {
+                tip,
+                surface: tip - pose.orientation * Vec3::Z * depth,
+            };
+            let next_touch = match cur_touch {
+                TouchState::Pressed(_) if depth > TOUCH_RELEASE_M => {
                     self.release(presser);
-                    Touch::Hover
+                    TouchState::Hover(contact)
                 }
-                Touch::Pressed => Touch::Pressed,
-                Touch::Blocked if depth > TOUCH_RELEASE_M => Touch::Hover,
-                Touch::Blocked => Touch::Blocked,
-                Touch::Hover if depth <= TOUCH_PRESS_M => match key {
+                TouchState::Pressed(_) => TouchState::Pressed(contact),
+                TouchState::Blocked(_) if depth > TOUCH_RELEASE_M => TouchState::Hover(contact),
+                TouchState::Blocked(_) => TouchState::Blocked(contact),
+                TouchState::Hover(_) if depth <= TOUCH_PRESS_M => match key {
                     Some(key) => {
                         self.press(key, presser, now);
-                        Touch::Pressed
+                        TouchState::Pressed(contact)
                     }
-                    None => Touch::Blocked,
+                    None => TouchState::Blocked(contact),
                 },
-                Touch::Hover => Touch::Hover,
+                TouchState::Hover(_) => TouchState::Hover(contact),
                 // Arrived at the keys from the side or from behind.
-                Touch::Away if depth <= TOUCH_PRESS_M => Touch::Blocked,
-                Touch::Away => Touch::Hover,
+                TouchState::Away if depth <= TOUCH_PRESS_M => TouchState::Blocked(contact),
+                TouchState::Away => TouchState::Hover(contact),
             };
-            if self.touch[hand] != Touch::Pressed {
-                let next_hover = key.filter(|_| self.touch[hand] == Touch::Hover);
+            // Re-borrow after `self.press`: Action::Close may have hidden the keyboard.
+            let Some(vis) = &mut self.visibility else {
+                break;
+            };
+            vis.touch[hand] = next_touch;
+            if !next_touch.is_pressed() {
+                let next_hover = key.filter(|_| matches!(next_touch, TouchState::Hover(_)));
                 self.set_hovered(hand, next_hover);
             }
-            let tip = tip.unwrap();
-            self.tips[hand] = Some(TipMark {
-                tip,
-                surface: tip - self.pose.orientation * Vec3::Z * depth,
-                pressed: self.touch[hand] == Touch::Pressed,
-            });
         }
         near
     }
@@ -1065,7 +1128,9 @@ impl VirtualKeyboard {
             let center_x = -canvas_w * 0.5 + MARGIN + left + width * 0.5;
             let center_y = canvas_h * 0.5 - MARGIN - top - height * 0.5;
             let pressed = self.holds.iter().any(|hold| hold.key == index);
-            let hovered = self.hovered.contains(&Some(index));
+            let hovered = self
+                .visibility
+                .is_some_and(|vis| vis.hovered.contains(&Some(index)));
             let fill = match (key.action, self.modifiers[index]) {
                 (_, Modifier::Locked) => MODIFIER_LOCKED,
                 _ if pressed => KEY_PRESSED,
@@ -1294,12 +1359,13 @@ mod tests {
         let v = (MARGIN + top + key_h * 0.5) / canvas_h;
         let (w, h) = keyboard.size();
         let local = Vec3::new((u - 0.5) * w, (0.5 - v) * h, height);
-        keyboard.pose.position + keyboard.pose.orientation * local
+        let pose = keyboard.pose();
+        pose.position + pose.orientation * local
     }
 
     /// An aim pose whose tip sits at `tip`, pointing straight down into the keyboard.
     fn tip_at(keyboard: &VirtualKeyboard, tip: Vec3) -> Pose {
-        let normal = keyboard.pose.orientation * Vec3::Z;
+        let normal = keyboard.pose().orientation * Vec3::Z;
         let orientation = Quat::from_rotation_arc(Vec3::NEG_Z, -normal);
         Pose {
             orientation,

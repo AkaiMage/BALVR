@@ -70,7 +70,7 @@ NvEncoderD3D11::~NvEncoderD3D11()
 
 void NvEncoderD3D11::AllocateInputBuffers(int32_t numInputBuffers)
 {
-    if (!IsHWEncoderInitialized())
+    if (!IsEncoderInitializingOrReady())
     {
         NVENC_THROW_ERROR("Encoder intialization failed", NV_ENC_ERR_ENCODER_NOT_INITIALIZED);
     }

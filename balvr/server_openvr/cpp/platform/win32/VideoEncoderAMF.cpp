@@ -1607,14 +1607,17 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
 
     Debug("Initialized %s.\n", pCodec);
 
-    if (m_outputMode != AmfOutputMode::StreamingSlices) {
+    if (m_outputConfig.mode != AmfOutputMode::StreamingSlices) {
         const long long requested = Settings_Instance()->m_amf.slicesPerFrame;
         if (requested > 1 && codec != BALVR_CODEC_AV1) {
             // This GPU did not accept slice output. The frame is still encoded as several
             // slices, and each one is sent as soon as the bitstream is in hand.
-            m_outputMode = AmfOutputMode::PostEncodePacketize;
-            m_slicesPerFrame = static_cast<int>(requested);
-            Info("AMF packetizing %d slices from each finished frame.\n", m_slicesPerFrame);
+            m_outputConfig.mode = AmfOutputMode::PostEncodePacketize;
+            m_outputConfig.slicesPerFrame = static_cast<int>(requested);
+            Info(
+                "AMF packetizing %d slices from each finished frame.\n",
+                m_outputConfig.slicesPerFrame
+            );
         }
     }
 
@@ -1709,16 +1712,19 @@ void VideoEncoderAMF::Initialize() {
             if (!view0 || !view0->pSurface || view0->pSurface->hImage == VK_NULL_HANDLE) {
                 throw MakeException("VideoEncoderAMF: AllocSurface(VULKAN) returned null VkImage");
             }
+            // Capture AMF's original AllocSurface semaphore BEFORE WrapExternalMultiplanarYuvImage
+            // so ReleaseSurface() always restores it even if wrapping throws.
+            slot.amfOrigSem = view0->pSurface->Sync.hSemaphore;
+            slot.semState = RingSlotSemState::AmfNative;
             slot.yuv = m_vkCtx->WrapExternalMultiplanarYuvImage(
                 view0->pSurface->hImage,
                 static_cast<uint32_t>(m_renderWidth),
                 static_cast<uint32_t>(m_renderHeight),
                 m_use10bit
             );
-            slot.amfOrigSem = view0->pSurface->Sync.hSemaphore;
             slot.fallbackSem[0] = m_vkCtx->CreateBinarySemaphore();
             slot.fallbackSem[1] = m_vkCtx->CreateBinarySemaphore();
-            slot.fallbackSemIdx = 0;
+            slot.fallbackSignaledMask = 0;
             slot.propState = SurfacePropState::Clean;
         }
         m_vkYuvCursor = 0;
@@ -1783,8 +1789,7 @@ void VideoEncoderAMF::Initialize() {
             "AMF slice output is not supported (%s). Slices are packetized after the frame is encoded.\n",
             e.what()
         );
-        m_outputMode = AmfOutputMode::WholeFrame;
-        m_slicesPerFrame = 1;
+        m_outputConfig.ResetToWholeFrame();
         encoder = MakeEncoder(
             inFormat, m_renderWidth, m_renderHeight, m_codec, m_refreshRate, m_bitrateInMBits, false
         );
@@ -1798,7 +1803,7 @@ void VideoEncoderAMF::Initialize() {
         auto* pipe = new AMFSolidPipe(m_amfComponents[i], m_amfComponents[i + 1]);
         if (i + 1 == (int)m_amfComponents.size() - 1) {
             pipe->SetBeforeSubmit([this](amf::AMFData* data) {
-                if (!m_frameState.isIdr) {
+                if (!m_frameState.submittedIsIdr) {
                     AttachCenterRoi(data);
                 }
             });
@@ -1838,7 +1843,7 @@ void VideoEncoderAMF::Shutdown() {
                     slot.fallbackSem[k] = VK_NULL_HANDLE;
                 }
             }
-            slot.fallbackSemIdx = 0;
+            slot.fallbackSignaledMask = 0;
         }
     }
     if (m_amfContext) {
@@ -2301,6 +2306,17 @@ bool VideoEncoderAMF::ReallocateVkRingSlot(uint32_t slotIdx) {
     m_vkCtx->Fn().deviceWaitIdle(m_vkCtx->Device());
     auto& slot = m_vkRing[slotIdx];
     slot.ReleaseSurface(*m_vkCtx);
+    // Recreate any fallback semaphore that was detached or left signaled before reusing the slot.
+    for (int k = 0; k < 2; ++k) {
+        if (slot.fallbackSem[k] == VK_NULL_HANDLE
+            || (slot.fallbackSignaledMask & (1u << k)) != 0) {
+            if (slot.fallbackSem[k] != VK_NULL_HANDLE) {
+                m_vkCtx->Fn().destroySemaphore(m_vkCtx->Device(), slot.fallbackSem[k], nullptr);
+            }
+            slot.fallbackSem[k] = m_vkCtx->CreateBinarySemaphore();
+            slot.fallbackSignaledMask &= ~uint8_t(1u << k);
+        }
+    }
 
     AMF_RESULT res = m_amfContext->AllocSurface(
         amf::AMF_MEMORY_VULKAN, m_surfaceFormat, m_renderWidth, m_renderHeight,
@@ -2318,6 +2334,8 @@ bool VideoEncoderAMF::ReallocateVkRingSlot(uint32_t slotIdx) {
         slot.surface = nullptr;
         return false;
     }
+    slot.amfOrigSem = view0->pSurface->Sync.hSemaphore;
+    slot.semState = RingSlotSemState::AmfNative;
     try {
         slot.yuv = m_vkCtx->WrapExternalMultiplanarYuvImage(
             view0->pSurface->hImage,
@@ -2327,10 +2345,9 @@ bool VideoEncoderAMF::ReallocateVkRingSlot(uint32_t slotIdx) {
         );
     } catch (const std::exception& e) {
         Warn("AMF Vulkan: failed to re-wrap ring slot %u (%s).\n", slotIdx, e.what());
-        slot.surface = nullptr;
+        slot.ReleaseSurface(*m_vkCtx);
         return false;
     }
-    slot.amfOrigSem = view0->pSurface->Sync.hSemaphore;
     return true;
 }
 
@@ -2374,8 +2391,13 @@ void VideoEncoderAMF::SubmitVulkan(
     // signaled by a driver.
     VkSemaphore waitAmfDoneSem = VK_NULL_HANDLE;
     VkSemaphore readySem = VK_NULL_HANDLE;
+    RingSlotSemState nextSemState = RingSlotSemState::AmfNative;
+    uint8_t nextSignaledBit = 0;
     if (ps->Sync.hSemaphore != VK_NULL_HANDLE && !ps->Sync.bSubmitted) {
         readySem = ps->Sync.hSemaphore;
+        nextSemState = slot.semState == RingSlotSemState::Uncaptured
+            ? RingSlotSemState::AmfNative
+            : slot.semState;
     } else {
         static bool loggedFallback = false;
         if (!loggedFallback) {
@@ -2388,11 +2410,14 @@ void VideoEncoderAMF::SubmitVulkan(
                 ps->Sync.bSubmitted ? 1 : 0
             );
         }
+        uint32_t nextIdx = (slot.semState == RingSlotSemState::Fallback1) ? 1u : 0u;
         if (ps->Sync.bSubmitted && ps->Sync.hSemaphore != VK_NULL_HANDLE) {
             waitAmfDoneSem = ps->Sync.hSemaphore;
-            slot.fallbackSemIdx ^= 1u;
+            nextIdx = (slot.semState == RingSlotSemState::Fallback0) ? 1u : 0u;
         }
-        readySem = slot.fallbackSem[slot.fallbackSemIdx];
+        readySem = slot.fallbackSem[nextIdx];
+        nextSemState = nextIdx == 0 ? RingSlotSemState::Fallback0 : RingSlotSemState::Fallback1;
+        nextSignaledBit = uint8_t(1u << nextIdx);
     }
 
     const balvr::vk::VkInsetDisc insetDisc{
@@ -2409,6 +2434,10 @@ void VideoEncoderAMF::SubmitVulkan(
         return;
     }
 
+    slot.semState = nextSemState;
+    if (nextSignaledBit != 0) {
+        slot.fallbackSignaledMask |= nextSignaledBit;
+    }
     ps->Sync.hSemaphore = readySem;
     ps->eCurrentLayout = VK_IMAGE_LAYOUT_GENERAL;
     ps->Sync.bSubmitted = true;
@@ -2458,7 +2487,7 @@ void VideoEncoderAMF::Finish() {
     if (m_frameState.phase == FrameDrainPhase::Idle) {
         return;
     }
-    if (m_outputMode == AmfOutputMode::StreamingSlices) {
+    if (m_outputConfig.mode == AmfOutputMode::StreamingSlices) {
         // The converter still produces one surface. The encoder is drained below, one slice at a
         // time, so slice 0 is on the wire while slice 1 is still encoding.
         m_pipeline->RunUpstream();
@@ -2497,9 +2526,9 @@ void VideoEncoderAMF::ReportOutputTiming() {
         report.missingTimestamp,
         report.finishesWithoutCurrent,
         report.closedEarly,
-        m_outputMode != AmfOutputMode::StreamingSlices
+        m_outputConfig.mode != AmfOutputMode::StreamingSlices
             ? "off"
-            : (m_sliceBoundaryMode == SliceBoundaryMode::DriverBufferType ? "reported" : "missing"),
+            : (m_outputConfig.UsesDriverBufferType() ? "reported" : "missing"),
         report.latencySamples ? report.latencySumMs / report.latencySamples : 0.0,
         report.latencyMaxMs,
         report.latencySamples,
@@ -2568,9 +2597,7 @@ static int CountVclNals(int codec, const unsigned char* buf, int len) {
 }
 
 void VideoEncoderAMF::EnableSliceOutput(const amf::AMFComponentPtr& encoder, int codec) {
-    m_outputMode = AmfOutputMode::WholeFrame;
-    m_slicesPerFrame = 1;
-    m_sliceBoundaryMode = SliceBoundaryMode::Detecting;
+    m_outputConfig.ResetToWholeFrame();
 
     long long requested = Settings_Instance()->m_amf.slicesPerFrame;
     if (requested <= 1 || codec == BALVR_CODEC_AV1) {
@@ -2639,9 +2666,10 @@ void VideoEncoderAMF::EnableSliceOutput(const amf::AMFComponentPtr& encoder, int
         }
     }
 
-    m_outputMode = AmfOutputMode::StreamingSlices;
-    m_slicesPerFrame = static_cast<int>(requested);
-    Info("AMF sliced encoding enabled: %d slices per frame.\n", m_slicesPerFrame);
+    m_outputConfig.mode = AmfOutputMode::StreamingSlices;
+    m_outputConfig.slicesPerFrame = static_cast<int>(requested);
+    m_outputConfig.boundaryMode = SliceBoundaryMode::Detecting;
+    Info("AMF sliced encoding enabled: %d slices per frame.\n", m_outputConfig.slicesPerFrame);
 }
 
 void VideoEncoderAMF::DrainEncoder() {
@@ -2660,14 +2688,14 @@ void VideoEncoderAMF::DrainEncoder() {
         const auto idle = amf_high_precision_clock() - lastData;
         // No OutputBufferType from this driver. If NALs have stopped arriving, the frame is
         // done even when the VCL count does not match the requested slice count.
-        if (m_sliceBoundaryMode != SliceBoundaryMode::DriverBufferType
+        if (!m_outputConfig.UsesDriverBufferType()
             && m_frameState.phase == FrameDrainPhase::AssemblingSlices
             && idle >= 30 * AMF_MILLISECOND) {
-            if (!m_loggedSlices) {
+            if (!m_outputConfig.HasLoggedFirstFrame()) {
                 Info(
                     "AMF slice output stopped at %d/%d buffers. Closing the frame.\n",
                     m_frameState.buffersSeen,
-                    m_slicesPerFrame
+                    m_outputConfig.slicesPerFrame
                 );
             }
             static unsigned char marker = 0;
@@ -2675,7 +2703,7 @@ void VideoEncoderAMF::DrainEncoder() {
                 m_frameState.assemblingTimestampNs,
                 &marker,
                 0,
-                m_frameState.isIdr,
+                m_frameState.outputIsIdr,
                 true,
                 (unsigned char)EyeIndex()
             );
@@ -2692,7 +2720,7 @@ void VideoEncoderAMF::DrainEncoder() {
         Warn(
             "AMF sliced encoding timed out with %d/%d slices. Flushing the encoder.\n",
             m_frameState.slicesSeen,
-            m_slicesPerFrame
+            m_outputConfig.slicesPerFrame
         );
         encoder->Flush();
         m_frameState.CompleteFrame();
@@ -2808,10 +2836,15 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
     }
 
     bool frameComplete = true;
-    if (m_outputMode == AmfOutputMode::StreamingSlices) {
+    uint64_t sendTimestampNs = targetTimestampNs;
+    if (m_outputConfig.mode == AmfOutputMode::StreamingSlices) {
         if (m_frameState.buffersSeen == 0) {
             m_frameState.assemblingTimestampNs = targetTimestampNs;
+            m_frameState.outputIsIdr = isIdr;
+        } else if (isIdr) {
+            m_frameState.outputIsIdr = true;
         }
+        sendTimestampNs = m_frameState.assemblingTimestampNs;
         m_frameState.buffersSeen++;
         m_frameState.phase = FrameDrainPhase::AssemblingSlices;
 
@@ -2822,49 +2855,45 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
         // H.264 and HEVC use the same values: frame 0, slice 1, last slice 2.
         const bool gotType = data->GetProperty(typeProp, &bufferType) == AMF_OK;
         if (gotType) {
-            m_sliceBoundaryMode = SliceBoundaryMode::DriverBufferType;
-        } else if (m_sliceBoundaryMode == SliceBoundaryMode::Detecting) {
-            m_sliceBoundaryMode = SliceBoundaryMode::VclCountFallback;
+            if (m_outputConfig.boundaryMode == SliceBoundaryMode::Detecting
+                || m_outputConfig.boundaryMode == SliceBoundaryMode::VclCountFallbackFirstFrame) {
+                m_outputConfig.boundaryMode = SliceBoundaryMode::DriverBufferTypeFirstFrame;
+            } else if (m_outputConfig.boundaryMode == SliceBoundaryMode::VclCountFallback) {
+                m_outputConfig.boundaryMode = SliceBoundaryMode::DriverBufferType;
+            }
+        } else if (m_outputConfig.boundaryMode == SliceBoundaryMode::Detecting) {
+            m_outputConfig.boundaryMode = SliceBoundaryMode::VclCountFallbackFirstFrame;
         }
 
-        if (m_sliceBoundaryMode == SliceBoundaryMode::DriverBufferType && gotType && m_loggedSlices) {
-            if (m_frameState.buffersSeen == 1) {
-                m_frameState.isIdr = isIdr;
-            } else if (isIdr) {
-                m_frameState.isIdr = true;
-            }
-            isIdr = m_frameState.isIdr;
+        if (m_outputConfig.boundaryMode == SliceBoundaryMode::DriverBufferType && gotType) {
+            isIdr = m_frameState.outputIsIdr;
             frameComplete = bufferType == AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE_SLICE_LAST
                 || bufferType == AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE_FRAME;
         } else {
             int vcl = CountVclNals(m_codec, reinterpret_cast<unsigned char*>(p), length);
-            if (vcl > 0 && m_frameState.slicesSeen == 0) {
-                m_frameState.isIdr = isIdr;
-            } else if (isIdr) {
-                m_frameState.isIdr = true;
-            }
-            isIdr = m_frameState.isIdr;
+            isIdr = m_frameState.outputIsIdr;
             m_frameState.slicesSeen += vcl;
             if (gotType) {
                 frameComplete = bufferType == AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE_SLICE_LAST
                     || bufferType == AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE_FRAME
-                    || (m_frameState.slicesSeen >= m_slicesPerFrame && m_frameState.slicesSeen > 0);
+                    || (m_frameState.slicesSeen >= m_outputConfig.slicesPerFrame
+                        && m_frameState.slicesSeen > 0);
             } else {
-                frameComplete
-                    = m_frameState.slicesSeen >= m_slicesPerFrame && m_frameState.slicesSeen > 0;
+                frameComplete = m_frameState.slicesSeen >= m_outputConfig.slicesPerFrame
+                    && m_frameState.slicesSeen > 0;
             }
-            if (!m_loggedSlices) {
+            if (!m_outputConfig.HasLoggedFirstFrame()) {
                 Info(
                     "AMF slice buffer: %d bytes, type %lld, %d slice NALs, %d/%d, complete=%d\n",
                     length,
                     (long long)bufferType,
                     vcl,
                     m_frameState.slicesSeen,
-                    m_slicesPerFrame,
+                    m_outputConfig.slicesPerFrame,
                     frameComplete ? 1 : 0
                 );
                 if (frameComplete) {
-                    m_loggedSlices = true;
+                    m_outputConfig.MarkFirstFrameLogged();
                 }
             }
         }
@@ -2897,14 +2926,14 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
         m_frameState.CompleteFrame();
     }
 
-    if (m_outputMode == AmfOutputMode::PostEncodePacketize) {
+    if (m_outputConfig.mode == AmfOutputMode::PostEncodePacketize) {
         SendAnnexBAsSlices(
             m_codec,
             reinterpret_cast<unsigned char*>(p),
             length,
-            targetTimestampNs,
+            sendTimestampNs,
             isIdr,
-            m_slicesPerFrame,
+            m_outputConfig.slicesPerFrame,
             EyeIndex()
         );
         return;
@@ -2914,7 +2943,7 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
         m_codec,
         reinterpret_cast<uint8_t*>(p),
         length,
-        targetTimestampNs,
+        sendTimestampNs,
         isIdr,
         frameComplete,
         EyeIndex()

@@ -674,14 +674,14 @@ impl Render for PerformancePage {
             cx,
         );
 
-        if live.history.is_empty() && live.summary.is_none() {
+        if live.history.is_empty() && live.summary().is_none() {
             return body.child(empty_state(cx));
         }
 
         let palette = Palette::new(cx.theme());
         let [latency_range, fps_range, bitrate_range] = self.ranges(&live.history);
 
-        body.child(overview(live.summary.as_ref(), cx))
+        body.child(overview(live.summary(), cx))
             .when(!live.history.is_empty(), |this| {
                 this.child(self.latency_card(&live.history, latency_range, palette, cx))
                     .child(self.framerate_card(&live.history, fps_range, palette, cx))

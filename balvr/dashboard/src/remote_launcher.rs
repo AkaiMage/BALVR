@@ -86,13 +86,78 @@ impl LaunchTarget {
     }
 }
 
-enum LaunchState {
+enum LauncherCommand {
+    Launch(LaunchTarget),
+    StopVr,
+    StopDesktop,
+    StopAll,
+}
+
+#[derive(Clone, Copy)]
+enum TransitionState {
     Idle,
-    Launching {
+    Switching {
         target: LaunchTarget,
+        generation: u64,
         started: Instant,
     },
+    Stopping {
+        generation: u64,
+    },
 }
+
+struct LauncherController {
+    state: Mutex<TransitionState>,
+    next_gen: std::sync::atomic::AtomicU64,
+    tx: Mutex<Option<std::sync::mpsc::Sender<(u64, LauncherCommand)>>>,
+}
+
+impl LauncherController {
+    fn new(tx: std::sync::mpsc::Sender<(u64, LauncherCommand)>) -> Self {
+        Self {
+            state: Mutex::new(TransitionState::Idle),
+            next_gen: std::sync::atomic::AtomicU64::new(1),
+            tx: Mutex::new(Some(tx)),
+        }
+    }
+
+    fn enqueue(&self, cmd: LauncherCommand) {
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let next = match cmd {
+            LauncherCommand::Launch(target) => TransitionState::Switching {
+                target,
+                generation,
+                started: Instant::now(),
+            },
+            LauncherCommand::StopVr | LauncherCommand::StopDesktop | LauncherCommand::StopAll => {
+                TransitionState::Stopping { generation }
+            }
+        };
+        *self.state.lock() = next;
+        if let Some(tx) = self.tx.lock().as_ref() {
+            let _ = tx.send((generation, cmd));
+        }
+    }
+
+    fn finish_generation(&self, finished_gen: u64) {
+        let mut state = self.state.lock();
+        let matches = match *state {
+            TransitionState::Switching { generation, .. }
+            | TransitionState::Stopping { generation } => generation == finished_gen,
+            TransitionState::Idle => false,
+        };
+        if matches {
+            *state = TransitionState::Idle;
+        }
+    }
+
+    fn close(&self) {
+        self.tx.lock().take();
+    }
+}
+
+static ACTIVE_LAUNCHER: LazyLock<Mutex<Option<Arc<LauncherController>>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 #[cfg(windows)]
 enum UsbWatcherState {
@@ -103,6 +168,7 @@ enum UsbWatcherState {
 
 pub struct RemoteLauncherHandle {
     shutdown: Arc<AtomicBool>,
+    controller: Arc<LauncherController>,
     #[cfg(windows)]
     usb_watcher: Arc<Mutex<UsbWatcherState>>,
     threads: Vec<JoinHandle<()>>,
@@ -110,6 +176,16 @@ pub struct RemoteLauncherHandle {
 
 impl Drop for RemoteLauncherHandle {
     fn drop(&mut self) {
+        {
+            let mut active = ACTIVE_LAUNCHER.lock();
+            if active
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &self.controller))
+            {
+                *active = None;
+            }
+        }
+        self.controller.close();
         self.shutdown.store(true, Ordering::Release);
         notify_usb_change();
 
@@ -172,36 +248,56 @@ fn stop_desktop_streamer() {
     }
 }
 
-fn current_mode(launch_state: &Mutex<LaunchState>) -> LauncherMode {
+fn current_mode(controller: &LauncherController) -> LauncherMode {
     let snapshot = steamvr_launcher::process_snapshot();
-    if snapshot
+    let vr_running = snapshot
         .processes_by_name(OsStr::new(&afs::exec_fname("vrserver")))
         .next()
-        .is_some()
-    {
-        return LauncherMode::Vr;
-    }
-    if snapshot
+        .is_some();
+    let desktop_running = snapshot
         .processes_by_name(OsStr::new(&afs::exec_fname("balvr_desktop_streamer")))
         .next()
-        .is_some()
-    {
-        return LauncherMode::Desktop;
-    }
-    let mut state = launch_state.lock();
-    if let LaunchState::Launching { target, started } = *state {
-        if started.elapsed() < LAUNCH_GRACE {
-            return target.to_launcher_mode();
+        .is_some();
+
+    let mut state = controller.state.lock();
+    match *state {
+        TransitionState::Stopping { .. } => return LauncherMode::Idle,
+        TransitionState::Switching {
+            target, started, ..
+        } => {
+            let target_running = match target {
+                LaunchTarget::Vr => vr_running,
+                LaunchTarget::Desktop => desktop_running,
+            };
+            if target_running {
+                *state = TransitionState::Idle;
+                return match target {
+                    LaunchTarget::Vr => LauncherMode::Vr,
+                    LaunchTarget::Desktop => LauncherMode::Desktop,
+                };
+            }
+            if started.elapsed() < LAUNCH_GRACE {
+                return target.to_launcher_mode();
+            }
+            *state = TransitionState::Idle;
         }
-        *state = LaunchState::Idle;
+        TransitionState::Idle => {}
     }
-    LauncherMode::Idle
+    drop(state);
+
+    if vr_running {
+        LauncherMode::Vr
+    } else if desktop_running {
+        LauncherMode::Desktop
+    } else {
+        LauncherMode::Idle
+    }
 }
 
-fn current_status(launch_state: &Mutex<LaunchState>) -> LauncherStatus {
+fn current_status(controller: &LauncherController) -> LauncherStatus {
     LauncherStatus {
         pc_name: pc_hostname(),
-        mode: current_mode(launch_state),
+        mode: current_mode(controller),
     }
 }
 
@@ -226,29 +322,89 @@ fn is_authorized(peer_ip: IpAddr, client_hostname: &str) -> bool {
     false
 }
 
+fn run_command(layout: &afs::Layout, cmd: LauncherCommand) {
+    match cmd {
+        LauncherCommand::Launch(LaunchTarget::Vr) => {
+            if is_desktop_streamer_running() {
+                stop_desktop_streamer();
+            }
+            if !steamvr_launcher::is_steamvr_running() {
+                info!("Remote launcher: starting SteamVR");
+                steamvr_launcher::LAUNCHER.lock().launch_steamvr();
+            }
+        }
+        LauncherCommand::Launch(LaunchTarget::Desktop) => {
+            if steamvr_launcher::is_steamvr_running() {
+                info!("Remote launcher: stopping SteamVR before launching Desktop mode");
+                steamvr_launcher::maybe_kill_steamvr();
+            }
+            if !is_desktop_streamer_running() {
+                info!("Remote launcher: starting Desktop streamer");
+                desktop::launch(layout);
+            }
+        }
+        LauncherCommand::StopVr => {
+            if steamvr_launcher::is_steamvr_running() {
+                info!("Tray: stopping SteamVR");
+                steamvr_launcher::maybe_kill_steamvr();
+            }
+        }
+        LauncherCommand::StopDesktop => {
+            if is_desktop_streamer_running() {
+                stop_desktop_streamer();
+            }
+        }
+        LauncherCommand::StopAll => stop_all_sync(),
+    }
+}
+
 pub fn launch_vr() {
-    trigger_launch_vr(None);
+    if let Some(controller) = ACTIVE_LAUNCHER.lock().clone() {
+        controller.enqueue(LauncherCommand::Launch(LaunchTarget::Vr));
+    } else {
+        thread::spawn(|| {
+            if is_desktop_streamer_running() {
+                stop_desktop_streamer();
+            }
+            if !steamvr_launcher::is_steamvr_running() {
+                info!("Remote launcher: starting SteamVR");
+                steamvr_launcher::LAUNCHER.lock().launch_steamvr();
+            }
+        });
+    }
 }
 
 pub fn stop_vr() {
-    thread::spawn(|| {
-        if steamvr_launcher::is_steamvr_running() {
-            info!("Tray: stopping SteamVR");
-            steamvr_launcher::maybe_kill_steamvr();
-        }
-    });
+    if let Some(controller) = ACTIVE_LAUNCHER.lock().clone() {
+        controller.enqueue(LauncherCommand::StopVr);
+    } else {
+        thread::spawn(|| {
+            if steamvr_launcher::is_steamvr_running() {
+                info!("Tray: stopping SteamVR");
+                steamvr_launcher::maybe_kill_steamvr();
+            }
+        });
+    }
 }
 
 pub fn launch_desktop(layout: afs::Layout) {
-    trigger_launch_desktop(layout, None);
+    if let Some(controller) = ACTIVE_LAUNCHER.lock().clone() {
+        controller.enqueue(LauncherCommand::Launch(LaunchTarget::Desktop));
+    } else {
+        thread::spawn(move || run_command(&layout, LauncherCommand::Launch(LaunchTarget::Desktop)));
+    }
 }
 
 pub fn stop_desktop() {
-    thread::spawn(|| {
-        if is_desktop_streamer_running() {
-            stop_desktop_streamer();
-        }
-    });
+    if let Some(controller) = ACTIVE_LAUNCHER.lock().clone() {
+        controller.enqueue(LauncherCommand::StopDesktop);
+    } else {
+        thread::spawn(|| {
+            if is_desktop_streamer_running() {
+                stop_desktop_streamer();
+            }
+        });
+    }
 }
 
 pub fn stop_all_sync() {
@@ -261,49 +417,7 @@ pub fn stop_all_sync() {
     }
 }
 
-fn trigger_launch_vr(launch_state: Option<&Arc<Mutex<LaunchState>>>) {
-    if let Some(state) = launch_state {
-        *state.lock() = LaunchState::Launching {
-            target: LaunchTarget::Vr,
-            started: Instant::now(),
-        };
-    }
-    thread::spawn(|| {
-        if is_desktop_streamer_running() {
-            stop_desktop_streamer();
-        }
-        if !steamvr_launcher::is_steamvr_running() {
-            info!("Remote launcher: starting SteamVR");
-            steamvr_launcher::LAUNCHER.lock().launch_steamvr();
-        }
-    });
-}
-
-fn trigger_launch_desktop(layout: afs::Layout, launch_state: Option<&Arc<Mutex<LaunchState>>>) {
-    if let Some(state) = launch_state {
-        *state.lock() = LaunchState::Launching {
-            target: LaunchTarget::Desktop,
-            started: Instant::now(),
-        };
-    }
-    thread::spawn(move || {
-        if steamvr_launcher::is_steamvr_running() {
-            info!("Remote launcher: stopping SteamVR before launching Desktop mode");
-            steamvr_launcher::maybe_kill_steamvr();
-        }
-        if !is_desktop_streamer_running() {
-            info!("Remote launcher: starting Desktop streamer");
-            desktop::launch(&layout);
-        }
-    });
-}
-
-fn handle_tcp_client(
-    mut stream: TcpStream,
-    peer_ip: IpAddr,
-    layout: &afs::Layout,
-    launch_state: &Arc<Mutex<LaunchState>>,
-) {
+fn handle_tcp_client(mut stream: TcpStream, peer_ip: IpAddr, controller: &Arc<LauncherController>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut line = String::new();
@@ -318,14 +432,14 @@ fn handle_tcp_client(
     let response = match req {
         LauncherRequest::Status { client_hostname } => {
             if is_authorized(peer_ip, &client_hostname) {
-                LauncherResponse::Status(current_status(launch_state))
+                LauncherResponse::Status(current_status(controller))
             } else {
                 LauncherResponse::Untrusted
             }
         }
         LauncherRequest::LaunchVr { client_hostname } => {
             if is_authorized(peer_ip, &client_hostname) {
-                trigger_launch_vr(Some(launch_state));
+                controller.enqueue(LauncherCommand::Launch(LaunchTarget::Vr));
                 LauncherResponse::Accepted(LauncherStatus {
                     pc_name: pc_hostname(),
                     mode: LauncherMode::LaunchingVr,
@@ -336,7 +450,7 @@ fn handle_tcp_client(
         }
         LauncherRequest::LaunchDesktop { client_hostname } => {
             if is_authorized(peer_ip, &client_hostname) {
-                trigger_launch_desktop(layout.clone(), Some(launch_state));
+                controller.enqueue(LauncherCommand::Launch(LaunchTarget::Desktop));
                 LauncherResponse::Accepted(LauncherStatus {
                     pc_name: pc_hostname(),
                     mode: LauncherMode::LaunchingDesktop,
@@ -347,11 +461,7 @@ fn handle_tcp_client(
         }
         LauncherRequest::StopAll { client_hostname } => {
             if is_authorized(peer_ip, &client_hostname) {
-                let state = Arc::clone(launch_state);
-                thread::spawn(move || {
-                    stop_all_sync();
-                    *state.lock() = LaunchState::Idle;
-                });
+                controller.enqueue(LauncherCommand::StopAll);
                 LauncherResponse::Accepted(LauncherStatus {
                     pc_name: pc_hostname(),
                     mode: LauncherMode::Idle,
@@ -454,10 +564,24 @@ fn spawn_usb_device_watcher(watcher: Arc<Mutex<UsbWatcherState>>) -> JoinHandle<
 
 pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandle {
     let shutdown = Arc::new(AtomicBool::new(false));
-    let launch_state = Arc::new(Mutex::new(LaunchState::Idle));
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<(u64, LauncherCommand)>();
+    let controller = Arc::new(LauncherController::new(cmd_tx));
+    *ACTIVE_LAUNCHER.lock() = Some(Arc::clone(&controller));
     #[cfg(windows)]
     let usb_watcher = Arc::new(Mutex::new(UsbWatcherState::Starting));
-    let mut threads = Vec::with_capacity(4);
+    let mut threads = Vec::with_capacity(5);
+
+    // 0. Serialized transition worker so concurrent launch/stop requests never race or clobber.
+    threads.push(thread::spawn({
+        let controller = Arc::clone(&controller);
+        let worker_layout = layout.clone();
+        move || {
+            while let Ok((cmd_gen, cmd)) = cmd_rx.recv() {
+                run_command(&worker_layout, cmd);
+                controller.finish_generation(cmd_gen);
+            }
+        }
+    }));
 
     #[cfg(windows)]
     if watch_usb_events {
@@ -469,8 +593,7 @@ pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandl
     // 1. Blocking TCP control listener (`0.0.0.0:9945`) — zero idle wakeups.
     threads.push(thread::spawn({
         let shutdown = Arc::clone(&shutdown);
-        let launch_state = Arc::clone(&launch_state);
-        let layout = layout.clone();
+        let controller = Arc::clone(&controller);
         move || {
             let listener = match TcpListener::bind(("0.0.0.0", LAUNCHER_PORT)) {
                 Ok(l) => l,
@@ -486,7 +609,7 @@ pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandl
                         if shutdown.load(Ordering::Acquire) {
                             break;
                         }
-                        handle_tcp_client(stream, addr.ip(), &layout, &launch_state);
+                        handle_tcp_client(stream, addr.ip(), &controller);
                     }
                     Err(e) => {
                         if shutdown.load(Ordering::Acquire) {
@@ -503,7 +626,7 @@ pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandl
     // 2. Blocking UDP responder (`0.0.0.0:9945`) — zero idle wakeups.
     threads.push(thread::spawn({
         let shutdown = Arc::clone(&shutdown);
-        let launch_state = Arc::clone(&launch_state);
+        let controller = Arc::clone(&controller);
         move || {
             let socket = match UdpSocket::bind(("0.0.0.0", LAUNCHER_PORT)) {
                 Ok(s) => s,
@@ -530,7 +653,7 @@ pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandl
                     serde_json::from_str::<LauncherRequest>(text.trim())
                     && is_authorized(peer.ip(), &client_hostname)
                 {
-                    let resp = LauncherResponse::Status(current_status(&launch_state));
+                    let resp = LauncherResponse::Status(current_status(&controller));
                     if let Ok(bytes) = serde_json::to_vec(&resp) {
                         let _ = socket.send_to(&bytes, peer);
                     }
@@ -603,6 +726,7 @@ pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandl
 
     RemoteLauncherHandle {
         shutdown,
+        controller,
         #[cfg(windows)]
         usb_watcher,
         threads,

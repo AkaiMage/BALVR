@@ -15,6 +15,7 @@
 #include "driverlog.h"
 #include "openvr_driver_wrap.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -174,17 +175,23 @@ static void RefreshRateSync(bool force) {
     }
 }
 
+enum class DriverLifecycle : uint8_t {
+    Uninitialized,
+    EarlyHmdOnly,
+    DevicesActive,
+    ShuttingDown,
+    CleanedUp,
+};
+
 class DriverProvider : public vr::IServerTrackedDeviceProvider {
 public:
     bool early_hmd_initialization = false;
+    DriverLifecycle lifecycle = DriverLifecycle::Uninitialized;
 
     std::unique_ptr<Hmd> hmd;
     std::unique_ptr<Controller> left_controller, right_controller;
     std::unique_ptr<Controller> left_hand_tracker, right_hand_tracker;
-    std::vector<std::unique_ptr<FakeViveTracker>> generic_trackers;
-    FakeViveTracker* body_trackers[8] = {};
-    bool devices_initialized = false;
-    bool shutdown_called = false;
+    std::array<std::unique_ptr<FakeViveTracker>, 8> body_trackers;
 
     std::map<uint64_t, TrackedDevice*> tracked_devices;
 
@@ -196,12 +203,14 @@ public:
         InitDriverLog(vr::VRDriverLog());
 
         if (this->early_hmd_initialization) {
-            auto hmd = new Hmd();
-            // Note: we disable awaiting for Acivate() call. That will only be called after
+            auto new_hmd = std::make_unique<Hmd>();
+            // Note: we disable awaiting for Activate() call. That will only be called after
             // IServerTrackedDeviceProvider::Init() (this function) returns.
-            hmd->register_device(false);
-            this->hmd = std::unique_ptr<Hmd>(hmd);
-            this->tracked_devices.insert({ HEAD_ID, this->hmd.get() });
+            if (new_hmd->register_device(false) != RegistrationResult::FailedToAdd) {
+                this->hmd = std::move(new_hmd);
+                this->tracked_devices.insert({ HEAD_ID, this->hmd.get() });
+                this->lifecycle = DriverLifecycle::EarlyHmdOnly;
+            }
         }
 
         return vr::VRInitError_None;
@@ -210,14 +219,15 @@ public:
         Debug("DriverProvider::Cleanup");
 
         this->tracked_devices.clear();
-        std::fill(std::begin(this->body_trackers), std::end(this->body_trackers), nullptr);
-        this->generic_trackers.clear();
+        for (auto& tracker : this->body_trackers) {
+            tracker.reset();
+        }
         this->left_hand_tracker.reset();
         this->right_hand_tracker.reset();
         this->left_controller.reset();
         this->right_controller.reset();
         this->hmd.reset();
-        this->devices_initialized = false;
+        this->lifecycle = DriverLifecycle::CleanedUp;
 
         CleanupDriverLog();
 
@@ -272,10 +282,12 @@ public:
             }
 #endif
         }
-        if (vr::VRServerDriverHost()->IsExiting() && !shutdown_called) {
+        if (vr::VRServerDriverHost()->IsExiting()
+            && this->lifecycle != DriverLifecycle::ShuttingDown
+            && this->lifecycle != DriverLifecycle::CleanedUp) {
             Debug("DriverProvider: Received shutdown event");
 
-            shutdown_called = true;
+            this->lifecycle = DriverLifecycle::ShuttingDown;
             ShutdownRuntime();
         }
     }
@@ -349,19 +361,21 @@ bool InitializeStreaming(Settings settings) {
     g_settings = settings;
 
 #ifdef __linux__
-    if (g_driver_provider.hmd && g_driver_provider.hmd->m_directModeComponent) {
-        g_driver_provider.hmd->m_directModeComponent->RequestEncoderReset();
+    if (g_driver_provider.hmd) {
+        if (auto directMode = g_driver_provider.hmd->DirectModeComponent()) {
+            directMode->RequestEncoderReset();
+        }
     }
 #endif
 
-    if (!g_driver_provider.devices_initialized) {
-        if (!g_driver_provider.early_hmd_initialization) {
-            auto hmd = new Hmd();
-            if (!hmd->register_device(false)) {
+    if (g_driver_provider.lifecycle != DriverLifecycle::DevicesActive) {
+        if (!g_driver_provider.hmd) {
+            auto new_hmd = std::make_unique<Hmd>();
+            if (new_hmd->register_device(false) == RegistrationResult::FailedToAdd) {
                 Error("Failed to register HMD");
                 return false;
             }
-            g_driver_provider.hmd = std::unique_ptr<Hmd>(hmd);
+            g_driver_provider.hmd = std::move(new_hmd);
             g_driver_provider.tracked_devices.insert({ HEAD_ID, g_driver_provider.hmd.get() });
         }
 
@@ -371,46 +385,44 @@ bool InitializeStreaming(Settings settings) {
                 ? vr::VRSkeletalTracking_Estimated
                 : vr::VRSkeletalTracking_Partial;
 
-            auto left_controller = new Controller(HAND_LEFT_ID, controllerSkeletonLevel);
-            if (left_controller->register_device(true)) {
-                g_driver_provider.left_controller = std::unique_ptr<Controller>(left_controller);
+            auto left_controller = std::make_unique<Controller>(HAND_LEFT_ID, controllerSkeletonLevel);
+            if (left_controller->register_device(true) != RegistrationResult::FailedToAdd) {
                 g_driver_provider.tracked_devices.insert(
-                    { HAND_LEFT_ID, g_driver_provider.left_controller.get() }
+                    { HAND_LEFT_ID, left_controller.get() }
                 );
+                g_driver_provider.left_controller = std::move(left_controller);
             }
 
-            auto right_controller = new Controller(HAND_RIGHT_ID, controllerSkeletonLevel);
-            if (right_controller->register_device(true)) {
-                g_driver_provider.right_controller = std::unique_ptr<Controller>(right_controller);
+            auto right_controller = std::make_unique<Controller>(HAND_RIGHT_ID, controllerSkeletonLevel);
+            if (right_controller->register_device(true) != RegistrationResult::FailedToAdd) {
                 g_driver_provider.tracked_devices.insert(
-                    { HAND_RIGHT_ID, g_driver_provider.right_controller.get() }
+                    { HAND_RIGHT_ID, right_controller.get() }
                 );
+                g_driver_provider.right_controller = std::move(right_controller);
             }
 
             if (Settings_Instance()->m_useSeparateHandTrackers) {
                 auto left_hand_tracker
-                    = new Controller(HAND_TRACKER_LEFT_ID, vr::VRSkeletalTracking_Full);
-                if (left_hand_tracker->register_device(true)) {
-                    g_driver_provider.left_hand_tracker
-                        = std::unique_ptr<Controller>(left_hand_tracker);
+                    = std::make_unique<Controller>(HAND_TRACKER_LEFT_ID, vr::VRSkeletalTracking_Full);
+                if (left_hand_tracker->register_device(true) != RegistrationResult::FailedToAdd) {
                     g_driver_provider.tracked_devices.insert(
-                        { HAND_TRACKER_LEFT_ID, g_driver_provider.left_hand_tracker.get() }
+                        { HAND_TRACKER_LEFT_ID, left_hand_tracker.get() }
                     );
+                    g_driver_provider.left_hand_tracker = std::move(left_hand_tracker);
                 }
 
                 auto right_hand_tracker
-                    = new Controller(HAND_TRACKER_RIGHT_ID, vr::VRSkeletalTracking_Full);
-                if (right_hand_tracker->register_device(true)) {
-                    g_driver_provider.right_hand_tracker
-                        = std::unique_ptr<Controller>(right_hand_tracker);
+                    = std::make_unique<Controller>(HAND_TRACKER_RIGHT_ID, vr::VRSkeletalTracking_Full);
+                if (right_hand_tracker->register_device(true) != RegistrationResult::FailedToAdd) {
                     g_driver_provider.tracked_devices.insert(
-                        { HAND_TRACKER_RIGHT_ID, g_driver_provider.right_hand_tracker.get() }
+                        { HAND_TRACKER_RIGHT_ID, right_hand_tracker.get() }
                     );
+                    g_driver_provider.right_hand_tracker = std::move(right_hand_tracker);
                 }
             }
         }
 
-        g_driver_provider.devices_initialized = true;
+        g_driver_provider.lifecycle = DriverLifecycle::DevicesActive;
     }
 
     return g_driver_provider.hmd && g_driver_provider.hmd->StartStreaming();
@@ -426,8 +438,10 @@ void ApplyStreamSettings(Settings settings) {
 
 void DeinitializeStreaming() {
 #ifdef __linux__
-    if (g_driver_provider.hmd && g_driver_provider.hmd->m_directModeComponent) {
-        g_driver_provider.hmd->m_directModeComponent->RequestEncoderShutdown();
+    if (g_driver_provider.hmd) {
+        if (auto directMode = g_driver_provider.hmd->DirectModeComponent()) {
+            directMode->RequestEncoderShutdown();
+        }
     }
 #endif
 
@@ -453,12 +467,16 @@ void SendVSync(double offsetSeconds) { vr::VRServerDriverHost()->VsyncEvent(offs
 
 void RequestIDR() {
 #ifdef _WIN32
-    if (g_driver_provider.hmd && g_driver_provider.hmd->m_encoder) {
-        g_driver_provider.hmd->m_encoder->InsertIDR();
+    if (g_driver_provider.hmd) {
+        if (auto encoder = g_driver_provider.hmd->Encoder()) {
+            encoder->InsertIDR();
+        }
     }
 #elif __linux__
-    if (g_driver_provider.hmd && g_driver_provider.hmd->m_directModeComponent) {
-        g_driver_provider.hmd->m_directModeComponent->RequestIdr();
+    if (g_driver_provider.hmd) {
+        if (auto directMode = g_driver_provider.hmd->DirectModeComponent()) {
+            directMode->RequestIdr();
+        }
     }
 #endif
 }
@@ -520,9 +538,8 @@ void SetTracking(
                         auto tracker = std::make_unique<FakeViveTracker>(id);
                         // Kept even when registration fails, so it is not retried on every pose.
                         tracker->register_device(false);
-                        g_driver_provider.body_trackers[slot] = tracker.get();
                         g_driver_provider.tracked_devices.insert({ id, tracker.get() });
-                        g_driver_provider.generic_trackers.push_back(std::move(tracker));
+                        g_driver_provider.body_trackers[slot] = std::move(tracker);
                     }
                     break;
                 }
@@ -530,7 +547,7 @@ void SetTracking(
         }
 
         for (int slot = 0; slot < 8; ++slot) {
-            if (auto* tracker = g_driver_provider.body_trackers[slot]) {
+            if (auto* tracker = g_driver_provider.body_trackers[slot].get()) {
                 tracker->OnPoseUpdated(targetTimestampNs, bodyMotions[slot]);
             }
         }

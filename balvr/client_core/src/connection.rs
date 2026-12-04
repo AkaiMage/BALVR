@@ -115,16 +115,86 @@ pub struct ConnectionContext {
 }
 
 impl ConnectionContext {
-    pub fn set_phase(&self, next: ConnectionPhase) {
-        let mut phase = self.phase.lock();
-        *phase = next;
-        let (is_streaming, is_paused) = match next {
+    fn sync_phase_mirrors(&self, phase: ConnectionPhase) {
+        let (is_streaming, is_paused) = match phase {
             ConnectionPhase::Streaming { video_paused, .. } => (true, video_paused),
             _ => (false, false),
         };
         self.streaming.store(is_streaming, Ordering::Release);
         self.video_paused.store(is_paused, Ordering::Release);
+    }
+
+    /// Transitions `Disconnected -> Connecting` if `lifecycle_state` is still `Resumed`.
+    /// Returns `false` if a disconnect/shutdown was already requested.
+    pub fn begin_connecting(&self, lifecycle_state: &RwLock<LifecycleState>) -> bool {
+        let lifecycle = lifecycle_state.read();
+        if *lifecycle != LifecycleState::Resumed {
+            return false;
+        }
+        let mut phase = self.phase.lock();
+        if *phase != ConnectionPhase::Disconnected {
+            return false;
+        }
+        *phase = ConnectionPhase::Connecting;
+        self.sync_phase_mirrors(*phase);
         self.phase_notif.notify_all();
+        true
+    }
+
+    /// Transitions `Connecting -> Streaming` atomically with respect to `lifecycle_state`.
+    /// Returns `false` if `request_disconnect()` or a lifecycle transition (`Idle`/`ShuttingDown`)
+    /// occurred during the handshake.
+    pub fn try_enter_streaming(&self, lifecycle_state: &RwLock<LifecycleState>) -> bool {
+        let lifecycle = lifecycle_state.read();
+        if *lifecycle != LifecycleState::Resumed {
+            return false;
+        }
+        let mut phase = self.phase.lock();
+        if *phase != ConnectionPhase::Connecting {
+            return false;
+        }
+        *phase = ConnectionPhase::Streaming {
+            video_paused: false,
+            disconnect_requested: false,
+        };
+        self.sync_phase_mirrors(*phase);
+        self.phase_notif.notify_all();
+        true
+    }
+
+    /// Transitions any active phase into `Disconnecting` and clears hot-path streaming mirrors.
+    pub fn begin_disconnect(&self) {
+        let mut phase = self.phase.lock();
+        if *phase != ConnectionPhase::Disconnected {
+            *phase = ConnectionPhase::Disconnecting;
+            self.sync_phase_mirrors(*phase);
+            self.phase_notif.notify_all();
+        }
+    }
+
+    /// Clears all per-session channels, telemetry, queues, and prediction atomics, then
+    /// transitions to `Disconnected` and wakes any `wait_disconnected` callers.
+    pub fn finish_disconnect(&self) {
+        self.clear_session_state();
+        let mut phase = self.phase.lock();
+        *phase = ConnectionPhase::Disconnected;
+        self.sync_phase_mirrors(*phase);
+        self.phase_notif.notify_all();
+    }
+
+    /// Clears all per-session channels, statistics, telemetry, queues, and prediction mirrors.
+    pub fn clear_session_state(&self) {
+        *self.control_sender.lock() = None;
+        *self.tracking_sender.lock() = None;
+        *self.statistics_sender.lock() = None;
+        *self.statistics_manager.lock() = None;
+        *self.pc_telemetry.lock() = None;
+        self.pending_notifications.lock().clear();
+        self.video_frame_metadata_queue.lock().clear();
+        self.foveal_inset_queue.lock().clear();
+        self.max_prediction_ns.store(0, Ordering::Relaxed);
+        self.avg_pipeline_latency_ns.store(0, Ordering::Relaxed);
+        *LOG_CHANNEL_SENDER.lock() = None;
     }
 
     /// Requests that the active streaming session disconnect and immediately wakes the
@@ -723,7 +793,7 @@ pub fn connection_lifecycle_loop(
             debug!("Skip try connection because the device is sleeping");
         }
 
-        ctx.set_phase(ConnectionPhase::Disconnected);
+        ctx.finish_disconnect();
 
         thread::sleep(CONNECTION_RETRY_INTERVAL);
     }
@@ -768,7 +838,9 @@ fn connection_pipeline(
         }
     };
 
-    ctx.set_phase(ConnectionPhase::Connecting);
+    if !ctx.begin_connecting(&lifecycle_state) {
+        return Ok(());
+    }
 
     // TODO: Don't fetch cpal sample rate, get directly from AAudio
     let microphone_sample_rate = match *cached_mic_sample_rate {
@@ -941,6 +1013,13 @@ fn connection_pipeline(
 
     let (log_channel_sender, log_channel_receiver) = mpsc::channel();
 
+    // Publish Streaming state before spawning threads so `is_streaming(&ctx)` is already true and
+    // no worker can race with `disconnect_requested` reset. Abort cleanly if `request_idle`,
+    // `pause`, or `drop` requested disconnect during the handshake.
+    if !ctx.try_enter_streaming(&lifecycle_state) {
+        return Ok(());
+    }
+
     *ctx.control_sender.lock() = Some(control_sender);
     *ctx.tracking_sender.lock() = Some(tracking_sender);
     *ctx.statistics_sender.lock() = Some(statistics_sender);
@@ -952,13 +1031,6 @@ fn connection_pipeline(
         });
     }
     event_queue.lock().push_back(streaming_start_event);
-
-    // Publish Streaming state before spawning threads so `is_streaming(&ctx)` is already true and
-    // no worker can race with `disconnect_requested` reset.
-    ctx.set_phase(ConnectionPhase::Streaming {
-        video_paused: false,
-        disconnect_requested: false,
-    });
 
     // A sliced frame is several packets. The socket recycles a buffer only after the
     // receive thread drops it, so the pool has to cover a few frames of slices.
@@ -1256,12 +1328,8 @@ fn connection_pipeline(
     // Block until a disconnect is requested or the phase leaves Streaming.
     ctx.wait_for_disconnect();
 
-    ctx.set_phase(ConnectionPhase::Disconnecting);
-
-    *ctx.control_sender.lock() = None;
-    *ctx.tracking_sender.lock() = None;
-    *ctx.statistics_sender.lock() = None;
-    *LOG_CHANNEL_SENDER.lock() = None;
+    ctx.begin_disconnect();
+    ctx.clear_session_state();
 
     dbg_connection!("connection_pipeline: Destroying streams");
 

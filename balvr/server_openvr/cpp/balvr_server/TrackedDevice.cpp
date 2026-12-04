@@ -86,7 +86,7 @@ void TrackedDevice::submit_pose(vr::DriverPose_t pose) {
     );
 }
 
-bool TrackedDevice::register_device(bool await_activation) {
+RegistrationResult TrackedDevice::register_device(bool await_activation) {
     if (!vr::VRServerDriverHost()->TrackedDeviceAdded(
             this->get_serial_number().c_str(),
             this->device_class,
@@ -94,13 +94,15 @@ bool TrackedDevice::register_device(bool await_activation) {
         )) {
         Error("Failed to register device (%s)", this->get_serial_number().c_str());
 
-        return false;
+        return RegistrationResult::FailedToAdd;
     }
 
     if (await_activation) {
-        return this->wait_for_activation(std::chrono::seconds(1));
+        return this->wait_for_activation(std::chrono::seconds(1))
+            ? RegistrationResult::Active
+            : RegistrationResult::PendingActivation;
     } else {
-        return true;
+        return RegistrationResult::PendingActivation;
     }
 }
 

@@ -3,14 +3,18 @@
 #include "BALVR-common/packet_types.h"
 #include "TrackedDevice.h"
 #include "openvr_driver_wrap.h"
+#include <array>
+#include <atomic>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <variant>
 #ifdef _WIN32
 #include "platform/win32/OvrDirectModeComponent.h"
 #elif __linux__
 #include "platform/linux/OvrDirectModeComponent.h"
 #endif
 
-class Controller;
 class Controller;
 class ViveTrackerProxy;
 
@@ -25,7 +29,6 @@ class PoseHistory;
 class Hmd : public TrackedDevice, vr::IVRDisplayComponent {
 public:
     std::shared_ptr<PoseHistory> m_poseHistory;
-    std::shared_ptr<CEncoder> m_encoder;
 
     Hmd();
     virtual ~Hmd();
@@ -42,47 +45,52 @@ public:
     void SetProximityState(bool headsetIsWorn);
     void SetEyeGaze(const FfiEyeGaze& gaze);
 
+    std::shared_ptr<CEncoder> Encoder() const;
+#if defined(_WIN32) || defined(__linux__)
+    std::shared_ptr<OvrDirectModeComponent> DirectModeComponent() const;
+#endif
+
 private:
     vr::ETrackedPropertyError AdvertiseOfferedRefreshRates();
     void AdvertiseRefreshRate();
     void RebuildEncoderForRefreshRate();
 
-    vr::VRInputComponentHandle_t m_proximity;
+    // Hot-path handles: release-stored in activate(), acquire-loaded lock-free in
+    // SetProximityState() / SetEyeGaze().
+    std::atomic<vr::VRInputComponentHandle_t> m_proximity{ vr::k_ulInvalidInputComponentHandle };
     // Set when SteamVR games get the eye gaze (Prop_SupportsXrEyeGazeInteraction_Bool).
-    vr::VRInputComponentHandle_t m_eyeTracking = vr::k_ulInvalidInputComponentHandle;
+    std::atomic<vr::VRInputComponentHandle_t> m_eyeTracking{ vr::k_ulInvalidInputComponentHandle };
 
-    enum class HmdLifecycleState {
-        Unactivated,
-        BaseReady,
-        StreamReady,
+    mutable std::mutex m_viewParamsMutex;
+    std::optional<std::array<FfiViewParams, 2>> m_viewParams;
+
+    struct UnactivatedState {};
+    struct BaseReadyState {
+#ifdef _WIN32
+        std::shared_ptr<CD3DRender> d3dRender;
+#endif
+#if defined(_WIN32) || defined(__linux__)
+        std::shared_ptr<OvrDirectModeComponent> directModeComponent;
+#endif
     };
+    struct StreamReadyState {
+#ifdef _WIN32
+        std::shared_ptr<CD3DRender> d3dRender;
+        int encoderRefreshRate = 0;
+#endif
+#if defined(_WIN32) || defined(__linux__)
+        std::shared_ptr<OvrDirectModeComponent> directModeComponent;
+#endif
+        std::shared_ptr<CEncoder> encoder;
+        unsigned long long builtStreamGeneration = 0;
+        unsigned long long builtFramePipelineGeneration = 0;
+    };
+    using LifecycleState = std::variant<UnactivatedState, BaseReadyState, StreamReadyState>;
 
-    FfiViewParams m_viewParams[2];
-    bool m_hasViewParams = false;
-
-    HmdLifecycleState m_lifecycleState = HmdLifecycleState::Unactivated;
-
-    vr::HmdMatrix34_t m_eyeToHeadLeft;
-    vr::HmdMatrix34_t m_eyeToHeadRight;
-    vr::HmdRect2_t m_eyeFoVLeft;
-    vr::HmdRect2_t m_eyeFoVRight;
+    mutable std::mutex m_lifecycleMutex;
+    LifecycleState m_lifecycle{ UnactivatedState{} };
 
     std::wstring m_adapterName;
-
-#ifdef _WIN32
-    std::shared_ptr<CD3DRender> m_D3DRender;
-    // Refresh rate the video encoder was built with.
-    int m_encoderRefreshRate = 0;
-#endif
-    unsigned long long m_builtStreamGeneration = 0;
-    unsigned long long m_builtFramePipelineGeneration = 0;
-
-#if defined(_WIN32) || defined(__linux__)
-public:
-    std::shared_ptr<OvrDirectModeComponent> m_directModeComponent;
-
-private:
-#endif
 
     std::shared_ptr<ViveTrackerProxy> m_viveTrackerProxy;
 

@@ -40,6 +40,26 @@ const STREAM_STAGED_VERT_SPV: &[u8] =
 const STREAM_STAGED_FRAG_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/stream_staged_fragment.frag.spv"));
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DirectPassthroughSpec {
+    NoneOrBlend,
+    RgbChromaKey,
+    HsvChromaKey,
+    Flashlight,
+}
+
+impl DirectPassthroughSpec {
+    fn to_spec_constants(self) -> (u32, u32) {
+        match self {
+            Self::NoneOrBlend => (0, 0),
+            Self::RgbChromaKey => (1, 0),
+            Self::HsvChromaKey => (2, 0),
+            Self::Flashlight => (0, 1),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct DirectMainSpec {
     per_eye: u32,
@@ -49,8 +69,7 @@ struct DirectMainSpec {
     ycbcr_identity: u32,
     ten_bit_yuv: u32,
     fix_limited_range: u32,
-    passthrough_mode: u32,
-    flashlight: u32,
+    passthrough: DirectPassthroughSpec,
     poly_transfer: u32,
     tone_shaping: u32,
     dither: u32,
@@ -399,37 +418,148 @@ struct DirectGpuTimer {
 
 type TransferPoly = ([f32; 4], [f32; 4], f32);
 
-enum MainTransferMode {
-    Exact,
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputQuantization {
+    Sdr8Bit,
+    HdrFloat16,
+}
+
+#[derive(Clone, Copy)]
+enum EncodingGamma {
+    Identity,
+    Custom(f32),
+}
+
+impl EncodingGamma {
+    fn from_raw(raw: f32) -> Self {
+        if raw == 0.0 || (raw - 1.0).abs() < 1e-6 {
+            Self::Identity
+        } else {
+            Self::Custom(raw)
+        }
+    }
+
+    fn is_custom(self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+
+    fn as_shader_f32(self) -> f32 {
+        match self {
+            Self::Identity => 0.0,
+            Self::Custom(g) => g,
+        }
+    }
+
+    fn as_fit_f32(self) -> f32 {
+        match self {
+            Self::Identity => 1.0,
+            Self::Custom(g) => g,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ToePolyCache {
+    Uncached,
+    Fitted { toe_k: f32, poly: TransferPoly },
+    FallbackExact { toe_k: f32 },
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedMainTransfer {
+    Exact {
+        srgb_correction: bool,
+        gamma: EncodingGamma,
+    },
     Polynomial {
+        poly: TransferPoly,
+        dark_cubic: bool,
+    },
+}
+
+enum MainTransferMode {
+    Exact {
+        srgb_correction: bool,
+        gamma: EncodingGamma,
+    },
+    Polynomial {
+        gamma: EncodingGamma,
         base: TransferPoly,
-        toe_cache: RefCell<Option<(f32, Option<TransferPoly>)>>,
+        toe_cache: Cell<ToePolyCache>,
     },
 }
 
 impl MainTransferMode {
-    fn new(base: Option<TransferPoly>) -> Self {
-        match base {
-            Some(base) => Self::Polynomial {
+    fn new(srgb_correction: bool, gamma: EncodingGamma, quantization: OutputQuantization) -> Self {
+        if srgb_correction
+            && quantization == OutputQuantization::Sdr8Bit
+            && let Some(base) = fit_srgb_gamma_toe_polynomial(gamma.as_fit_f32(), 0.0)
+        {
+            return Self::Polynomial {
+                gamma,
                 base,
-                toe_cache: RefCell::new(None),
-            },
-            None => Self::Exact,
+                toe_cache: Cell::new(ToePolyCache::Uncached),
+            };
+        }
+        Self::Exact {
+            srgb_correction,
+            gamma,
         }
     }
 
-    fn resolve(&self, encoding_gamma: f32, toe_k: f32) -> Option<TransferPoly> {
-        let Self::Polynomial { base, toe_cache } = self else {
-            return None;
-        };
-        if toe_k <= 1e-4 {
-            return Some(*base);
+    fn resolve(&self, toe_k: f32) -> ResolvedMainTransfer {
+        match self {
+            Self::Exact {
+                srgb_correction,
+                gamma,
+            } => ResolvedMainTransfer::Exact {
+                srgb_correction: *srgb_correction,
+                gamma: *gamma,
+            },
+            Self::Polynomial {
+                gamma,
+                base,
+                toe_cache,
+            } => {
+                if toe_k <= 1e-4 {
+                    return ResolvedMainTransfer::Polynomial {
+                        poly: *base,
+                        dark_cubic: gamma.is_custom(),
+                    };
+                }
+                let cached = toe_cache.get();
+                let next = match cached {
+                    ToePolyCache::Fitted { toe_k: k, .. }
+                    | ToePolyCache::FallbackExact { toe_k: k }
+                        if (toe_k - k).abs() <= 0.002 =>
+                    {
+                        cached
+                    }
+                    _ => {
+                        let fitted = match fit_srgb_gamma_toe_polynomial(gamma.as_fit_f32(), toe_k)
+                        {
+                            Some(poly) => ToePolyCache::Fitted { toe_k, poly },
+                            None => ToePolyCache::FallbackExact { toe_k },
+                        };
+                        toe_cache.set(fitted);
+                        fitted
+                    }
+                };
+                match next {
+                    ToePolyCache::Fitted { poly, .. } => ResolvedMainTransfer::Polynomial {
+                        poly,
+                        dark_cubic: true,
+                    },
+                    ToePolyCache::Uncached | ToePolyCache::FallbackExact { .. } => {
+                        ResolvedMainTransfer::Exact {
+                            srgb_correction: true,
+                            gamma: *gamma,
+                        }
+                    }
+                }
+            }
         }
-        let mut cache = toe_cache.borrow_mut();
-        if !matches!(*cache, Some((cached_k, _)) if (toe_k - cached_k).abs() <= 0.002) {
-            *cache = Some((toe_k, fit_srgb_gamma_toe_polynomial(encoding_gamma, toe_k)));
-        }
-        cache.and_then(|(_, fitted)| fitted)
     }
 }
 
@@ -483,8 +613,9 @@ struct DirectStreamBackend {
     inset_pipelines: RefCell<HashMap<(AhbLayoutKey, DirectInsetSpec, bool), DirectCachedPipeline>>,
     foveation: Option<RefCell<DirectFoveationCache>>,
     enable_srgb_correction: bool,
+    output_quantization: OutputQuantization,
     fix_limited_range: bool,
-    encoding_gamma: f32,
+    encoding_gamma: EncodingGamma,
     main_transfer: MainTransferMode,
     inset_transfer_poly: Option<TransferPoly>,
     retained_frame: RefCell<Option<RetainedDirectFrame>>,
@@ -787,16 +918,18 @@ impl DirectStreamBackend {
             .unwrap_or(base_view_resolution);
         let foveation =
             foveated_encoding.map(|config| RefCell::new(DirectFoveationCache::new(config)));
-        let transfer_poly =
-            if enable_srgb_correction && color_format != vk::Format::R16G16B16A16_SFLOAT {
-                fit_srgb_gamma_toe_polynomial(encoding_gamma, 0.0)
-            } else {
-                None
-            };
+        let output_quantization = if color_format == vk::Format::R16G16B16A16_SFLOAT {
+            OutputQuantization::HdrFloat16
+        } else {
+            OutputQuantization::Sdr8Bit
+        };
+        let encoding_gamma = EncodingGamma::from_raw(encoding_gamma);
+        let main_transfer =
+            MainTransferMode::new(enable_srgb_correction, encoding_gamma, output_quantization);
         // The PyroWave 4:4:4 foveal inset is encoded in unwarped sRGB (encoding_gamma is applied
         // only in rgb_to_yuv.comp for the main H.264/HEVC stream), so it always uses gamma 1.0.
         let inset_transfer_poly =
-            if enable_srgb_correction && color_format != vk::Format::R16G16B16A16_SFLOAT {
+            if enable_srgb_correction && output_quantization == OutputQuantization::Sdr8Bit {
                 fit_srgb_gamma_toe_polynomial(1.0, 0.0)
             } else {
                 None
@@ -1210,7 +1343,7 @@ impl DirectStreamBackend {
             fdm_size.x,
             fdm_size.y,
             core.supports_sync_fd_semaphore,
-            transfer_poly.is_some(),
+            matches!(main_transfer, MainTransferMode::Polynomial { .. }),
             gpu_timer.is_some(),
         );
 
@@ -1233,9 +1366,10 @@ impl DirectStreamBackend {
             passthrough_rect_pipes: RefCell::new(HashMap::new()),
             foveation,
             enable_srgb_correction,
+            output_quantization,
             fix_limited_range,
             encoding_gamma,
-            main_transfer: MainTransferMode::new(transfer_poly),
+            main_transfer,
             inset_transfer_poly,
             retained_frame: RefCell::new(None),
             slot_resources: RefCell::new(std::array::from_fn(|_| DirectSlotResources::default())),
@@ -1276,6 +1410,7 @@ impl DirectStreamBackend {
                 .expect("vkCreatePipelineLayout (DirectStreamBackend main) failed")
         };
 
+        let (passthrough_mode, flashlight) = spec.passthrough.to_spec_constants();
         let spec_vals = [
             spec.per_eye,
             spec.enable_ffe,
@@ -1284,8 +1419,8 @@ impl DirectStreamBackend {
             spec.ycbcr_identity,
             spec.ten_bit_yuv,
             spec.fix_limited_range,
-            spec.passthrough_mode,
-            spec.flashlight,
+            passthrough_mode,
+            flashlight,
             spec.poly_transfer,
             spec.tone_shaping,
             spec.dither,
@@ -1746,15 +1881,28 @@ impl DirectStreamBackend {
         let mut eye_main_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
         let mut eye_inset_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
         let toe_k = tone_params[3].clamp(0.0, 1.0);
-        let active_main_poly = self.main_transfer.resolve(self.encoding_gamma, toe_k);
-        let poly_transfer = u32::from(active_main_poly.is_some());
+        let resolved_main_transfer = self.main_transfer.resolve(toe_k);
+        let (main_srgb_spec, main_gamma_spec, poly_transfer, poly_dark_cubic, active_main_poly) =
+            match resolved_main_transfer {
+                ResolvedMainTransfer::Exact {
+                    srgb_correction,
+                    gamma,
+                } => (
+                    u32::from(srgb_correction),
+                    u32::from(gamma.is_custom()),
+                    0u32,
+                    0u32,
+                    None,
+                ),
+                ResolvedMainTransfer::Polynomial { poly, dark_cubic } => {
+                    (1u32, 0u32, 1u32, u32::from(dark_cubic), Some(poly))
+                }
+            };
         let tone_shaping =
             u32::from(tone_params[0].clamp(0.0, 0.1) > 0.0 || tone_params[1].clamp(0.0, 0.5) > 0.0);
-        let dither = u32::from(tone_params[2] > 0.0 && self.inset_transfer_poly.is_some());
-        let enc_gamma_is_identity =
-            self.encoding_gamma == 0.0 || (self.encoding_gamma - 1.0).abs() < 1e-6;
-        let poly_dark_cubic =
-            u32::from(active_main_poly.is_some() && (!enc_gamma_is_identity || toe_k > 1e-4));
+        let dither_eligible =
+            self.output_quantization == OutputQuantization::Sdr8Bit && self.enable_srgb_correction;
+        let dither = u32::from(tone_params[2] > 0.0 && dither_eligible);
         let ffe_enabled = self.foveation.is_some();
         for view_idx in 0..2 {
             let slot_idx = view_params[view_idx].swapchain_index as usize;
@@ -1768,15 +1916,14 @@ impl DirectStreamBackend {
                 let main_spec = DirectMainSpec {
                     per_eye: u32::from(active_per_eye),
                     enable_ffe: u32::from(ffe_enabled),
-                    srgb_to_linear: u32::from(self.enable_srgb_correction),
-                    encoding_gamma: u32::from(self.encoding_gamma != 0.0),
+                    srgb_to_linear: main_srgb_spec,
+                    encoding_gamma: main_gamma_spec,
                     ycbcr_identity: 0,
                     ten_bit_yuv: 0,
                     fix_limited_range: u32::from(
                         imp.color_space.needs_limited_range_fix() && self.fix_limited_range,
                     ),
-                    passthrough_mode: pt.mode,
-                    flashlight: u32::from(pt.flashlight),
+                    passthrough: pt.spec(),
                     poly_transfer,
                     tone_shaping,
                     dither,
@@ -1853,7 +2000,7 @@ impl DirectStreamBackend {
         let resolved_inset_tone_params = [
             tone_params[0].clamp(0.0, 0.1),
             tone_params[1].clamp(0.0, 0.5),
-            if tone_params[2] > 0.0 && self.inset_transfer_poly.is_some() {
+            if tone_params[2] > 0.0 && dither_eligible {
                 0.5 / 255.0
             } else {
                 0.0
@@ -2346,6 +2493,7 @@ impl DirectStreamBackend {
 
                     // Draw #1: Indexed vertex-mesh FFE main eye (1,156 unique grid verts, zero
                     // per-pixel sqrt/FFE branches, and watertight 16-gon inset cutout).
+                    let pt_gpu = pt.pack_gpu();
                     let main_ubo = DirectStreamUniforms {
                         reprojection_transform: transform.to_cols_array(),
                         ffe_bounds: ffe_eye.bounds,
@@ -2356,14 +2504,19 @@ impl DirectStreamBackend {
                         ffe_right_out: ffe_eye.right_out,
                         transfer_poly_0,
                         transfer_poly_1,
-                        ck_channel0: pt.ck0.to_array(),
-                        ck_channel1: pt.ck1.to_array(),
-                        ck_channel2: pt.ck2.to_array(),
+                        ck_channel0: pt_gpu.ck0.to_array(),
+                        ck_channel1: pt_gpu.ck1.to_array(),
+                        ck_channel2: pt_gpu.ck2.to_array(),
                         main_and_inset_scale: [main_scale.x, main_scale.y, 1.0, 1.0],
                         inset_rect: [0.0, 0.0, 1.0, 1.0],
-                        inset_params: [cutout_r, 0.0, self.encoding_gamma, pt.blend_alpha],
+                        inset_params: [
+                            cutout_r,
+                            0.0,
+                            self.encoding_gamma.as_shader_f32(),
+                            pt_gpu.blend_alpha,
+                        ],
                         quad_uv_rect: main_quad_rect,
-                        meta: [view_idx as u32, pt.mode, main_draw_mode, flags],
+                        meta: [view_idx as u32, pt_gpu.mode, main_draw_mode, flags],
                         tone_params: resolved_main_tone_params,
                     };
                     let main_ubo_offset = self.ubo_ring.write(ring_slot, &main_ubo);
@@ -2454,7 +2607,12 @@ impl DirectStreamBackend {
                                 inset_scale.y,
                             ],
                             inset_rect: [origin_uv.x, origin_uv.y, size_uv.x, size_uv.y],
-                            inset_params: [edge_fade, 0.5 / inset_size as f32, 1.0, pt.blend_alpha],
+                            inset_params: [
+                                edge_fade,
+                                0.5 / inset_size as f32,
+                                1.0,
+                                pt_gpu.blend_alpha,
+                            ],
                             quad_uv_rect: quad_uv,
                             meta: [view_idx as u32, 0, inset_draw_mode, flags],
                             tone_params: resolved_inset_tone_params,
@@ -3525,16 +3683,16 @@ impl StagedStreamBackend {
                             vp.input_view_params,
                             vp.output_view_params,
                         );
-                        let pt = eye_passthrough[view_idx];
+                        let pt_gpu = eye_passthrough[view_idx].pack_gpu();
                         let pc = StagedPushConstants {
                             reprojection_transform: transform.to_cols_array(),
                             view_idx: view_idx as u32,
-                            passthrough_mode: pt.mode,
-                            blend_alpha: pt.blend_alpha,
-                            flashlight: u32::from(pt.flashlight),
-                            ck_channel0: pt.ck0.to_array(),
-                            ck_channel1: pt.ck1.to_array(),
-                            ck_channel2: pt.ck2.to_array(),
+                            passthrough_mode: pt_gpu.mode,
+                            blend_alpha: pt_gpu.blend_alpha,
+                            flashlight: u32::from(pt_gpu.flashlight),
+                            ck_channel0: pt_gpu.ck0.to_array(),
+                            ck_channel1: pt_gpu.ck1.to_array(),
+                            ck_channel2: pt_gpu.ck2.to_array(),
                         };
 
                         device.cmd_set_viewport(cmd, 0, &viewport);
@@ -3654,7 +3812,29 @@ fn compute_reprojection_transform(input: ViewParams, output: ViewParams) -> Mat4
 }
 
 #[derive(Clone, Copy)]
-struct ResolvedEyePassthrough {
+enum ChromaKeySpace {
+    Rgb,
+    Hsv,
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedEyePassthrough {
+    Opaque,
+    Blend {
+        alpha: f32,
+    },
+    ChromaKey {
+        space: ChromaKeySpace,
+        channels: [Vec4; 3],
+    },
+    Flashlight {
+        blend_alpha: f32,
+        holes: [Option<FlashlightHole>; 2],
+    },
+}
+
+#[derive(Clone, Copy)]
+struct PackedEyePassthrough {
     mode: u32,
     blend_alpha: f32,
     flashlight: bool,
@@ -3665,7 +3845,73 @@ struct ResolvedEyePassthrough {
 
 impl ResolvedEyePassthrough {
     fn is_opaque(self) -> bool {
-        self.mode == 0 && !self.flashlight && self.blend_alpha >= 0.999
+        matches!(self, Self::Opaque)
+    }
+
+    fn spec(self) -> DirectPassthroughSpec {
+        match self {
+            Self::Opaque | Self::Blend { .. } => DirectPassthroughSpec::NoneOrBlend,
+            Self::ChromaKey {
+                space: ChromaKeySpace::Rgb,
+                ..
+            } => DirectPassthroughSpec::RgbChromaKey,
+            Self::ChromaKey {
+                space: ChromaKeySpace::Hsv,
+                ..
+            } => DirectPassthroughSpec::HsvChromaKey,
+            Self::Flashlight { .. } => DirectPassthroughSpec::Flashlight,
+        }
+    }
+
+    fn pack_gpu(self) -> PackedEyePassthrough {
+        match self {
+            Self::Opaque => PackedEyePassthrough {
+                mode: 0,
+                blend_alpha: 1.0,
+                flashlight: false,
+                ck0: Vec4::ZERO,
+                ck1: Vec4::ZERO,
+                ck2: Vec4::ZERO,
+            },
+            Self::Blend { alpha } => PackedEyePassthrough {
+                mode: 0,
+                blend_alpha: alpha,
+                flashlight: false,
+                ck0: Vec4::ZERO,
+                ck1: Vec4::ZERO,
+                ck2: Vec4::ZERO,
+            },
+            Self::ChromaKey { space, channels } => PackedEyePassthrough {
+                mode: match space {
+                    ChromaKeySpace::Rgb => 1,
+                    ChromaKeySpace::Hsv => 2,
+                },
+                blend_alpha: 1.0,
+                flashlight: false,
+                ck0: channels[0],
+                ck1: channels[1],
+                ck2: channels[2],
+            },
+            Self::Flashlight { blend_alpha, holes } => {
+                let hole_vec = |h: Option<FlashlightHole>| match h {
+                    Some(hole) => Vec4::new(
+                        hole.center_px.x,
+                        hole.center_px.y,
+                        hole.radius_px,
+                        hole.feather_px,
+                    ),
+                    None => Vec4::ZERO,
+                };
+                PackedEyePassthrough {
+                    mode: 0,
+                    blend_alpha,
+                    flashlight: true,
+                    ck0: hole_vec(holes[0]),
+                    ck1: hole_vec(holes[1]),
+                    ck2: Vec4::ZERO,
+                }
+            }
+        }
     }
 }
 
@@ -3673,47 +3919,23 @@ fn resolve_eye_passthrough(
     config: Option<&PassthroughMode>,
     holes: [Option<FlashlightHole>; 2],
 ) -> ResolvedEyePassthrough {
-    let (base_mode, base_alpha, base_ck0, base_ck1, base_ck2) = pack_passthrough_params(config);
     if holes[0].is_some() || holes[1].is_some() {
         let blend_alpha = match config {
             Some(PassthroughMode::Blend { threshold, .. }) => 1.0 - threshold,
             _ => 1.0,
         };
-        let hole_vec = |h: Option<FlashlightHole>| match h {
-            Some(hole) => Vec4::new(
-                hole.center_px.x,
-                hole.center_px.y,
-                hole.radius_px,
-                hole.feather_px,
-            ),
-            None => Vec4::ZERO,
-        };
-        ResolvedEyePassthrough {
-            mode: 0,
-            blend_alpha,
-            flashlight: true,
-            ck0: hole_vec(holes[0]),
-            ck1: hole_vec(holes[1]),
-            ck2: base_ck2,
-        }
-    } else {
-        ResolvedEyePassthrough {
-            mode: base_mode,
-            blend_alpha: base_alpha,
-            flashlight: false,
-            ck0: base_ck0,
-            ck1: base_ck1,
-            ck2: base_ck2,
-        }
+        return ResolvedEyePassthrough::Flashlight { blend_alpha, holes };
     }
-}
-
-fn pack_passthrough_params(config: Option<&PassthroughMode>) -> (u32, f32, Vec4, Vec4, Vec4) {
     const DEG_TO_NORM: f32 = 1. / 360.;
     match config {
-        None => (0, 1.0, Vec4::ZERO, Vec4::ZERO, Vec4::ZERO),
+        None => ResolvedEyePassthrough::Opaque,
         Some(PassthroughMode::Blend { threshold, .. }) => {
-            (0, 1.0 - threshold, Vec4::ZERO, Vec4::ZERO, Vec4::ZERO)
+            let alpha = 1.0 - threshold;
+            if alpha >= 0.999 {
+                ResolvedEyePassthrough::Opaque
+            } else {
+                ResolvedEyePassthrough::Blend { alpha }
+            }
         }
         Some(PassthroughMode::RgbChromaKey(config)) => {
             let norm = |v| v as f32 / 255.;
@@ -3725,30 +3947,34 @@ fn pack_passthrough_params(config: Option<&PassthroughMode>) -> (u32, f32, Vec4,
             let down_feather = 1. - config.feathering;
             let range_vec =
                 thresh * Vec4::new(-up_feather, -down_feather, down_feather, up_feather);
-            (1, 1.0, red + range_vec, green + range_vec, blue + range_vec)
+            ResolvedEyePassthrough::ChromaKey {
+                space: ChromaKeySpace::Rgb,
+                channels: [red + range_vec, green + range_vec, blue + range_vec],
+            }
         }
-        Some(PassthroughMode::HsvChromaKey(config)) => (
-            2,
-            1.0,
-            Vec4::new(
-                config.hue_start_max_deg,
-                config.hue_start_min_deg,
-                config.hue_end_min_deg,
-                config.hue_end_max_deg,
-            ) * DEG_TO_NORM,
-            Vec4::new(
-                config.saturation_start_max,
-                config.saturation_start_min,
-                config.saturation_end_min,
-                config.saturation_end_max,
-            ),
-            Vec4::new(
-                config.value_start_max,
-                config.value_start_min,
-                config.value_end_min,
-                config.value_end_max,
-            ),
-        ),
+        Some(PassthroughMode::HsvChromaKey(config)) => ResolvedEyePassthrough::ChromaKey {
+            space: ChromaKeySpace::Hsv,
+            channels: [
+                Vec4::new(
+                    config.hue_start_max_deg,
+                    config.hue_start_min_deg,
+                    config.hue_end_min_deg,
+                    config.hue_end_max_deg,
+                ) * DEG_TO_NORM,
+                Vec4::new(
+                    config.saturation_start_max,
+                    config.saturation_start_min,
+                    config.saturation_end_min,
+                    config.saturation_end_max,
+                ),
+                Vec4::new(
+                    config.value_start_max,
+                    config.value_start_min,
+                    config.value_end_min,
+                    config.value_end_max,
+                ),
+            ],
+        },
     }
 }
 

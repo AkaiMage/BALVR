@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <variant>
 
 #include <vulkan/vulkan.h>
 
@@ -118,37 +119,68 @@ private:
     // faster than frames arrive, and if it falls behind, the newest frame
     // replaces the stale pending one.
     struct FrameJob {
-        uint32_t leftIdx;
-        uint32_t rightIdx;
-        uint64_t targetTimestampNs;
+        uint32_t leftIdx = 0;
+        uint32_t rightIdx = 0;
+        uint64_t targetTimestampNs = 0;
         // Orientation the layer was rendered with, captured in Present. The
         // worker needs it to build the reprojection, and it cannot read
         // m_framePoseRotation itself because the compositor thread has
         // overwritten it by then.
-        vr::HmdQuaternion_t renderOrientation;
+        vr::HmdQuaternion_t renderOrientation{};
         // Encoder-state generation this job was built against. The worker
         // discards the job if the generation moved (rebuild, shutdown, set
         // switch) between enqueue and processing.
-        uint64_t generation;
+        uint64_t generation = 0;
         // sync_file fds exported from the eye textures' write fences in
-        // Present. Owned by the job: every path that drops the job without
-        // presenting it must close them.
+        // Present. Owned by the job: moved-from jobs reset waitFds to {-1, -1}
+        // so fds can never be double-closed.
         int waitFds[2] = { -1, -1 };
-        std::chrono::steady_clock::time_point enqueueTime;
+        std::chrono::steady_clock::time_point enqueueTime{};
+
+        FrameJob() = default;
+        FrameJob(const FrameJob&) = delete;
+        FrameJob& operator=(const FrameJob&) = delete;
+        FrameJob(FrameJob&& other) noexcept
+            : leftIdx(other.leftIdx)
+            , rightIdx(other.rightIdx)
+            , targetTimestampNs(other.targetTimestampNs)
+            , renderOrientation(other.renderOrientation)
+            , generation(other.generation)
+            , waitFds{ other.waitFds[0], other.waitFds[1] }
+            , enqueueTime(other.enqueueTime) {
+            other.waitFds[0] = -1;
+            other.waitFds[1] = -1;
+        }
+        FrameJob& operator=(FrameJob&& other) noexcept {
+            if (this != &other) {
+                leftIdx = other.leftIdx;
+                rightIdx = other.rightIdx;
+                targetTimestampNs = other.targetTimestampNs;
+                renderOrientation = other.renderOrientation;
+                generation = other.generation;
+                waitFds[0] = other.waitFds[0];
+                waitFds[1] = other.waitFds[1];
+                enqueueTime = other.enqueueTime;
+                other.waitFds[0] = -1;
+                other.waitFds[1] = -1;
+            }
+            return *this;
+        }
     };
     void EncodeWorkerLoop();
     // Drop a pending job. Call before any path that touches the encoder from
     // the compositor thread.
     void DrainPendingJob();
 
-    enum class MailboxState { Empty, HasJob, Exiting };
+    struct MailboxEmpty {};
+    struct MailboxExiting {};
+    using Mailbox = std::variant<MailboxEmpty, FrameJob, MailboxExiting>;
     enum class FenceWaitMode { Armed, Disarmed };
 
     std::thread m_encodeWorker;
     std::mutex m_jobMutex;
     std::condition_variable m_jobCv;
-    FrameJob m_job {};
-    MailboxState m_mailboxState = MailboxState::Empty;
+    Mailbox m_mailbox{ MailboxEmpty{} };
     // Serializes encoder access: the worker's per-frame enc.present against
     // the compositor thread's rebuild and shutdown paths. Never held together
     // with m_jobMutex.

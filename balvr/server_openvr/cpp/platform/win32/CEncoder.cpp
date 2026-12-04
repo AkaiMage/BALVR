@@ -311,15 +311,30 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
     }
     // VkFrameRenderer::Startup() recreates the render timeline semaphore starting at 0;
     // bump m_pipelineEpoch so Run() discards any stale payload popped before this rebuild,
-    // and clear the mailbox without clobbering an active CompositeLease (Compositing).
+    // and clear the mailbox without clobbering an active CompositeLease (SlotCompositing).
+    std::vector<balvr::vk::VkSemaphoreSignal> orphanedSignals;
     {
         std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
         m_pipelineEpoch.fetch_add(1, std::memory_order_acq_rel);
-        m_stagedImmediate.reset();
-        m_stagedPendingVk.reset();
-        if (m_slotState != FrameSlotState::Stopping && m_slotState != FrameSlotState::Compositing) {
-            m_slotState = FrameSlotState::Idle;
+        if (auto* comp = std::get_if<SlotCompositing>(&m_slot)) {
+            if (auto* prev = std::get_if<PendingVkFrame>(&comp->staged)) {
+                orphanedSignals = std::move(prev->signals);
+            }
+            comp->staged.emplace<std::monostate>();
+        } else if (auto* pend = std::get_if<SlotPendingVkFence>(&m_slot)) {
+            orphanedSignals = std::move(pend->pending.signals);
+            m_slot.emplace<SlotIdle>();
+        } else if (auto* synth = std::get_if<SlotEncodingSyntheticWithPending>(&m_slot)) {
+            if (synth->pending) {
+                orphanedSignals = std::move(synth->pending->signals);
+                synth->pending.reset();
+            }
+        } else if (!std::holds_alternative<SlotStopping>(m_slot)) {
+            m_slot.emplace<SlotIdle>();
         }
+    }
+    if (!orphanedSignals.empty()) {
+        SignalPendingSemaphores(orphanedSignals);
     }
     m_mailboxCv.notify_all();
 
@@ -788,11 +803,14 @@ bool CEncoder::CopyToStaging(
                     std::vector<balvr::vk::VkSemaphoreSignal> orphanedSignals;
                     {
                         std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-                        if (m_stagedPendingVk) {
-                            orphanedSignals = std::move(m_stagedPendingVk->signals);
+                        if (auto* comp = std::get_if<SlotCompositing>(&m_slot)) {
+                            if (auto* prev = std::get_if<PendingVkFrame>(&comp->staged)) {
+                                orphanedSignals = std::move(prev->signals);
+                            }
+                            comp->staged.emplace<PendingVkFrame>(std::move(pending));
+                        } else {
+                            orphanedSignals = std::move(pending.signals);
                         }
-                        m_stagedImmediate.reset();
-                        m_stagedPendingVk = std::move(pending);
                     }
                     if (!orphanedSignals.empty()) {
                         SignalPendingSemaphores(orphanedSignals);
@@ -818,13 +836,14 @@ bool CEncoder::CopyToStaging(
                 m_lastSubmittedRenderVal.store(renderVal, std::memory_order_release);
                 {
                     std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-                    m_stagedPendingVk.reset();
-                    m_stagedImmediate = FramePayload{
-                        presentationTime,
-                        targetTimestampNs,
-                        renderVal,
-                        m_pipelineEpoch.load(std::memory_order_acquire)
-                    };
+                    if (auto* comp = std::get_if<SlotCompositing>(&m_slot)) {
+                        comp->staged.emplace<FramePayload>(FramePayload{
+                            presentationTime,
+                            targetTimestampNs,
+                            renderVal,
+                            m_pipelineEpoch.load(std::memory_order_acquire)
+                        });
+                    }
                 }
                 m_lastGameTimestampNs.store(targetTimestampNs, std::memory_order_release);
                 return true;
@@ -873,11 +892,14 @@ bool CEncoder::CopyToStaging(
                 std::vector<balvr::vk::VkSemaphoreSignal> orphanedSignals;
                 {
                     std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-                    if (m_stagedPendingVk) {
-                        orphanedSignals = std::move(m_stagedPendingVk->signals);
+                    if (auto* comp = std::get_if<SlotCompositing>(&m_slot)) {
+                        if (auto* prev = std::get_if<PendingVkFrame>(&comp->staged)) {
+                            orphanedSignals = std::move(prev->signals);
+                        }
+                        comp->staged.emplace<PendingVkFrame>(std::move(pending));
+                    } else {
+                        orphanedSignals = std::move(pending.signals);
                     }
-                    m_stagedImmediate.reset();
-                    m_stagedPendingVk = std::move(pending);
                 }
                 if (!orphanedSignals.empty()) {
                     SignalPendingSemaphores(orphanedSignals);
@@ -907,13 +929,14 @@ bool CEncoder::CopyToStaging(
             m_lastSubmittedRenderVal.store(renderVal, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-                m_stagedPendingVk.reset();
-                m_stagedImmediate = FramePayload{
-                    presentationTime,
-                    targetTimestampNs,
-                    renderVal,
-                    m_pipelineEpoch.load(std::memory_order_acquire)
-                };
+                if (auto* comp = std::get_if<SlotCompositing>(&m_slot)) {
+                    comp->staged.emplace<FramePayload>(FramePayload{
+                        presentationTime,
+                        targetTimestampNs,
+                        renderVal,
+                        m_pipelineEpoch.load(std::memory_order_acquire)
+                    });
+                }
             }
             m_lastGameTimestampNs.store(targetTimestampNs, std::memory_order_release);
             return true;
@@ -934,13 +957,14 @@ bool CEncoder::CopyToStaging(
         );
         if (ok) {
             std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-            m_stagedPendingVk.reset();
-            m_stagedImmediate = FramePayload{
-                presentationTime,
-                targetTimestampNs,
-                0,
-                m_pipelineEpoch.load(std::memory_order_acquire)
-            };
+            if (auto* comp = std::get_if<SlotCompositing>(&m_slot)) {
+                comp->staged.emplace<FramePayload>(FramePayload{
+                    presentationTime,
+                    targetTimestampNs,
+                    0,
+                    m_pipelineEpoch.load(std::memory_order_acquire)
+                });
+            }
             m_lastGameTimestampNs.store(targetTimestampNs, std::memory_order_release);
         }
         return ok;
@@ -966,18 +990,27 @@ void CEncoder::Run() {
         WakeKind wake = WakeKind::None;
         FramePayload payload{};
 
+        auto isWakeable = [this]() {
+            return std::holds_alternative<SlotReadyImmediate>(m_slot)
+                || std::holds_alternative<SlotPendingVkFence>(m_slot)
+                || std::holds_alternative<SlotStopping>(m_slot);
+        };
+        auto consumeImmediate = [&]() -> bool {
+            if (auto* imm = std::get_if<SlotReadyImmediate>(&m_slot)) {
+                payload = imm->payload;
+                m_slot.emplace<SlotEncodingReal>();
+                return true;
+            }
+            return false;
+        };
+
         {
             std::unique_lock<std::mutex> mbLock(m_mailboxMutex);
-            if (m_slotState == FrameSlotState::Stopping || m_bExiting) {
+            if (std::holds_alternative<SlotStopping>(m_slot)) {
                 wake = WakeKind::Exit;
-            } else if (m_slotState == FrameSlotState::ReadyImmediate) {
-                if (m_stagedImmediate) {
-                    payload = *m_stagedImmediate;
-                    m_stagedImmediate.reset();
-                }
-                m_slotState = FrameSlotState::EncodingReal;
+            } else if (consumeImmediate()) {
                 wake = WakeKind::RealImmediate;
-            } else if (m_slotState == FrameSlotState::PendingVkFence) {
+            } else if (std::holds_alternative<SlotPendingVkFence>(m_slot)) {
                 wake = WakeKind::RealPendingVk;
             } else if (canRecompositePcPanels) {
                 const float hz
@@ -994,44 +1027,24 @@ void CEncoder::Run() {
                     ? 1u
                     : static_cast<uint32_t>(std::ceil(targetGapMs - elapsedMs));
                 const bool signaled = m_mailboxCv.wait_for(
-                    mbLock,
-                    std::chrono::milliseconds(waitMs),
-                    [this]() {
-                        return m_slotState == FrameSlotState::ReadyImmediate
-                            || m_slotState == FrameSlotState::PendingVkFence
-                            || m_slotState == FrameSlotState::Stopping || m_bExiting;
-                    }
+                    mbLock, std::chrono::milliseconds(waitMs), isWakeable
                 );
-                if (m_slotState == FrameSlotState::Stopping || m_bExiting) {
+                if (std::holds_alternative<SlotStopping>(m_slot)) {
                     wake = WakeKind::Exit;
-                } else if (signaled && m_slotState == FrameSlotState::ReadyImmediate) {
-                    if (m_stagedImmediate) {
-                        payload = *m_stagedImmediate;
-                        m_stagedImmediate.reset();
-                    }
-                    m_slotState = FrameSlotState::EncodingReal;
+                } else if (signaled && consumeImmediate()) {
                     wake = WakeKind::RealImmediate;
-                } else if (signaled && m_slotState == FrameSlotState::PendingVkFence) {
+                } else if (signaled && std::holds_alternative<SlotPendingVkFence>(m_slot)) {
                     wake = WakeKind::RealPendingVk;
                 } else {
                     wake = WakeKind::SyntheticRecomposite;
                 }
             } else {
-                m_mailboxCv.wait(mbLock, [this]() {
-                    return m_slotState == FrameSlotState::ReadyImmediate
-                        || m_slotState == FrameSlotState::PendingVkFence
-                        || m_slotState == FrameSlotState::Stopping || m_bExiting;
-                });
-                if (m_slotState == FrameSlotState::Stopping || m_bExiting) {
+                m_mailboxCv.wait(mbLock, isWakeable);
+                if (std::holds_alternative<SlotStopping>(m_slot)) {
                     wake = WakeKind::Exit;
-                } else if (m_slotState == FrameSlotState::ReadyImmediate) {
-                    if (m_stagedImmediate) {
-                        payload = *m_stagedImmediate;
-                        m_stagedImmediate.reset();
-                    }
-                    m_slotState = FrameSlotState::EncodingReal;
+                } else if (consumeImmediate()) {
                     wake = WakeKind::RealImmediate;
-                } else if (m_slotState == FrameSlotState::PendingVkFence) {
+                } else if (std::holds_alternative<SlotPendingVkFence>(m_slot)) {
                     wake = WakeKind::RealPendingVk;
                 }
             }
@@ -1095,12 +1108,12 @@ void CEncoder::Run() {
             std::optional<PendingVkFrame> pending;
             {
                 std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-                if (m_slotState != FrameSlotState::PendingVkFence || !m_stagedPendingVk) {
+                auto* pend = std::get_if<SlotPendingVkFence>(&m_slot);
+                if (!pend) {
                     continue;
                 }
-                pending = std::move(m_stagedPendingVk);
-                m_stagedPendingVk.reset();
-                m_slotState = FrameSlotState::EncodingReal;
+                pending = std::move(pend->pending);
+                m_slot.emplace<SlotEncodingReal>();
             }
             shouldReleaseSlot = true;
 
@@ -1135,16 +1148,20 @@ void CEncoder::Run() {
                 continue;
             }
 
-            // Only run synthetic recomposite when the slot is Idle (claim it as EncodingReal so
-            // CopyToStaging cannot collide with OutputImage) or PendingVkFence (slot is already
-            // held by the deferred frame, so keep it in PendingVkFence and do NOT release it).
+            // Only run synthetic recomposite when the slot is Idle (claim it as EncodingReal) or
+            // PendingVkFence (move the pending frame into SlotEncodingSyntheticWithPending so
+            // DiscardPendingVkFrame cannot release the slot to Idle mid-encode).
             {
                 std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-                if (m_slotState == FrameSlotState::Idle) {
-                    m_slotState = FrameSlotState::EncodingReal;
+                if (std::holds_alternative<SlotIdle>(m_slot)) {
+                    m_slot.emplace<SlotEncodingReal>();
                     shouldReleaseSlot = true;
-                } else if (m_slotState == FrameSlotState::PendingVkFence) {
-                    shouldReleaseSlot = false;
+                } else if (auto* pend = std::get_if<SlotPendingVkFence>(&m_slot)) {
+                    PendingVkFrame held = std::move(pend->pending);
+                    m_slot.emplace<SlotEncodingSyntheticWithPending>(
+                        SlotEncodingSyntheticWithPending{ std::move(held) }
+                    );
+                    shouldReleaseSlot = true;
                 } else {
                     lastEncodeStart = std::chrono::steady_clock::now();
                     continue;
@@ -1563,14 +1580,25 @@ void CEncoder::DiscardPendingVkFrame() {
     std::optional<PendingVkFrame> dropped;
     {
         std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-        if (!m_stagedPendingVk) {
-            return;
+        if (auto* pend = std::get_if<SlotPendingVkFence>(&m_slot)) {
+            dropped = std::move(pend->pending);
+            m_slot.emplace<SlotIdle>();
+        } else if (auto* comp = std::get_if<SlotCompositing>(&m_slot)) {
+            if (auto* pend = std::get_if<PendingVkFrame>(&comp->staged)) {
+                dropped = std::move(*pend);
+                comp->staged.emplace<std::monostate>();
+            }
+        } else if (auto* synth = std::get_if<SlotEncodingSyntheticWithPending>(&m_slot)) {
+            if (synth->pending) {
+                // Clear the deferred game frame without releasing the slot to Idle;
+                // ReleaseFrameSlot() will transition to Idle once the synthetic encode finishes.
+                dropped = std::move(synth->pending);
+                synth->pending.reset();
+            }
         }
-        dropped = std::move(m_stagedPendingVk);
-        m_stagedPendingVk.reset();
-        if (m_slotState == FrameSlotState::PendingVkFence) {
-            m_slotState = FrameSlotState::Idle;
-        }
+    }
+    if (!dropped) {
+        return;
     }
     SignalPendingSemaphores(dropped->signals);
     m_mailboxCv.notify_all();
@@ -1585,16 +1613,17 @@ bool CEncoder::PollPendingVkFrame(uint64_t timeoutNs) {
     uint32_t count = 0;
     {
         std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-        if (m_slotState != FrameSlotState::PendingVkFence || !m_stagedPendingVk) {
+        const auto* pend = std::get_if<SlotPendingVkFence>(&m_slot);
+        if (!pend) {
             return true;
         }
         // Hard deadline: never hold vrcompositor's keyed mutex (via D3D11 Wait(doneVal)) hostage
         // across a multi-second game launch/exit stall. Hand (waits -> signals) to Vulkan Q0 now.
-        const auto age = std::chrono::steady_clock::now() - m_stagedPendingVk->queuedAt;
+        const auto age = std::chrono::steady_clock::now() - pend->pending.queuedAt;
         if (age >= std::chrono::milliseconds(120)) {
             return true;
         }
-        for (const auto& w : m_stagedPendingVk->waits) {
+        for (const auto& w : pend->pending.waits) {
             if (w.semaphore == VK_NULL_HANDLE || w.value == 0) {
                 continue;
             }
@@ -1620,22 +1649,43 @@ bool CEncoder::PollPendingVkFrame(uint64_t timeoutNs) {
 void CEncoder::ReleaseFrameSlot() {
     {
         std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-        if (m_slotState == FrameSlotState::EncodingReal) {
-            m_slotState = FrameSlotState::Idle;
+        if (std::holds_alternative<SlotEncodingReal>(m_slot)) {
+            m_slot.emplace<SlotIdle>();
+        } else if (auto* synth = std::get_if<SlotEncodingSyntheticWithPending>(&m_slot)) {
+            if (synth->pending) {
+                PendingVkFrame held = std::move(*synth->pending);
+                m_slot.emplace<SlotPendingVkFence>(SlotPendingVkFence{ std::move(held) });
+            } else {
+                m_slot.emplace<SlotIdle>();
+            }
         }
     }
     m_mailboxCv.notify_all();
 }
 
 void CEncoder::Stop() {
+    std::vector<balvr::vk::VkSemaphoreSignal> orphanedSignals;
     {
         std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-        m_bExiting = true;
-        m_slotState = FrameSlotState::Stopping;
+        if (auto* pend = std::get_if<SlotPendingVkFence>(&m_slot)) {
+            orphanedSignals = std::move(pend->pending.signals);
+        } else if (auto* comp = std::get_if<SlotCompositing>(&m_slot)) {
+            if (auto* pend = std::get_if<PendingVkFrame>(&comp->staged)) {
+                orphanedSignals = std::move(pend->signals);
+            }
+        } else if (auto* synth = std::get_if<SlotEncodingSyntheticWithPending>(&m_slot)) {
+            if (synth->pending) {
+                orphanedSignals = std::move(synth->pending->signals);
+            }
+        }
+        m_bExiting.store(true, std::memory_order_release);
+        m_slot.emplace<SlotStopping>();
     }
     m_mailboxCv.notify_all();
     Join();
-    DiscardPendingVkFrame();
+    if (!orphanedSignals.empty()) {
+        SignalPendingSemaphores(orphanedSignals);
+    }
     ShutdownPipeline();
     ShutdownVulkanBridge();
     m_FrameRender.reset();
@@ -1644,16 +1694,19 @@ void CEncoder::Stop() {
 void CEncoder::NewFrameReady() {
     {
         std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-        if (m_slotState == FrameSlotState::Stopping) {
+        auto* comp = std::get_if<SlotCompositing>(&m_slot);
+        if (!comp) {
             return;
         }
-        if (m_stagedPendingVk) {
-            m_slotState = FrameSlotState::PendingVkFence;
-        } else if (m_stagedImmediate) {
-            m_slotState = FrameSlotState::ReadyImmediate;
+        if (auto* pend = std::get_if<PendingVkFrame>(&comp->staged)) {
+            PendingVkFrame moved = std::move(*pend);
+            m_slot.emplace<SlotPendingVkFence>(SlotPendingVkFence{ std::move(moved) });
+        } else if (auto* imm = std::get_if<FramePayload>(&comp->staged)) {
+            FramePayload moved = *imm;
+            m_slot.emplace<SlotReadyImmediate>(SlotReadyImmediate{ moved });
         } else {
             // RecreateVideoEncoder() cleared the staged frame before Publish(); return to Idle.
-            m_slotState = FrameSlotState::Idle;
+            m_slot.emplace<SlotIdle>();
         }
     }
     m_mailboxCv.notify_all();
@@ -1662,10 +1715,11 @@ void CEncoder::NewFrameReady() {
 void CEncoder::WaitForEncode() {
     std::unique_lock<std::mutex> mbLock(m_mailboxMutex);
     m_mailboxCv.wait(mbLock, [this]() {
-        return m_slotState == FrameSlotState::Idle || m_slotState == FrameSlotState::Stopping;
+        return std::holds_alternative<SlotIdle>(m_slot)
+            || std::holds_alternative<SlotStopping>(m_slot);
     });
-    if (m_slotState == FrameSlotState::Idle) {
-        m_slotState = FrameSlotState::Compositing;
+    if (std::holds_alternative<SlotIdle>(m_slot)) {
+        m_slot.emplace<SlotCompositing>();
     }
 }
 
@@ -1675,11 +1729,12 @@ bool CEncoder::WaitForEncodeTimed(uint32_t timeoutMs) {
         mbLock,
         std::chrono::milliseconds(timeoutMs),
         [this]() {
-            return m_slotState == FrameSlotState::Idle || m_slotState == FrameSlotState::Stopping;
+            return std::holds_alternative<SlotIdle>(m_slot)
+                || std::holds_alternative<SlotStopping>(m_slot);
         }
     );
-    if (ready && m_slotState == FrameSlotState::Idle) {
-        m_slotState = FrameSlotState::Compositing;
+    if (ready && std::holds_alternative<SlotIdle>(m_slot)) {
+        m_slot.emplace<SlotCompositing>();
         return true;
     }
     return false;
@@ -1687,8 +1742,8 @@ bool CEncoder::WaitForEncodeTimed(uint32_t timeoutMs) {
 
 bool CEncoder::TryWaitForEncode() {
     std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-    if (m_slotState == FrameSlotState::Idle) {
-        m_slotState = FrameSlotState::Compositing;
+    if (std::holds_alternative<SlotIdle>(m_slot)) {
+        m_slot.emplace<SlotCompositing>();
         return true;
     }
     return false;
@@ -1698,13 +1753,16 @@ void CEncoder::SignalEncodeFinished() {
     std::vector<balvr::vk::VkSemaphoreSignal> orphanedSignals;
     {
         std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
-        if (m_stagedPendingVk) {
-            orphanedSignals = std::move(m_stagedPendingVk->signals);
-            m_stagedPendingVk.reset();
-        }
-        m_stagedImmediate.reset();
-        if (m_slotState != FrameSlotState::Stopping) {
-            m_slotState = FrameSlotState::Idle;
+        if (auto* comp = std::get_if<SlotCompositing>(&m_slot)) {
+            if (auto* pend = std::get_if<PendingVkFrame>(&comp->staged)) {
+                orphanedSignals = std::move(pend->signals);
+            }
+            m_slot.emplace<SlotIdle>();
+        } else if (auto* pend = std::get_if<SlotPendingVkFence>(&m_slot)) {
+            orphanedSignals = std::move(pend->pending.signals);
+            m_slot.emplace<SlotIdle>();
+        } else if (!std::holds_alternative<SlotStopping>(m_slot)) {
+            m_slot.emplace<SlotIdle>();
         }
     }
     if (!orphanedSignals.empty()) {

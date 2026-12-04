@@ -254,21 +254,83 @@ impl SessionModel {
     }
 }
 
+#[derive(Default)]
+pub enum StreamActivity {
+    #[default]
+    Idle,
+    Streaming {
+        info: Option<StreamInfo>,
+        summary: Option<StatisticsSummary>,
+    },
+}
+
 pub struct LiveModel {
-    pub summary: Option<StatisticsSummary>,
+    pub stream: StreamActivity,
     /// Oldest first, at most `GRAPH_HISTORY_LEN`
     pub history: VecDeque<GraphStatistics>,
     pub device_status: DeviceStatus,
-    /// Present while streaming
-    pub stream_info: Option<StreamInfo>,
 }
 
 impl LiveModel {
+    pub fn summary(&self) -> Option<&StatisticsSummary> {
+        match &self.stream {
+            StreamActivity::Streaming { summary, .. } => summary.as_ref(),
+            StreamActivity::Idle => None,
+        }
+    }
+
+    pub fn stream_info(&self) -> Option<&StreamInfo> {
+        match &self.stream {
+            StreamActivity::Streaming { info, .. } => info.as_ref(),
+            StreamActivity::Idle => None,
+        }
+    }
+
     /// Link of the running stream; USB while not streaming.
     pub fn stream_link(&self) -> StreamLink {
-        self.stream_info
-            .as_ref()
+        self.stream_info()
             .map_or(StreamLink::Usb, |info| StreamLink::from_wired(info.wired))
+    }
+
+    pub fn set_streaming(&mut self, streaming: bool) -> bool {
+        match (&self.stream, streaming) {
+            (StreamActivity::Idle, true) => {
+                self.stream = StreamActivity::Streaming {
+                    info: None,
+                    summary: None,
+                };
+                true
+            }
+            (StreamActivity::Streaming { .. }, false) => {
+                self.stream = StreamActivity::Idle;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn set_stream_info(&mut self, new_info: StreamInfo) {
+        match &mut self.stream {
+            StreamActivity::Streaming { info, .. } => *info = Some(new_info),
+            StreamActivity::Idle => {
+                self.stream = StreamActivity::Streaming {
+                    info: Some(new_info),
+                    summary: None,
+                };
+            }
+        }
+    }
+
+    fn set_summary(&mut self, new_summary: StatisticsSummary) {
+        match &mut self.stream {
+            StreamActivity::Streaming { summary, .. } => *summary = Some(new_summary),
+            StreamActivity::Idle => {
+                self.stream = StreamActivity::Streaming {
+                    info: None,
+                    summary: Some(new_summary),
+                };
+            }
+        }
     }
 }
 
@@ -338,10 +400,9 @@ impl EventEmitter<OpenSetupWizardRequested> for SessionModel {}
 impl Models {
     pub fn new(cx: &mut App) -> Self {
         let live = cx.new(|_| LiveModel {
-            summary: None,
+            stream: StreamActivity::Idle,
             history: VecDeque::with_capacity(GRAPH_HISTORY_LEN),
             device_status: DeviceStatus::default(),
-            stream_info: None,
         });
         let link = cx.new(|cx| {
             // Live data arrives every frame; only the stream link matters here
@@ -488,17 +549,18 @@ impl Models {
             }
         });
 
-        let streaming = self
-            .session
-            .read(cx)
-            .active_client()
-            .is_some_and(|(_, c)| c.connection_state == ConnectionState::Streaming);
+        let streaming = connected_streamer.is_some()
+            && self
+                .session
+                .read(cx)
+                .active_client()
+                .is_some_and(|(_, c)| c.connection_state == ConnectionState::Streaming);
 
         self.live.update(cx, |model, cx| {
             for PolledEvent { inner, .. } in &events {
                 match &inner.event_type {
                     EventType::StatisticsSummary(summary) => {
-                        model.summary = Some(summary.clone());
+                        model.set_summary(summary.clone());
                         live_changed = true;
                     }
                     EventType::GraphStatistics(graph) => {
@@ -513,17 +575,16 @@ impl Models {
                         live_changed = true;
                     }
                     EventType::StreamInfo(info) => {
-                        model.stream_info = Some(info.clone());
+                        model.set_stream_info(info.clone());
                         live_changed = true;
                     }
                     _ => (),
                 }
             }
 
-            // Stale stream parameters would read as live ones
-            if !streaming && model.stream_info.is_some() {
-                model.stream_info = None;
-                model.summary = None;
+            // Stale stream parameters and summary would read as live ones once streaming stops
+            // or the streamer disconnects.
+            if model.set_streaming(streaming) {
                 live_changed = true;
             }
             if connected_streamer.is_none() && model.device_status != DeviceStatus::default() {

@@ -252,8 +252,38 @@ private:
         return u && u->colorCorrection;
     }
 
+    enum class RendererState : uint8_t { Uninitialized, Ready };
+
+    static VkImageMemoryBarrier2 MakeImageBarrier(
+        VkImageResource& img,
+        VkImageLayout newLayout,
+        VkPipelineStageFlags2 srcStage,
+        VkAccessFlags2 srcAccess,
+        VkPipelineStageFlags2 dstStage,
+        VkAccessFlags2 dstAccess
+    ) {
+        const VkImageLayout oldLayout = img.layout;
+        img.layout = newLayout;
+        return VkImageMemoryBarrier2{
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            nullptr,
+            srcStage,
+            srcAccess,
+            dstStage,
+            dstAccess,
+            oldLayout,
+            newLayout,
+            VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED,
+            img.image,
+            { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        };
+    }
+
+    void ResetLocked();
+
     std::shared_ptr<VkContext> m_ctx;
-    bool m_initialized = false;
+    RendererState m_state = RendererState::Uninitialized;
     bool m_enableHdr = false;
     PostProcessTopology m_postTopology = PassthroughOutput{};
     float m_grainThreshold = 0.0f;
@@ -360,6 +390,14 @@ private:
         std::unordered_map<uint64_t, ImportedPcOverlayTex> cache;
         std::optional<uint64_t> lastFailedHandle;
 #endif
+        void ClearBaseScene() {
+            baseSceneState = BaseSceneState::Empty;
+            hasBaseSceneFast.store(false, std::memory_order_release);
+        }
+        void MarkBaseSceneValid() {
+            baseSceneState = BaseSceneState::Valid;
+            hasBaseSceneFast.store(true, std::memory_order_release);
+        }
     };
     PcOverlayState m_pcOverlay{};
 };

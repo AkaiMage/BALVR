@@ -295,14 +295,32 @@ struct OpenShapeMenu {
     markers: [Option<PointerRay>; 2],
 }
 
+enum ShapeInteraction {
+    Idle {
+        hovered: [Option<(u64, i8, i8)>; 2],
+        markers: [Option<PointerRay>; 2],
+    },
+    Dragging {
+        drag: ActiveDrag,
+        marker: Option<PointerRay>,
+    },
+    MenuOpen(OpenShapeMenu),
+}
+
+impl ShapeInteraction {
+    fn idle() -> Self {
+        Self::Idle {
+            hovered: [None; 2],
+            markers: [None; 2],
+        }
+    }
+}
+
 pub struct PassthroughShapes {
     shapes: Vec<PassthroughShape>,
     next_id: u64,
     globally_hidden: bool,
-    drag: Option<ActiveDrag>,
-    hovered_shape: [Option<(u64, i8, i8)>; 2],
-    markers: [Option<PointerRay>; 2],
-    menu: Option<OpenShapeMenu>,
+    interaction: ShapeInteraction,
     prev_trigger: [bool; 2],
     prev_grab: [bool; 2],
     last_tick: Option<Instant>,
@@ -321,10 +339,7 @@ impl PassthroughShapes {
             shapes: Vec::new(),
             next_id: 1,
             globally_hidden: false,
-            drag: None,
-            hovered_shape: [None; 2],
-            markers: [None; 2],
-            menu: None,
+            interaction: ShapeInteraction::idle(),
             prev_trigger: [false; 2],
             prev_grab: [false; 2],
             last_tick: None,
@@ -349,18 +364,25 @@ impl PassthroughShapes {
     }
 
     pub fn is_menu_open(&self) -> bool {
-        self.menu.is_some()
+        matches!(self.interaction, ShapeInteraction::MenuOpen(_))
     }
 
     pub fn close_menu(&mut self) {
-        self.menu = None;
+        if matches!(self.interaction, ShapeInteraction::MenuOpen(_)) {
+            self.interaction = ShapeInteraction::idle();
+        }
     }
 
     pub fn markers(&self) -> [Option<PointerRay>; 2] {
-        if let Some(menu) = &self.menu {
-            return menu.markers;
+        match &self.interaction {
+            ShapeInteraction::Idle { markers, .. } => *markers,
+            ShapeInteraction::Dragging { drag, marker } => {
+                let mut out = [None; 2];
+                out[drag.hand] = *marker;
+                out
+            }
+            ShapeInteraction::MenuOpen(menu) => menu.markers,
         }
-        self.markers
     }
 
     /// Spawns a new passthrough rectangle in front of `head`, pinned to VR by default.
@@ -414,11 +436,22 @@ impl PassthroughShapes {
 
     fn delete_shape(&mut self, shape_id: u64) {
         self.shapes.retain(|s| s.id != shape_id);
-        if self.menu.as_ref().is_some_and(|m| m.shape_id == shape_id) {
-            self.menu = None;
-        }
-        if self.drag.as_ref().is_some_and(|d| d.shape_id == shape_id) {
-            self.drag = None;
+        match &mut self.interaction {
+            ShapeInteraction::MenuOpen(m) if m.shape_id == shape_id => {
+                self.interaction = ShapeInteraction::idle();
+            }
+            ShapeInteraction::Dragging { drag, .. } if drag.shape_id == shape_id => {
+                self.interaction = ShapeInteraction::idle();
+            }
+            ShapeInteraction::Idle { hovered, markers } => {
+                for hand in 0..2 {
+                    if hovered[hand].is_some_and(|(id, _, _)| id == shape_id) {
+                        hovered[hand] = None;
+                        markers[hand] = None;
+                    }
+                }
+            }
+            _ => {}
         }
         self.save();
     }
@@ -436,7 +469,10 @@ impl PassthroughShapes {
         let head_fwd = (head.orientation * Vec3::NEG_Z).normalize_or_zero();
 
         for shape in &mut self.shapes {
-            let being_dragged = self.drag.as_ref().is_some_and(|d| d.shape_id == shape.id);
+            let being_dragged = matches!(
+                self.interaction,
+                ShapeInteraction::Dragging { drag, .. } if drag.shape_id == shape.id
+            );
             if !being_dragged && let Some(space) = shape.anchor.space() {
                 let anchor_pose = match space {
                     AnchorSpace::Head => Some(head),
@@ -497,14 +533,20 @@ impl PassthroughShapes {
             if overlay_mode && !edit_mode && !shape.pinned {
                 continue;
             }
-            let hovered = edit_mode
-                && self
-                    .hovered_shape
-                    .iter()
-                    .any(|h| h.is_some_and(|(id, _, _)| id == shape.id));
-            let selected = edit_mode
-                && (self.menu.as_ref().is_some_and(|m| m.shape_id == shape.id)
-                    || self.drag.as_ref().is_some_and(|d| d.shape_id == shape.id));
+            let (hovered, selected) = if !edit_mode {
+                (false, false)
+            } else {
+                match &self.interaction {
+                    ShapeInteraction::Idle { hovered, .. } => (
+                        hovered
+                            .iter()
+                            .any(|h| h.is_some_and(|(id, _, _)| id == shape.id)),
+                        false,
+                    ),
+                    ShapeInteraction::Dragging { drag, .. } => (false, drag.shape_id == shape.id),
+                    ShapeInteraction::MenuOpen(menu) => (false, menu.shape_id == shape.id),
+                }
+            };
 
             let w = smoothstep(shape.near_weight);
             let (cutout_weight, glass_weight, outline_weight) = if self.globally_hidden {
@@ -580,17 +622,14 @@ impl PassthroughShapes {
         interactive: bool,
     ) -> bool {
         if !interactive {
-            self.drag = None;
-            self.hovered_shape = [None; 2];
-            self.markers = [None; 2];
-            self.menu = None;
+            self.interaction = ShapeInteraction::idle();
             self.prev_trigger = trigger;
             self.prev_grab = grab;
             return false;
         }
 
         // 1. If a shape's context menu is open, poll it first.
-        if self.menu.is_some() {
+        if matches!(self.interaction, ShapeInteraction::MenuOpen(_)) {
             let hit = self.poll_menu(head, aims, hands, trigger);
             self.prev_trigger = trigger;
             self.prev_grab = grab;
@@ -598,12 +637,13 @@ impl PassthroughShapes {
         }
 
         // 2. Continue an active 6DoF grab or edge/corner resize.
-        if let Some(drag) = self.drag {
+        if let ShapeInteraction::Dragging { drag, .. } = self.interaction {
             let hand = drag.hand;
             if !grab[hand] {
-                self.drag = None;
+                self.interaction = ShapeInteraction::idle();
                 self.save();
             } else if let Some(aim) = aims[hand] {
+                let mut new_marker = None;
                 if let Some(shape) = self.shapes.iter_mut().find(|s| s.id == drag.shape_id) {
                     match drag.mode {
                         DragMode::Move { rel_pose } => {
@@ -669,13 +709,16 @@ impl PassthroughShapes {
                             }
                         }
                     }
-                    self.markers[hand] = Some(PointerRay {
+                    new_marker = Some(PointerRay {
                         origin: aim.position,
                         end: shape.pose.position,
                         hit: true,
                         pressed: true,
                         right: hand == 1,
                     });
+                }
+                if let ShapeInteraction::Dragging { marker, .. } = &mut self.interaction {
+                    *marker = new_marker;
                 }
             }
             self.prev_trigger = trigger;
@@ -684,8 +727,9 @@ impl PassthroughShapes {
         }
 
         // 3. Raycast both hands against all shapes.
-        self.hovered_shape = [None; 2];
-        self.markers = [None; 2];
+        let mut hovered = [None; 2];
+        let mut markers = [None; 2];
+        let mut next_interaction: Option<ShapeInteraction> = None;
         let mut consumed = false;
 
         for hand in 0..2 {
@@ -707,14 +751,15 @@ impl PassthroughShapes {
                 consumed = true;
                 let shape = self.shapes.iter().find(|s| s.id == shape_id).unwrap();
                 let (rx, ry) = edge_zone(local_xy, shape.width_m, shape.height_m);
-                self.hovered_shape[hand] = Some((shape_id, rx, ry));
-                self.markers[hand] = Some(PointerRay {
+                let ray_marker = PointerRay {
                     origin: aim.position,
                     end: world_hit,
                     hit: true,
                     pressed: trigger[hand] || grab[hand],
                     right: hand == 1,
-                });
+                };
+                hovered[hand] = Some((shape_id, rx, ry));
+                markers[hand] = Some(ray_marker);
 
                 if grab_rising {
                     let mode = if rx != 0 || ry != 0 {
@@ -730,19 +775,28 @@ impl PassthroughShapes {
                             rel_pose: relative_pose(aim, shape.pose),
                         }
                     };
-                    self.drag = Some(ActiveDrag {
-                        hand,
-                        shape_id,
-                        mode,
+                    next_interaction = Some(ShapeInteraction::Dragging {
+                        drag: ActiveDrag {
+                            hand,
+                            shape_id,
+                            mode,
+                        },
+                        marker: Some(ray_marker),
                     });
                     break;
                 } else if trig_rising {
-                    self.open_menu(shape_id, head);
+                    next_interaction = Some(ShapeInteraction::MenuOpen(OpenShapeMenu {
+                        shape_id,
+                        pose: upright_in_front(head, MENU_DISTANCE_M),
+                        hovered: None,
+                        markers: [None; 2],
+                    }));
                     break;
                 }
             }
         }
 
+        self.interaction = next_interaction.unwrap_or(ShapeInteraction::Idle { hovered, markers });
         self.prev_trigger = trigger;
         self.prev_grab = grab;
         consumed
@@ -750,19 +804,25 @@ impl PassthroughShapes {
 
     /// Opens the context menu for the currently hovered shape (if any). Returns true if opened.
     pub fn toggle_hovered_menu(&mut self, head: Pose) -> bool {
-        if self.menu.is_some() {
-            self.menu = None;
-            return true;
+        match self.interaction {
+            ShapeInteraction::MenuOpen(_) => {
+                self.interaction = ShapeInteraction::idle();
+                true
+            }
+            ShapeInteraction::Idle { hovered, .. } => {
+                if let Some((id, _, _)) = hovered[1].or(hovered[0]) {
+                    self.open_menu(id, head);
+                    true
+                } else {
+                    false
+                }
+            }
+            ShapeInteraction::Dragging { .. } => false,
         }
-        if let Some((id, _, _)) = self.hovered_shape[1].or(self.hovered_shape[0]) {
-            self.open_menu(id, head);
-            return true;
-        }
-        false
     }
 
     fn open_menu(&mut self, shape_id: u64, head: Pose) {
-        self.menu = Some(OpenShapeMenu {
+        self.interaction = ShapeInteraction::MenuOpen(OpenShapeMenu {
             shape_id,
             pose: upright_in_front(head, MENU_DISTANCE_M),
             hovered: None,
@@ -885,14 +945,14 @@ impl PassthroughShapes {
         hands: [Option<Pose>; 2],
         trigger: [bool; 2],
     ) -> bool {
-        let Some(menu) = self.menu.as_ref() else {
+        let ShapeInteraction::MenuOpen(menu) = &self.interaction else {
             return false;
         };
         let shape_id = menu.shape_id;
         let pose = menu.pose;
         let buttons = self.menu_buttons(shape_id);
         if buttons.is_empty() {
-            self.menu = None;
+            self.interaction = ShapeInteraction::idle();
             return false;
         }
         let half_w = MENU_BUTTON_W_M * 0.5 + MENU_BUTTON_H_M * 0.30;
@@ -955,7 +1015,7 @@ impl PassthroughShapes {
             }
         }
 
-        if let Some(menu) = self.menu.as_mut() {
+        if let ShapeInteraction::MenuOpen(menu) = &mut self.interaction {
             menu.hovered = hovered;
             menu.markers = markers;
         }
@@ -975,12 +1035,12 @@ impl PassthroughShapes {
     ) {
         match action {
             ShapeMenuAction::Close => {
-                self.menu = None;
+                self.interaction = ShapeInteraction::idle();
                 return;
             }
             ShapeMenuAction::Duplicate => {
                 self.duplicate_shape(shape_id, head);
-                self.menu = None;
+                self.interaction = ShapeInteraction::idle();
                 return;
             }
             ShapeMenuAction::Delete => {
@@ -991,7 +1051,7 @@ impl PassthroughShapes {
         }
 
         let Some(shape) = self.shapes.iter_mut().find(|s| s.id == shape_id) else {
-            self.menu = None;
+            self.interaction = ShapeInteraction::idle();
             return;
         };
         match action {
@@ -1053,7 +1113,9 @@ impl PassthroughShapes {
     }
 
     pub fn menu_frame(&self) -> Option<MenuFrame> {
-        let open = self.menu.as_ref()?;
+        let ShapeInteraction::MenuOpen(open) = &self.interaction else {
+            return None;
+        };
         Some(MenuFrame {
             pose: open.pose,
             width_m: MENU_BUTTON_W_M + MENU_BUTTON_H_M * 0.90,
@@ -1063,7 +1125,7 @@ impl PassthroughShapes {
     }
 
     pub fn menu_quads(&self) -> Vec<MenuQuad> {
-        let Some(open) = self.menu.as_ref() else {
+        let ShapeInteraction::MenuOpen(open) = &self.interaction else {
             return Vec::new();
         };
         let buttons = self.menu_buttons(open.shape_id);
@@ -1311,7 +1373,7 @@ impl PassthroughShapes {
     }
 
     pub fn menu_labels(&self) -> Vec<String> {
-        let Some(open) = self.menu.as_ref() else {
+        let ShapeInteraction::MenuOpen(open) = &self.interaction else {
             return Vec::new();
         };
         let buttons = self.menu_buttons(open.shape_id);

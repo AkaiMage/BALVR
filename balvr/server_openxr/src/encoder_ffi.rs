@@ -114,12 +114,57 @@ fn desktop_sink() -> Option<Arc<dyn DesktopSink>> {
     DESKTOP_SINK.lock().clone()
 }
 
-/// Bitrate and rate one desktop stream is meant to encode at, and what its encoder was given.
-#[derive(Default)]
-pub struct DesktopStreamRate {
-    pub target: (u64, f32),
-    /// None until the stream's current encoder got anything.
-    pub sent: Option<(u64, f32)>,
+/// Bitrate and rate one desktop stream is meant to encode at, and whether its encoder received it.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default)]
+pub enum DesktopStreamRate {
+    #[default]
+    Unset,
+    Pending {
+        bitrate_bps: u64,
+        framerate: f32,
+    },
+    Sent {
+        bitrate_bps: u64,
+        framerate: f32,
+    },
+}
+
+impl DesktopStreamRate {
+    pub fn set_target(&mut self, bitrate_bps: u64, framerate: f32) {
+        if bitrate_bps == 0 || !framerate.is_finite() || framerate <= 0.0 {
+            return;
+        }
+        if matches!(
+            *self,
+            Self::Sent {
+                bitrate_bps: b,
+                framerate: f
+            } if b == bitrate_bps && f == framerate
+        ) {
+            return;
+        }
+        *self = Self::Pending {
+            bitrate_bps,
+            framerate,
+        };
+    }
+
+    pub fn take_pending(&mut self) -> Option<(u64, f32)> {
+        match *self {
+            Self::Pending {
+                bitrate_bps,
+                framerate,
+            } => {
+                *self = Self::Sent {
+                    bitrate_bps,
+                    framerate,
+                };
+                Some((bitrate_bps, framerate))
+            }
+            Self::Unset | Self::Sent { .. } => None,
+        }
+    }
 }
 
 pub static DESKTOP_RATES: LazyLock<
@@ -690,14 +735,13 @@ fn desktop_stream_params(stream: u8) -> bindings::FfiDynamicEncoderParams {
     let Some(rate) = rates.get_mut(&stream) else {
         return bindings::FfiDynamicEncoderParams::default();
     };
-    if rate.target.0 == 0 || rate.sent == Some(rate.target) {
-        return bindings::FfiDynamicEncoderParams::default();
-    }
-    rate.sent = Some(rate.target);
-    bindings::FfiDynamicEncoderParams {
-        updated: 1,
-        bitrate_bps: rate.target.0,
-        framerate: rate.target.1,
+    match rate.take_pending() {
+        Some((bitrate_bps, framerate)) => bindings::FfiDynamicEncoderParams {
+            updated: 1,
+            bitrate_bps,
+            framerate,
+        },
+        None => bindings::FfiDynamicEncoderParams::default(),
     }
 }
 

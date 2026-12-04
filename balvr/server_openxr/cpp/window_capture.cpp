@@ -35,10 +35,21 @@ using WinrtDevice = winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevi
 using PixelFormat = winrt::Windows::Graphics::DirectX::DirectXPixelFormat;
 using SurfaceAccess = ::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess;
 
+enum class SessionLiveness : uint8_t {
+    Active,
+    Closed,
+};
+
+enum class WindowVisibility : uint8_t {
+    Background,
+    Foreground,
+    Minimized,
+};
+
 struct CallbackState {
     std::mutex mu;
     CaptureFrame frame{ nullptr };
-    bool dead = false;
+    SessionLiveness liveness = SessionLiveness::Active;
     uint64_t last_frame_ms = 0;
     uint64_t fast_interval_ms = 0;
     uint32_t frame_count = 0;
@@ -52,35 +63,27 @@ struct CopiedSurface {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 };
 
-struct WindowCapture {
+struct WgcSession {
     CaptureItem item{ nullptr };
     FramePool pool{ nullptr };
     CaptureSession session{ nullptr };
     std::optional<winrt::event_token> arrived;
     std::optional<winrt::event_token> closed;
-    std::optional<CopiedSurface> copy;
-    // When this window was last asked for. A capture not asked for in a while is closed.
-    uint64_t seen_ms = 0;
-    // The window was in the foreground the last time it was captured.
-    bool was_foreground = false;
-    // Comparison of the frame just copied with the one before it, waiting for
-    // window_capture_resolve.
-    std::optional<uint32_t> diff_slot;
     int32_t pool_width = 0;
     int32_t pool_height = 0;
     uint64_t opened_ms = 0;
-    // frame_count when `copy` was last filled, so the same frame is not copied again.
+    // frame_count when `WindowCapture::copy` was last filled from this session.
     uint32_t copied_count = 0;
-    // Content serial of the picture in `copy`.
-    uint64_t serial = 0;
     // Shared with free-threaded WinRT callbacks so an in-flight callback cannot UAF `this`.
     std::shared_ptr<CallbackState> cb = std::make_shared<CallbackState>();
 
-    ID3D11Texture2D* copy_texture() const {
-        return copy ? copy->texture.get() : nullptr;
-    }
+    WgcSession() = default;
+    WgcSession(const WgcSession&) = delete;
+    WgcSession& operator=(const WgcSession&) = delete;
+    WgcSession(WgcSession&&) noexcept = default;
+    WgcSession& operator=(WgcSession&&) noexcept = default;
 
-    ~WindowCapture() {
+    ~WgcSession() {
         if (arrived && pool) {
             pool.FrameArrived(*arrived);
             arrived.reset();
@@ -92,7 +95,7 @@ struct WindowCapture {
         if (cb) {
             std::lock_guard<std::mutex> lock(cb->mu);
             cb->frame = nullptr;
-            cb->dead = true;
+            cb->liveness = SessionLiveness::Closed;
         }
         if (session) {
             try {
@@ -109,7 +112,23 @@ struct WindowCapture {
             pool = nullptr;
         }
         item = nullptr;
-        copy.reset();
+    }
+};
+
+struct WindowCapture {
+    std::optional<WgcSession> wgc;
+    std::optional<CopiedSurface> copy;
+    // When this window was last asked for. A capture not asked for in a while is closed.
+    uint64_t seen_ms = 0;
+    WindowVisibility visibility = WindowVisibility::Background;
+    // Comparison of the frame just copied with the one before it, waiting for
+    // window_capture_resolve.
+    std::optional<uint32_t> diff_slot;
+    // Content serial of the picture in `copy`.
+    uint64_t serial = 0;
+
+    ID3D11Texture2D* copy_texture() const {
+        return copy ? copy->texture.get() : nullptr;
     }
 };
 
@@ -227,14 +246,23 @@ struct FrameDiff {
 };
 FrameDiff g_diff;
 
+enum class ContentActivity : uint8_t {
+    Static,
+    Video,
+};
+
 // Per-HWND heuristics kept at file scope so they are pruned when a window dies or on shutdown
 // instead of accumulating stale state across recycled HWNDs.
 struct WindowHeuristics {
-    bool was_video = false;
-    uint64_t stall_restarted_at = 0;
-    uint64_t resize_restarted_at = 0;
+    ContentActivity activity = ContentActivity::Static;
+    std::optional<uint64_t> stall_restarted_at;
+    std::optional<uint64_t> resize_restarted_at;
 };
 std::map<uint64_t, WindowHeuristics> g_heuristics;
+
+bool cooldown_elapsed(std::optional<uint64_t> last, uint64_t now, uint64_t cooldown_ms) {
+    return !last.has_value() || (now > *last && now - *last > cooldown_ms);
+}
 
 void prune_hwnd_heuristics(uint64_t hwnd_value) {
     g_heuristics.erase(hwnd_value);
@@ -416,7 +444,7 @@ bool copy_surface(
     return capture.copy.has_value();
 }
 
-void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint64_t hwnd_value) {
+WgcSession open_wgc_session(ID3D11Device* device, HWND hwnd, uint64_t hwnd_value) {
     auto item = item_for_window(hwnd);
     auto size = item.Size();
     if (size.Width < 1 || size.Height < 1) {
@@ -435,22 +463,19 @@ void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint6
         session.IsBorderRequired(false);
     } catch (winrt::hresult_error const&) {
     }
-    capture.item = item;
-    capture.pool = pool;
-    capture.session = session;
-    capture.pool_width = size.Width;
-    capture.pool_height = size.Height;
-    capture.opened_ms = GetTickCount64();
-    auto cb = capture.cb;
-    {
-        std::lock_guard<std::mutex> lock(cb->mu);
-        cb->dead = false;
-    }
-    capture.arrived = pool.FrameArrived([cb, hwnd_value](auto&& sender, auto&&) {
+    WgcSession wgc;
+    wgc.item = item;
+    wgc.pool = pool;
+    wgc.session = session;
+    wgc.pool_width = size.Width;
+    wgc.pool_height = size.Height;
+    wgc.opened_ms = GetTickCount64();
+    auto cb = wgc.cb;
+    wgc.arrived = pool.FrameArrived([cb, hwnd_value](auto&& sender, auto&&) {
         try {
             auto frame = sender.TryGetNextFrame();
             std::lock_guard<std::mutex> lock(cb->mu);
-            if (!cb->dead) {
+            if (cb->liveness == SessionLiveness::Active) {
                 uint64_t now = GetTickCount64();
                 if (cb->last_frame_ms != 0 && now >= cb->last_frame_ms) {
                     uint64_t gap = now - cb->last_frame_ms;
@@ -468,14 +493,33 @@ void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint6
         } catch (...) {
         }
     });
-    capture.closed = item.Closed([cb](auto&&, auto&&) {
+    wgc.closed = item.Closed([cb](auto&&, auto&&) {
         std::lock_guard<std::mutex> lock(cb->mu);
-        cb->dead = true;
+        cb->liveness = SessionLiveness::Closed;
     });
     session.StartCapture();
     fprintf(
         stderr, "BALVR desktop: capturing window %llu\n", static_cast<unsigned long long>(hwnd_value)
     );
+    return wgc;
+}
+
+bool restart_wgc_session(
+    WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint64_t hwnd_value
+) {
+    // Destroy the previous WGC session before opening the replacement while keeping `capture.copy`
+    // intact so the panel never flashes blank while waiting for the new session's first frame.
+    capture.wgc.reset();
+    try {
+        capture.wgc.emplace(open_wgc_session(device, hwnd, hwnd_value));
+        return true;
+    } catch (winrt::hresult_error const& error) {
+        log_once(hwnd_value, "capture failed", static_cast<int32_t>(error.code()));
+        return false;
+    } catch (...) {
+        log_once(hwnd_value, "capture failed", static_cast<int32_t>(0x80004005));
+        return false;
+    }
 }
 
 } // namespace
@@ -558,7 +602,12 @@ void window_capture_resolve(ID3D11DeviceContext* context) {
 void window_capture_end_frame() {
     for (auto it = g_windows.begin(); it != g_windows.end();) {
         if (g_frame_ms - it->second->seen_ms > CAPTURE_IDLE_MS) {
+            uint64_t hwnd_value = it->first;
             it = g_windows.erase(it);
+            HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd_value));
+            if (!IsWindow(hwnd)) {
+                prune_hwnd_heuristics(hwnd_value);
+            }
         } else {
             ++it;
         }
@@ -580,21 +629,15 @@ static ID3D11Texture2D* capture_window_picture(
     HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd_value));
     auto found = g_windows.find(hwnd_value);
     if (found == g_windows.end()) {
-        auto placed = g_windows.emplace(hwnd_value, std::make_unique<WindowCapture>()).first;
-        try {
-            open_capture(*placed->second, device, hwnd, hwnd_value);
-        } catch (winrt::hresult_error const& error) {
-            log_once(hwnd_value, "capture failed", static_cast<int32_t>(error.code()));
-            g_windows.erase(placed);
-            return nullptr;
-        } catch (...) {
-            log_once(hwnd_value, "capture failed", static_cast<int32_t>(0x80004005));
-            g_windows.erase(placed);
+        auto cap = std::make_unique<WindowCapture>();
+        if (!restart_wgc_session(*cap, device, hwnd, hwnd_value)) {
             return nullptr;
         }
         // Already in front is not focus coming back.
-        placed->second->was_foreground = g_foreground == hwnd;
-        found = g_windows.find(hwnd_value);
+        cap->visibility = IsIconic(hwnd) ? WindowVisibility::Minimized
+            : (g_foreground == hwnd)     ? WindowVisibility::Foreground
+                                         : WindowVisibility::Background;
+        found = g_windows.emplace(hwnd_value, std::move(cap)).first;
     }
     WindowCapture& capture = *found->second;
     capture.seen_ms = g_frame_ms;
@@ -604,75 +647,85 @@ static ID3D11Texture2D* capture_window_picture(
         return nullptr;
     }
     // A minimized window draws nothing. Keep its last picture rather than restart the session
-    // every time it stays silent or copy the title-bar stub. Focus coming back restarts it.
+    // every time it stays silent or copy the title-bar stub. Record Minimized so returning to
+    // Foreground triggers focus_returned cleanly.
     if (IsIconic(hwnd)) {
+        capture.visibility = WindowVisibility::Minimized;
         return capture.copy_texture();
     }
+    if (!capture.wgc && !restart_wgc_session(capture, device, hwnd, hwnd_value)) {
+        return capture.copy_texture();
+    }
+    WgcSession& wgc = *capture.wgc;
     bool restart = false;
     {
-        std::lock_guard<std::mutex> lock(capture.cb->mu);
+        std::lock_guard<std::mutex> lock(wgc.cb->mu);
         const uint64_t now = g_frame_ms;
-        if (capture.cb->fast_interval_ms > 0 && capture.cb->fast_interval_ms < 200) {
-            g_heuristics[hwnd_value].was_video = true;
+        if (wgc.cb->fast_interval_ms > 0 && wgc.cb->fast_interval_ms < 200) {
+            g_heuristics[hwnd_value].activity = ContentActivity::Video;
         }
         const auto h_it = g_heuristics.find(hwnd_value);
-        const bool video = h_it != g_heuristics.end() && h_it->second.was_video;
-        bool foreground = g_foreground == hwnd;
-        bool gained = foreground && !capture.was_foreground;
-        capture.was_foreground = foreground;
+        const bool video = h_it != g_heuristics.end()
+            && h_it->second.activity == ContentActivity::Video;
+        const WindowVisibility next_vis = (g_foreground == hwnd)
+            ? WindowVisibility::Foreground
+            : WindowVisibility::Background;
+        const bool gained = next_vis == WindowVisibility::Foreground
+            && capture.visibility != WindowVisibility::Foreground;
+        capture.visibility = next_vis;
         const uint64_t since_frame
-            = (capture.cb->last_frame_ms != 0 && now > capture.cb->last_frame_ms)
-            ? (now - capture.cb->last_frame_ms)
+            = (wgc.cb->last_frame_ms != 0 && now > wgc.cb->last_frame_ms)
+            ? (now - wgc.cb->last_frame_ms)
             : 0;
         const uint64_t since_open
-            = (capture.opened_ms != 0 && now > capture.opened_ms) ? (now - capture.opened_ms) : 0;
+            = (wgc.opened_ms != 0 && now > wgc.opened_ms) ? (now - wgc.opened_ms) : 0;
         // Focusing another window stops frames from a fullscreen video, and the old
         // session does not resume when that window is focused again.
-        bool stalled = video && capture.cb->last_frame_ms != 0 && since_frame > 350;
-        bool focus_returned = video && gained && (capture.cb->frame_count == 0 || since_frame > 200);
-        bool focused_and_silent = video && foreground && capture.opened_ms != 0 && since_open > 400
-            && (capture.cb->last_frame_ms == 0 || since_frame > 400);
+        bool stalled = video && wgc.cb->last_frame_ms != 0 && since_frame > 350;
+        bool focus_returned = video && gained && (wgc.cb->frame_count == 0 || since_frame > 200);
+        bool focused_and_silent = video && next_vis == WindowVisibility::Foreground
+            && wgc.opened_ms != 0 && since_open > 400
+            && (wgc.cb->last_frame_ms == 0 || since_frame > 400);
         restart = stalled || focus_returned || focused_and_silent;
     }
     if (restart) {
         uint64_t now = GetTickCount64();
         auto& heuristics = g_heuristics[hwnd_value];
-        if (heuristics.stall_restarted_at == 0
-            || (now > heuristics.stall_restarted_at && now - heuristics.stall_restarted_at > 800)) {
+        if (cooldown_elapsed(heuristics.stall_restarted_at, now, 800)) {
             heuristics.stall_restarted_at = now;
-            g_windows.erase(hwnd_value);
             fprintf(
                 stderr,
                 "BALVR desktop: window %llu capture stalled, restarting\n",
                 static_cast<unsigned long long>(hwnd_value)
             );
-            return capture_window_picture(device, context, hwnd_value);
+            restart_wgc_session(capture, device, hwnd, hwnd_value);
+            return capture.copy_texture();
         }
     }
 
     CaptureFrame frame{ nullptr };
     uint32_t frame_count = 0;
-    bool dead = false;
+    SessionLiveness liveness = SessionLiveness::Closed;
     {
-        std::lock_guard<std::mutex> lock(capture.cb->mu);
-        frame = capture.cb->frame;
-        frame_count = capture.cb->frame_count;
-        dead = capture.cb->dead;
+        std::lock_guard<std::mutex> lock(wgc.cb->mu);
+        frame = wgc.cb->frame;
+        frame_count = wgc.cb->frame_count;
+        liveness = wgc.cb->liveness;
     }
-    if (dead) {
+    if (liveness == SessionLiveness::Closed) {
         g_windows.erase(hwnd_value);
         prune_hwnd_heuristics(hwnd_value);
         return nullptr;
     }
     // No frame since the last copy: the window drew nothing new.
-    if (!frame || (capture.copy && frame_count == capture.copied_count)) {
+    if (!frame || (capture.copy && frame_count == wgc.copied_count)) {
         return capture.copy_texture();
     }
     try {
         if (!copy_surface(device, context, frame, capture)) {
             return capture.copy_texture();
         }
-        capture.copied_count = frame_count;
+        wgc.copied_count = frame_count;
         // A frame that could not be compared counts as new. The rest wait for the comparison.
         if (!capture.diff_slot) {
             capture.serial = next_content_serial();
@@ -681,20 +734,18 @@ static ID3D11Texture2D* capture_window_picture(
         // Recreate leaves FrameArrived silent on some drivers, so a fullscreen video
         // freezes on the last windowed frame. A new session picks up the new size.
         if (size.Width > 16 && size.Height > 16
-            && (std::abs(size.Width - capture.pool_width) > 16
-                || std::abs(size.Height - capture.pool_height) > 16)) {
+            && (std::abs(size.Width - wgc.pool_width) > 16
+                || std::abs(size.Height - wgc.pool_height) > 16)) {
             uint64_t now = GetTickCount64();
             auto& heuristics = g_heuristics[hwnd_value];
-            if (heuristics.resize_restarted_at == 0
-                || now - heuristics.resize_restarted_at > 1000) {
+            if (cooldown_elapsed(heuristics.resize_restarted_at, now, 1000)) {
                 heuristics.resize_restarted_at = now;
-                g_windows.erase(hwnd_value);
                 fprintf(
                     stderr,
                     "BALVR desktop: window %llu capture size changed, restarting\n",
                     static_cast<unsigned long long>(hwnd_value)
                 );
-                return capture_window_picture(device, context, hwnd_value);
+                restart_wgc_session(capture, device, hwnd, hwnd_value);
             }
         }
     } catch (winrt::hresult_error const& error) {
