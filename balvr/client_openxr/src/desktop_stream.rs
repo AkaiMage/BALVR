@@ -3124,13 +3124,19 @@ impl DesktopStreamContext {
             .exts()
             .khr_composition_layer_cylinder
             .is_some();
+        let has_shape_cutouts = passthrough_rects.iter().any(|r| r.cutout_weight > 1e-4);
+        let needs_dark_room_pass =
+            dark_room && (flashlights[0] || flashlights[1] || has_shape_cutouts);
         let allow_fast_path = if overlay_mode {
             // Promote up to `MAX_VR_PROMOTED_QUADS` opaque panels in BOTH pinned mode and Edit
             // Mode so Edit Mode doesn't fall back to 3.5 ms `PanelGeometry` eye passes (rays/menus/
             // keyboard render into the cached `panel_swapchains` layer on top instead).
             views_valid
         } else {
-            (!dark_room || (!flashlights[0] && !flashlights[1])) && views_valid
+            // When `needs_dark_room_pass` is true, `panel_projection` clears to an opaque
+            // dark-room backdrop (for flashlights / passthrough-shape cutouts) and is submitted
+            // after `frame.quads`, so promoted quads would be hidden underneath it.
+            !needs_dark_room_pass && views_valid
         };
         let max_promoted_quads = if overlay_mode {
             MAX_VR_PROMOTED_QUADS
@@ -3550,12 +3556,9 @@ impl DesktopStreamContext {
             }
         }
 
-        let has_shape_cutouts = passthrough_rects.iter().any(|r| r.cutout_weight > 1e-4);
         let has_shape_glass = passthrough_rects
             .iter()
             .any(|r| r.glass_weight > 1e-4 || r.outline_weight > 1e-4);
-        let needs_dark_room_pass =
-            dark_room && (flashlights[0] || flashlights[1] || has_shape_cutouts);
         let has_panels = needs_dark_room_pass
             || !surfaces.is_empty()
             || !panel_pointers.is_empty()
