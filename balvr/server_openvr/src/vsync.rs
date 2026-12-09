@@ -216,6 +216,44 @@ fn announcer_loop(exit: Arc<AtomicBool>) {
             next_vsync += interval;
             skipped_vsyncs += 1;
         }
+
+        // Phase-lock the Linux vsync grid to StatisticsManager's client-steered VSync phase
+        // (matching Windows WaitForVSync), clamped to +/-250us per tick so SteamVR's running-start
+        // predictor never sees a step discontinuity while smoothly eliminating scanout-edge stutter.
+        let steered_dur = crate::SERVER_CORE_CONTEXT
+            .read()
+            .as_ref()
+            .and_then(|ctx| ctx.duration_until_next_vsync());
+        if let Some(dur) = steered_dur {
+            let steered_next = Instant::now() + dur;
+            let interval_ns = interval.as_nanos() as i128;
+            let raw_err_ns = if steered_next >= next_vsync {
+                (steered_next - next_vsync).as_nanos() as i128
+            } else {
+                -((next_vsync - steered_next).as_nanos() as i128)
+            };
+            // Wrap phase error into (-interval/2, +interval/2].
+            let half = interval_ns / 2;
+            let mut err_ns = raw_err_ns % interval_ns;
+            if err_ns > half {
+                err_ns -= interval_ns;
+            } else if err_ns <= -half {
+                err_ns += interval_ns;
+            }
+            const MAX_SLEW_NS: i128 = 250_000; // 0.25 ms/frame
+            let slew_ns = err_ns.clamp(-MAX_SLEW_NS, MAX_SLEW_NS);
+            if slew_ns > 0 {
+                next_vsync += Duration::from_nanos(slew_ns as u64);
+            } else if slew_ns < 0 {
+                let sub = Duration::from_nanos((-slew_ns) as u64);
+                if let Some(earlier) = next_vsync.checked_sub(sub)
+                    && earlier > now
+                {
+                    next_vsync = earlier;
+                }
+            }
+        }
+
         *grid = GridState::Running {
             next_vsync,
             last_tick: next,
