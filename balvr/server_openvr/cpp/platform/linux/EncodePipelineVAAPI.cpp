@@ -50,6 +50,7 @@ float roiWarpedCenterMid(float center, float edge, float shift) {
 
 AVRegionOfInterest makeEyeRoiRect(
     int eyeIndex,
+    bool perEyeStream,
     int frameWidth,
     int frameHeight,
     const float viewRatio[2],
@@ -59,7 +60,7 @@ AVRegionOfInterest makeEyeRoiRect(
     float halfH,
     AVRational qoffset
 ) {
-    const int eyeW = frameWidth / 2;
+    const int eyeW = perEyeStream ? frameWidth : (frameWidth / 2);
     const float ratioX = viewRatio[0] > 0.05f ? viewRatio[0] : 1.0f;
     const float ratioY = viewRatio[1] > 0.05f ? viewRatio[1] : 1.0f;
 
@@ -68,7 +69,7 @@ AVRegionOfInterest makeEyeRoiRect(
     float vTop = std::clamp(midY - halfH, 0.0f, 1.0f) * ratioY;
     float vBottom = std::clamp(midY + halfH, 0.0f, 1.0f) * ratioY;
 
-    // Right eye is horizontally mirrored in the side-by-side foveated texture (matches ffr.comp).
+    // Right eye is horizontally mirrored in the foveated texture (matches ffr.comp).
     if (eyeIndex == 1) {
         float mLeft = 1.0f - vRight;
         float mRight = 1.0f - vLeft;
@@ -76,7 +77,7 @@ AVRegionOfInterest makeEyeRoiRect(
         vRight = mRight;
     }
 
-    const int xBase = eyeIndex * eyeW;
+    const int xBase = perEyeStream ? 0 : (eyeIndex * eyeW);
     int left = xBase + static_cast<int>(std::floor(vLeft * eyeW));
     int right = xBase + static_cast<int>(std::ceil(vRight * eyeW));
     int top = static_cast<int>(std::floor(vTop * frameHeight));
@@ -176,8 +177,10 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     balvr::Vendor vendor,
     VkFrame& input_frame,
     uint32_t width,
-    uint32_t height
-) {
+    uint32_t height,
+    int eyeIndex
+)
+    : eye_index(eyeIndex) {
     /* VAAPI Encoding pipeline
      * The encoding pipeline has 3 frame types:
      * - input vulkan frames, only used to initialize the mapped frames
@@ -282,14 +285,17 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     encoder_ctx->colorspace = AVCOL_SPC_BT709;
 
     // The manager reports a target only once per change, so a rebuild mid
-    // session has to reuse the last one.
+    // session has to reuse the last one. Per-eye streams each get half of the
+    // total stream bitrate.
     auto params = GetDynamicEncoderParams();
     if (!params.updated || params.bitrate_bps <= 0) {
         params.bitrate_bps = last_known_bitrate_bps > 0 ? last_known_bitrate_bps : 30'000'000;
+    } else if (eye_index >= 0) {
+        params.bitrate_bps = std::max<uint64_t>(1, params.bitrate_bps / 2);
     }
     params.updated = true;
     params.framerate = settings->m_refreshRate;
-    Info("VAAPI init bitrate: %.1f Mbps\n", params.bitrate_bps / 1e6);
+    Info("VAAPI init bitrate (eye=%d): %.1f Mbps\n", eye_index, params.bitrate_bps / 1e6);
     SetParams(params);
 
     vlVaQualityBits quality = {};
@@ -483,17 +489,22 @@ void balvr::EncodePipelineVAAPI::PushFrame(uint64_t targetTimestampNs, bool idr)
         const float ringHalfY = std::min(fracY, 1.0f);
 
         // Overlapping ROIs: FFmpeg vaapi_encode gives priority to earlier entries, so list the
-        // two 1:1 foveal cores (-6 QP) first, followed by the two transition rings (-2 QP).
+        // 1:1 foveal core(s) (-6 QP) first, followed by the transition ring(s) (-2 QP).
+        const bool perEye = (eye_index == 0 || eye_index == 1);
+        const int roiCount = perEye ? 2 : 4;
         AVFrameSideData* sd = av_frame_new_side_data(
-            encoder_frame, AV_FRAME_DATA_REGIONS_OF_INTEREST, 4 * sizeof(AVRegionOfInterest)
+            encoder_frame, AV_FRAME_DATA_REGIONS_OF_INTEREST, roiCount * sizeof(AVRegionOfInterest)
         );
         if (sd) {
             auto* rois = reinterpret_cast<AVRegionOfInterest*>(sd->data);
-            for (int eye = 0; eye < 2; ++eye) {
-                const float midX = roiWarpedCenterMid(fov.centerSize[0], fov.edgeRatio[0], shifts[eye][0]);
-                const float midY = roiWarpedCenterMid(fov.centerSize[1], fov.edgeRatio[1], shifts[eye][1]);
-                rois[eye] = makeEyeRoiRect(
-                    eye,
+            if (perEye) {
+                const float midX
+                    = roiWarpedCenterMid(fov.centerSize[0], fov.edgeRatio[0], shifts[eye_index][0]);
+                const float midY
+                    = roiWarpedCenterMid(fov.centerSize[1], fov.edgeRatio[1], shifts[eye_index][1]);
+                rois[0] = makeEyeRoiRect(
+                    eye_index,
+                    true,
                     encoder_ctx->width,
                     encoder_ctx->height,
                     fov.viewRatio,
@@ -503,8 +514,9 @@ void balvr::EncodePipelineVAAPI::PushFrame(uint64_t targetTimestampNs, bool idr)
                     coreHalfY,
                     AVRational { -6, 51 }
                 );
-                rois[2 + eye] = makeEyeRoiRect(
-                    eye,
+                rois[1] = makeEyeRoiRect(
+                    eye_index,
+                    true,
                     encoder_ctx->width,
                     encoder_ctx->height,
                     fov.viewRatio,
@@ -514,6 +526,37 @@ void balvr::EncodePipelineVAAPI::PushFrame(uint64_t targetTimestampNs, bool idr)
                     ringHalfY,
                     AVRational { -2, 51 }
                 );
+            } else {
+                for (int eye = 0; eye < 2; ++eye) {
+                    const float midX
+                        = roiWarpedCenterMid(fov.centerSize[0], fov.edgeRatio[0], shifts[eye][0]);
+                    const float midY
+                        = roiWarpedCenterMid(fov.centerSize[1], fov.edgeRatio[1], shifts[eye][1]);
+                    rois[eye] = makeEyeRoiRect(
+                        eye,
+                        false,
+                        encoder_ctx->width,
+                        encoder_ctx->height,
+                        fov.viewRatio,
+                        midX,
+                        midY,
+                        coreHalfX,
+                        coreHalfY,
+                        AVRational { -6, 51 }
+                    );
+                    rois[2 + eye] = makeEyeRoiRect(
+                        eye,
+                        false,
+                        encoder_ctx->width,
+                        encoder_ctx->height,
+                        fov.viewRatio,
+                        midX,
+                        midY,
+                        ringHalfX,
+                        ringHalfY,
+                        AVRational { -2, 51 }
+                    );
+                }
             }
         }
     }

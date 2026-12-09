@@ -44,7 +44,8 @@ public:
         std::string devicePath,
         VkFrame& input_frame,
         /* VkFrameCtx &vk_frame_ctx,  */ uint32_t width,
-        uint32_t height
+        uint32_t height,
+        int eyeIndex = -1
     );
 
 protected:

@@ -103,7 +103,18 @@ public:
         instance = vk::createInstance(instanceCI);
         auto physDevs = instance.enumeratePhysicalDevices();
 
+        if (physDevs.empty()) {
+            throw std::runtime_error("No Vulkan physical devices found");
+        }
+        // Prefer a discrete GPU over integrated/software devices on multi-GPU Linux systems.
         physDev = physDevs[0];
+        for (auto dev : physDevs) {
+            auto props = dev.getProperties();
+            if (props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+                physDev = dev;
+                break;
+            }
+        }
         //    for (auto dev : physDevs) {
         //        vk::PhysicalDeviceVulkan11Properties props11{};
         //        vk::PhysicalDeviceProperties2 props {
@@ -146,7 +157,6 @@ public:
             VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
             VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
             VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
-            VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
             VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
             VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
             VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,

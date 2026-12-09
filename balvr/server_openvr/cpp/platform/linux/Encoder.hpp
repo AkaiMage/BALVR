@@ -90,32 +90,37 @@ inline auto makeFoveation(Settings const& settings) {
 }
 
 class Encoder {
-    // Owns renderer, frame, and encoder together so teardown always destroys them
-    // in strict reverse dependency order: encoder -> frame -> renderer.
+    // Owns renderer, frame(s), and encoder(s) together so teardown always destroys them
+    // in strict reverse dependency order: encoders -> frames -> renderer.
     struct ActiveEncodeSession {
         VkContext& vkCtx;
         render::Renderer renderer;
-        std::unique_ptr<VkFrame> frame;
-        std::unique_ptr<EncodePipeline> encoder;
+        std::unique_ptr<VkFrame> frames[2];
+        std::unique_ptr<EncodePipeline> encoders[2];
         // Whether the pass chain ends in a shader carrying the warp fold (ffr.comp or quad.comp).
         bool warpCapableChain = false;
+        bool perEyeStreams = false;
 
         ActiveEncodeSession(
             VkContext& ctx,
             render::RendererCreateInfo const& rendererCI,
             std::vector<render::PipelineCreateInfo> const& pipeCIs,
-            bool warpCapable
+            bool warpCapable,
+            bool perEye
         )
             : vkCtx(ctx)
             , renderer(ctx, rendererCI, pipeCIs)
-            , warpCapableChain(warpCapable) { }
+            , warpCapableChain(warpCapable)
+            , perEyeStreams(perEye) { }
 
         ActiveEncodeSession(ActiveEncodeSession const&) = delete;
         ActiveEncodeSession& operator=(ActiveEncodeSession const&) = delete;
 
         ~ActiveEncodeSession() {
-            encoder.reset();
-            frame.reset();
+            encoders[1].reset();
+            encoders[0].reset();
+            frames[1].reset();
+            frames[0].reset();
             renderer.destroy(vkCtx);
         }
     };
@@ -169,7 +174,10 @@ public:
         }
 
         outExtent = rendererCI.outputExtent;
-        session.emplace(vkCtx, rendererCI, pipeCIs, warpCapable);
+        bool const perEye
+            = (settings->m_codec != BALVR_CODEC_PYROWAVE) && (outExtent.width % 2 == 0);
+        rendererCI.perEyeOutputs = perEye;
+        session.emplace(vkCtx, rendererCI, pipeCIs, warpCapable, perEye);
         session->renderer.colorCorrectionEnabled = settings->m_enableColorCorrection;
         if (settings->m_enableColorCorrection) {
             session->renderer.colorCorrection = {
@@ -189,7 +197,6 @@ public:
         if (!session) {
             throw std::runtime_error("createImages() must be called before initEncoding()");
         }
-        auto const& settings = Settings_Instance();
 
         VkPhysicalDeviceDrmPropertiesEXT drmProps = {};
         drmProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
@@ -226,19 +233,36 @@ public:
 
         // av_log_set_level(AV_LOG_DEBUG);
 
-        auto out = session->renderer.getOutput();
-
-        // TODO: Fix Nvidia
-
-        session->frame = std::make_unique<VkFrame>(
-            vkCtx, out.image.image, out.imageCI, out.size, out.image.memory, out.drm
-        );
-
-        session->encoder = EncodePipeline::Create(
-            vkCtx, devicePath, *session->frame, outExtent.width, outExtent.height
-        );
-        if (!session->encoder) {
-            throw std::runtime_error("no usable encoder for the current settings");
+        if (session->perEyeStreams) {
+            u32 const eyeW = outExtent.width / 2;
+            for (u32 eye = 0; eye < 2; ++eye) {
+                auto out = session->renderer.getEyeOutput(eye);
+                session->frames[eye] = std::make_unique<VkFrame>(
+                    vkCtx, out.image.image, out.imageCI, out.size, out.image.memory, out.drm
+                );
+                session->encoders[eye] = EncodePipeline::Create(
+                    vkCtx,
+                    devicePath,
+                    *session->frames[eye],
+                    eyeW,
+                    outExtent.height,
+                    static_cast<int>(eye)
+                );
+                if (!session->encoders[eye]) {
+                    throw std::runtime_error("no usable encoder for the current settings");
+                }
+            }
+        } else {
+            auto out = session->renderer.getOutput();
+            session->frames[0] = std::make_unique<VkFrame>(
+                vkCtx, out.image.image, out.imageCI, out.size, out.image.memory, out.drm
+            );
+            session->encoders[0] = EncodePipeline::Create(
+                vkCtx, devicePath, *session->frames[0], outExtent.width, outExtent.height, -1
+            );
+            if (!session->encoders[0]) {
+                throw std::runtime_error("no usable encoder for the current settings");
+            }
         }
         encoderMissingLogged = false;
 
@@ -267,7 +291,8 @@ public:
         render::WarpParams const& warp,
         int const waitFds[2]
     ) {
-        if (!session || !session->encoder) {
+        if (!session || !session->encoders[0]
+            || (session->perEyeStreams && !session->encoders[1])) {
             for (int e = 0; e < 2; ++e) {
                 if (waitFds[e] >= 0) {
                     close(waitFds[e]);
@@ -287,24 +312,54 @@ public:
         session->renderer.render(vkCtx, leftIdx, rightIdx, waitFds);
         ReportComposed(targetTimestampNs, 0);
 
-        session->encoder->SetParams(GetDynamicEncoderParams());
-        session->encoder->PushFrame(0, idrScheduler.CheckIDRInsertion());
+        auto params = GetDynamicEncoderParams();
+        bool const idr = idrScheduler.CheckIDRInsertion();
 
-        balvr::FramePacket framePacket {};
-        if (!session->encoder->GetEncoded(framePacket)) {
-            // No packet for this frame (EAGAIN); framePacket holds nothing to parse.
-            return;
+        if (session->perEyeStreams) {
+            auto eyeParams = params;
+            if (eyeParams.updated && eyeParams.bitrate_bps > 0) {
+                eyeParams.bitrate_bps = std::max<uint64_t>(1, eyeParams.bitrate_bps / 2);
+            }
+            // Submit both eyes before reading packets so hardware VCN can overlap them.
+            for (u32 eye = 0; eye < 2; ++eye) {
+                session->encoders[eye]->SetParams(eyeParams);
+                session->encoders[eye]->PushFrame(targetTimestampNs, idr);
+            }
+            for (u32 eye = 0; eye < 2; ++eye) {
+                balvr::FramePacket framePacket {};
+                if (!session->encoders[eye]->GetEncoded(framePacket)) {
+                    continue;
+                }
+                ParseFrameNals(
+                    session->encoders[eye]->GetCodec(),
+                    framePacket.data,
+                    framePacket.size,
+                    targetTimestampNs,
+                    framePacket.isIDR,
+                    true,
+                    static_cast<int>(eye)
+                );
+            }
+        } else {
+            session->encoders[0]->SetParams(params);
+            session->encoders[0]->PushFrame(targetTimestampNs, idr);
+
+            balvr::FramePacket framePacket {};
+            if (!session->encoders[0]->GetEncoded(framePacket)) {
+                // No packet for this frame (EAGAIN); framePacket holds nothing to parse.
+                return;
+            }
+
+            ParseFrameNals(
+                session->encoders[0]->GetCodec(),
+                framePacket.data,
+                framePacket.size,
+                targetTimestampNs,
+                framePacket.isIDR,
+                true,
+                0
+            );
         }
-
-        ParseFrameNals(
-            session->encoder->GetCodec(),
-            framePacket.data,
-            framePacket.size,
-            targetTimestampNs,
-            framePacket.isIDR,
-            true,
-            0
-        );
     }
 
     void requestIdr() { idrScheduler.InsertIDR(); }
@@ -355,8 +410,10 @@ private:
         shifts.right[0] = centers[1][0];
         shifts.right[1] = centers[1][1];
 
-        if (session->encoder) {
-            session->encoder->UpdateEyeCenterRoi(centers);
+        for (u32 eye = 0; eye < 2; ++eye) {
+            if (session->encoders[eye]) {
+                session->encoders[eye]->UpdateEyeCenterRoi(centers);
+            }
         }
 
         ReportEncoderFoveationCenters(

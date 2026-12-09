@@ -27,7 +27,8 @@ std::unique_ptr<balvr::EncodePipeline> balvr::EncodePipeline::Create(
     std::string devicePath,
     VkFrame& input_frame,
     /* VkFrameCtx &vk_frame_ctx,  */ uint32_t width,
-    uint32_t height
+    uint32_t height,
+    int eyeIndex
 ) {
     using balvr::Vendor;
     if (Settings_Instance()->m_forceSwEncoding == false) {
@@ -49,9 +50,9 @@ std::unique_ptr<balvr::EncodePipeline> balvr::EncodePipeline::Create(
         } else {
             try {
                 auto vaapi = std::make_unique<balvr::EncodePipelineVAAPI>(
-                    hwCtx, devicePath, vk_ctx.meta.vendor, input_frame, width, height
+                    hwCtx, devicePath, vk_ctx.meta.vendor, input_frame, width, height, eyeIndex
                 );
-                Info("Using VAAPI encoder");
+                Info("Using VAAPI encoder (eye=%d)", eyeIndex);
                 return vaapi;
             } catch (std::exception& e) {
                 Error(

@@ -28,7 +28,8 @@ public:
         balvr::Vendor vendor,
         VkFrame& input_frame,
         uint32_t width,
-        uint32_t height
+        uint32_t height,
+        int eyeIndex = -1
     );
 
     // TODO: Don't pass the timestamp here we're literally just passing it through (or does it help
@@ -45,6 +46,7 @@ private:
     AVFilterGraph* filter_graph = nullptr;
     AVFilterContext* filter_in = nullptr;
     AVFilterContext* filter_out = nullptr;
+    int eye_index = -1;
     float roi_center_shifts[2][2] = {};
     bool has_roi_shifts = false;
 

@@ -55,16 +55,19 @@ void main()
     const float DX = 1. / renderWidth;
     const float DY = 1. / renderHeight;
 
-    // sharpening
-    vec3 pixel = texture(in_img, uv).rgb * (cc.sharpening + 1.);
-    pixel += GetSharpenNeighborComponent(uv, -DX, -DY);
-    pixel += GetSharpenNeighborComponent(uv, 0, -DY);
-    pixel += GetSharpenNeighborComponent(uv, +DX, -DY);
-    pixel += GetSharpenNeighborComponent(uv, +DX, 0);
-    pixel += GetSharpenNeighborComponent(uv, +DX, +DY);
-    pixel += GetSharpenNeighborComponent(uv, 0, +DY);
-    pixel += GetSharpenNeighborComponent(uv, -DX, +DY);
-    pixel += GetSharpenNeighborComponent(uv, -DX, 0);
+    // sharpening (skip the 8 neighbor fetches when sharpening is disabled)
+    vec3 pixel = texture(in_img, uv).rgb;
+    if (cc.sharpening != 0.0) {
+        pixel *= (cc.sharpening + 1.);
+        pixel += GetSharpenNeighborComponent(uv, -DX, -DY);
+        pixel += GetSharpenNeighborComponent(uv, 0, -DY);
+        pixel += GetSharpenNeighborComponent(uv, +DX, -DY);
+        pixel += GetSharpenNeighborComponent(uv, +DX, 0);
+        pixel += GetSharpenNeighborComponent(uv, +DX, +DY);
+        pixel += GetSharpenNeighborComponent(uv, 0, +DY);
+        pixel += GetSharpenNeighborComponent(uv, -DX, +DY);
+        pixel += GetSharpenNeighborComponent(uv, -DX, 0);
+    }
 
     pixel += cc.brightness; // brightness
     pixel = (pixel - 0.5) * cc.contrast + 0.5f; // contast

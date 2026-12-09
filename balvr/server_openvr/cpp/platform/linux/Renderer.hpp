@@ -65,6 +65,7 @@ struct RendererCreateInfo {
     vk::Extent2D inputEyeExtent;
     vk::Extent2D outputExtent;
     std::array<int, ImageCount> inputImgFds;
+    bool perEyeOutputs = false;
 };
 
 // Push-constant payload for the rotational reprojection fold in the sampling
@@ -153,7 +154,10 @@ class Renderer {
 
     Image inputImages[ImageCount];
     Image stagingImgs[StagingImgCount];
+    bool perEyeOutputs = false;
+    Image sbsOutput;
     Output output;
+    Output eyeOutputs[2];
 
     vk::QueryPool timestampPool;
     vk::CommandPool cmdPool;
@@ -193,6 +197,7 @@ public:
     ColorCorrectionPush colorCorrection {};
 
     Output getOutput() { return output; }
+    Output getEyeOutput(u32 eye) { return eyeOutputs[eye]; }
 
     void destroy(VkContext const& ctx);
 };

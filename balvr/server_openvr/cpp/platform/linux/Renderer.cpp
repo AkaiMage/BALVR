@@ -251,7 +251,8 @@ Output createOutputImage(
         .mipLevels = 1,
         .arrayLayers = 1,
         .samples = vk::SampleCountFlagBits::e1,
-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled
+            | vk::ImageUsageFlagBits::eTransferDst,
         .sharingMode = vk::SharingMode::eExclusive,
         .initialLayout = vk::ImageLayout::eUndefined,
     };
@@ -503,12 +504,29 @@ Renderer::Renderer(
 
     // VAAPI imports through DRM-PRIME and wants a dma-buf; NvEnc imports
     // through CUDA interop and wants an opaque fd.
-    output = createOutputImage(
-        vkCtx,
-        createInfo.outputExtent,
-        stagingImgCI.format,
-        vkCtx.meta.vendor == Vendor::Nvidia ? HandleType::OpaqueFd : HandleType::DmaBuf
-    );
+    perEyeOutputs = createInfo.perEyeOutputs;
+    auto const outputHandleType
+        = vkCtx.meta.vendor == Vendor::Nvidia ? HandleType::OpaqueFd : HandleType::DmaBuf;
+    if (perEyeOutputs) {
+        auto sbsImgCI = stagingImgCI;
+        sbsImgCI.extent.width = createInfo.outputExtent.width;
+        sbsImgCI.extent.height = createInfo.outputExtent.height;
+        sbsImgCI.usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc;
+        sbsOutput = createImage(vkCtx, sbsImgCI);
+
+        vk::Extent2D const perEyeExtent {
+            .width = createInfo.outputExtent.width / 2,
+            .height = createInfo.outputExtent.height,
+        };
+        for (u32 e = 0; e < 2; ++e) {
+            eyeOutputs[e]
+                = createOutputImage(vkCtx, perEyeExtent, stagingImgCI.format, outputHandleType);
+        }
+    } else {
+        output = createOutputImage(
+            vkCtx, createInfo.outputExtent, stagingImgCI.format, outputHandleType
+        );
+    }
 
     vk::QueryPoolCreateInfo poolCI {
         .queryType = vk::QueryType::eTimestamp,
@@ -537,8 +555,8 @@ Renderer::Renderer(
         .addressModeV = vk::SamplerAddressMode::eRepeat,
         .addressModeW = vk::SamplerAddressMode::eRepeat,
 
-        .anisotropyEnable = true,
-        .maxAnisotropy = 16.f,
+        .anisotropyEnable = false,
+        .maxAnisotropy = 1.f,
 
         .borderColor = vk::BorderColor::eFloatTransparentBlack,
     };
@@ -658,7 +676,8 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
     Image* prev = nullptr;
 
     // Copy the left and right eye images into the first working image.
-    Image* stageOut = pipes.empty() ? &output.image : &stagingImgs[0];
+    Image* stageOut
+        = pipes.empty() ? (perEyeOutputs ? &sbsOutput : &output.image) : &stagingImgs[0];
     transitionImage(
         inputImages[leftIdx],
         vk::ImageLayout::eGeneral,
@@ -737,8 +756,9 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
     };
 
     for (usize pipeIdx = 0; pipeIdx < pipes.size(); ++pipeIdx) {
+        Image* finalTarget = perEyeOutputs ? &sbsOutput : &output.image;
         Image* nextOut = pipeIdx + 1 == pipes.size()
-            ? &output.image
+            ? finalTarget
             : &stagingImgs[(pipeIdx + 1) % StagingImgCount];
         vk::Extent2D targetExtent = pipeIdx + 1 == pipes.size() ? outExtent
                                                                 : vk::Extent2D {
@@ -792,6 +812,75 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
         prev = nextOut;
     }
 
+    if (perEyeOutputs) {
+        transitionImage(
+            sbsOutput,
+            vk::ImageLayout::eTransferSrcOptimal,
+            vk::AccessFlagBits::eShaderWrite,
+            vk::AccessFlagBits::eTransferRead,
+            barriers
+        );
+        for (u32 e = 0; e < 2; ++e) {
+            transitionImage(
+                eyeOutputs[e].image,
+                vk::ImageLayout::eTransferDstOptimal,
+                vk::AccessFlagBits::eNone,
+                vk::AccessFlagBits::eTransferWrite,
+                barriers
+            );
+        }
+        flushBarriers(
+            barriers,
+            vk::PipelineStageFlagBits::eComputeShader,
+            vk::PipelineStageFlagBits::eTransfer
+        );
+
+        u32 const eyeOutW = outExtent.width / 2;
+        for (u32 e = 0; e < 2; ++e) {
+            vk::ImageCopy2KHR region {
+                .srcSubresource {
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+                .srcOffset { .x = static_cast<int32_t>(e * eyeOutW), .y = 0, .z = 0 },
+                .dstSubresource {
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+                .dstOffset { .x = 0, .y = 0, .z = 0 },
+                .extent { .width = eyeOutW, .height = outExtent.height, .depth = 1 },
+            };
+            vk::CopyImageInfo2KHR copyInfo {
+                .srcImage = sbsOutput.image,
+                .srcImageLayout = sbsOutput.layout,
+                .dstImage = eyeOutputs[e].image.image,
+                .dstImageLayout = eyeOutputs[e].image.layout,
+                .regionCount = 1,
+                .pRegions = &region,
+            };
+            cmdBuf.copyImage2KHR(copyInfo, vkCtx.dispatch);
+        }
+
+        for (u32 e = 0; e < 2; ++e) {
+            transitionImage(
+                eyeOutputs[e].image,
+                vk::ImageLayout::eGeneral,
+                vk::AccessFlagBits::eTransferWrite,
+                vk::AccessFlagBits::eMemoryRead,
+                barriers
+            );
+        }
+        flushBarriers(
+            barriers,
+            vk::PipelineStageFlagBits::eTransfer,
+            vk::PipelineStageFlagBits::eBottomOfPipe
+        );
+    }
+
     cmdBuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, timestampPool, 1);
 
     cmdBuf.end();
@@ -815,7 +904,13 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
     // The fence wait below also orders the destruction of the temporary
     // imported semaphores: the queue waits on them until the submission
     // finishes, so destroying them earlier would be a use after free.
-    assert(vkCtx.dev.waitForFences(fence, true, UINT64_MAX) == vk::Result::eSuccess);
+    auto const waitRes = vkCtx.dev.waitForFences(fence, true, UINT64_MAX);
+    if (waitRes != vk::Result::eSuccess) {
+        for (u32 i = 0; i < importedCount; ++i) {
+            vkCtx.dev.destroy(importedSems[i]);
+        }
+        throw std::runtime_error("Renderer waitForFences failed");
+    }
     vkCtx.dev.resetFences(fence);
 
     for (u32 i = 0; i < importedCount; ++i) {
@@ -837,7 +932,14 @@ void Renderer::destroy(VkContext const& ctx) {
     ctx.dev.destroy(cmdPool);
     ctx.dev.destroy(timestampPool);
 
-    output.destroy(ctx);
+    if (perEyeOutputs) {
+        sbsOutput.destroy(ctx);
+        for (u32 e = 0; e < 2; ++e) {
+            eyeOutputs[e].destroy(ctx);
+        }
+    } else {
+        output.destroy(ctx);
+    }
 
     for (auto& img : stagingImgs) {
         img.destroy(ctx);

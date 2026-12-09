@@ -3741,10 +3741,7 @@ fn negotiate_vr(
         crate::DecoderLimits::pico_4_enterprise(codec)
     };
     info!("Client decoder limits for {codec:?}: {decoder_limits:?}");
-    // Linux server_openvr currently encodes a single side-by-side stream (stream 0); only
-    // negotiate per-eye dual streams on Windows where both eye encoders exist.
-    let per_eye_streams =
-        cfg!(windows) && initial_settings.video.preferred_codec != CodecType::Pyrowave;
+    let per_eye_streams = initial_settings.video.preferred_codec != CodecType::Pyrowave;
 
     let stream_config_packet = StreamConfigPacket::new(
         session_manager.session(),
