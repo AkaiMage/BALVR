@@ -169,7 +169,7 @@ class Renderer {
 public:
     Renderer(
         VkContext const& vkCtx,
-        RendererCreateInfo& createInfo,
+        RendererCreateInfo const& createInfo,
         std::vector<PipelineCreateInfo> pipeCIs
     );
 

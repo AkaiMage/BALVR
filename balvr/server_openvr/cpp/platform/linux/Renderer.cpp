@@ -442,7 +442,9 @@ Output createOutputImage(
 namespace balvr::render {
 
 Renderer::Renderer(
-    VkContext const& vkCtx, RendererCreateInfo& createInfo, std::vector<PipelineCreateInfo> pipeCIs
+    VkContext const& vkCtx,
+    RendererCreateInfo const& createInfo,
+    std::vector<PipelineCreateInfo> pipeCIs
 ) {
     eyeExtent = createInfo.inputEyeExtent;
     outExtent = createInfo.outputExtent;
