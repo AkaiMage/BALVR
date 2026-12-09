@@ -227,6 +227,59 @@ fn prepare_pyrowave_android() {
     build_pyrowave(&source, "build-android", "install-android", &args);
 }
 
+pub fn platform_tools_dir_for_host() -> PathBuf {
+    let platform = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        panic!("Unsupported platform for Android platform-tools");
+    };
+    afs::deps_dir().join(platform).join("platform-tools")
+}
+
+pub fn prepare_platform_tools(deps_path: &Path, archive_os: &str) {
+    let sh = Shell::new().unwrap();
+    let dest = deps_path.join("platform-tools");
+    sh.remove_path(&dest).ok();
+    sh.create_dir(deps_path).unwrap();
+
+    let url =
+        format!("https://dl.google.com/android/repository/platform-tools-latest-{archive_os}.zip");
+    command::download_and_extract_zip(&url, deps_path).unwrap();
+
+    let adb_name = if archive_os == "windows" {
+        "adb.exe"
+    } else {
+        "adb"
+    };
+    let adb_path = dest.join(adb_name);
+    assert!(
+        adb_path.exists(),
+        "Android platform-tools archive did not contain {}",
+        adb_path.display()
+    );
+}
+
+pub fn ensure_platform_tools_for_host() -> PathBuf {
+    let dir = platform_tools_dir_for_host();
+    if !dir.join(afs::exec_fname("adb")).exists() {
+        let archive_os = if cfg!(windows) {
+            "windows"
+        } else if cfg!(target_os = "linux") {
+            "linux"
+        } else if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            panic!("Unsupported platform for Android platform-tools");
+        };
+        prepare_platform_tools(dir.parent().unwrap(), archive_os);
+    }
+    dir
+}
+
 pub fn prepare_windows_deps(skip_admin_priv: bool) {
     let sh = Shell::new().unwrap();
 
@@ -243,6 +296,7 @@ pub fn prepare_windows_deps(skip_admin_priv: bool) {
     prepare_ffmpeg_windows(&deps_path);
     prepare_libvpl_windows(&deps_path);
     prepare_pyrowave_windows();
+    prepare_platform_tools(&deps_path, "windows");
 }
 
 pub fn prepare_linux_deps(enable_nvenc: bool) {
@@ -255,6 +309,7 @@ pub fn prepare_linux_deps(enable_nvenc: bool) {
     build_x264_linux(&deps_path);
     prepare_vulkan_headers(&deps_path);
     build_ffmpeg_linux(enable_nvenc, &deps_path);
+    prepare_platform_tools(&deps_path, "linux");
 }
 
 pub fn build_x264_linux(deps_path: &Path) {
@@ -455,7 +510,14 @@ fn pkg_config_path_with(paths: &[&Path]) -> String {
     entries.join(":")
 }
 
-pub fn prepare_macos_deps() {}
+pub fn prepare_macos_deps() {
+    let sh = Shell::new().unwrap();
+    let deps_path = afs::deps_dir().join("macos");
+    sh.remove_path(&deps_path).ok();
+    sh.create_dir(&deps_path).unwrap();
+
+    prepare_platform_tools(&deps_path, "darwin");
+}
 
 pub fn prepare_server_deps(
     platform: Option<BuildPlatform>,

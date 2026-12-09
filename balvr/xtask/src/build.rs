@@ -1,12 +1,40 @@
+use crate::dependencies;
 use balvr_filesystem::{self as afs, Layout};
 use std::{
     env,
     fmt::{self, Display, Formatter},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     vec,
 };
 use xshell::{Shell, cmd};
+
+fn copy_dir_all(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_all(&src_path, &dst_path);
+        } else {
+            fs::copy(&src_path, &dst_path).unwrap();
+        }
+    }
+}
+
+/// Bundles Android `platform-tools` (`adb`) next to the streamer executables so wired USB
+/// connections work out of the box without a runtime download.
+fn bundle_platform_tools(build_layout: &Layout) {
+    let src = dependencies::ensure_platform_tools_for_host();
+    let dst = build_layout.executables_dir.join("platform-tools");
+    copy_dir_all(&src, &dst);
+    assert!(
+        build_layout.local_adb_exe().exists(),
+        "Bundled adb missing at {}",
+        build_layout.local_adb_exe().display()
+    );
+}
 
 const CLIENT_ARTIFACT_NAME: &str = "balvr_client_android";
 
@@ -284,6 +312,7 @@ pub fn build_streamer(
         .unwrap();
     }
 
+    bundle_platform_tools(&build_layout);
     bundle_client_apk(&sh);
 }
 
