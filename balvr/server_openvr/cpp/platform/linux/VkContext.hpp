@@ -168,21 +168,31 @@ public:
             VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
             VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
             VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME,
+            VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME,
         };
 
         auto availExts = physDev.enumerateDeviceExtensionProperties();
 
         std::vector<char const*> acquiredExts;
+        bool hasGlobalPriority = false;
         for (auto name : wantedExts) {
             auto it = std::find_if(availExts.begin(), availExts.end(), [&](auto& other) {
                 return name == (const char*)other.extensionName;
             });
-            if (it != availExts.end())
+            if (it != availExts.end()) {
                 acquiredExts.push_back(name.data());
+                if (name == VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) {
+                    hasGlobalPriority = true;
+                }
+            }
         }
 
         f32 queuePrio = 1.f;
+        vk::DeviceQueueGlobalPriorityCreateInfoKHR globalPrioCI {
+            .globalPriority = vk::QueueGlobalPriorityKHR::eHigh,
+        };
         vk::DeviceQueueCreateInfo queueCI {
+            .pNext = hasGlobalPriority ? &globalPrioCI : nullptr,
             .queueFamilyIndex = meta.queueFamily,
             .queueCount = 1,
             .pQueuePriorities = &queuePrio,
@@ -209,7 +219,13 @@ public:
             .enabledExtensionCount = static_cast<u32>(acquiredExts.size()),
             .ppEnabledExtensionNames = acquiredExts.data(),
         };
-        dev = physDev.createDevice(devCI);
+        try {
+            dev = physDev.createDevice(devCI);
+        } catch (...) {
+            // Fall back to default queue priority if CAP_SYS_NICE / high priority is denied.
+            queueCI.pNext = nullptr;
+            dev = physDev.createDevice(devCI);
+        }
 
         meta.devExtensions = acquiredExts;
 

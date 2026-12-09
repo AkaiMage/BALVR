@@ -15,7 +15,7 @@ layout(push_constant) uniform PanelPush {
     uint eyeIndex;     // 96: 0 = left, 1 = right
     uint eyeWidth;     // 100
     uint eyeHeight;    // 104
-    uint _pad;         // 108
+    uint bboxOrigin;   // 108: x | (y << 16)
 } p;
 
 bool intersectPanel(vec2 uvEye, out float outU, out float outV) {
@@ -86,7 +86,7 @@ bool intersectPanel(vec2 uvEye, out float outU, out float outV) {
 }
 
 void main() {
-    uvec2 gid = gl_GlobalInvocationID.xy;
+    uvec2 gid = gl_GlobalInvocationID.xy + uvec2(p.bboxOrigin & 0xFFFFu, p.bboxOrigin >> 16u);
     if (gid.x >= p.eyeWidth || gid.y >= p.eyeHeight) {
         return;
     }

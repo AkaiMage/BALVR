@@ -6,7 +6,9 @@
 #include <optional>
 #include <string>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <vulkan/vulkan_structs.hpp>
 
@@ -159,11 +161,6 @@ using namespace balvr;
 using namespace balvr::render;
 
 void PcOverlayTexture::destroy(VkContext const& ctx) {
-    if (shmPtr != nullptr && shmPtr != MAP_FAILED) {
-        munmap(shmPtr, shmLen);
-        shmPtr = nullptr;
-        shmLen = 0;
-    }
     if (stagingMapped != nullptr && stagingMem) {
         ctx.dev.unmapMemory(stagingMem);
         stagingMapped = nullptr;
@@ -180,8 +177,183 @@ void PcOverlayTexture::destroy(VkContext const& ctx) {
         gpuImage.destroy(ctx);
         gpuImage = {};
     }
+    for (auto& dbImg : dmabufImages) {
+        if (dbImg.image) {
+            dbImg.destroy(ctx);
+            dbImg = {};
+        }
+    }
+    // Unmap SHM after vkFreeMemory so VK_EXT_external_memory_host stays valid until freed.
+    if (shmPtr != nullptr && shmPtr != MAP_FAILED) {
+        munmap(shmPtr, shmLen);
+        shmPtr = nullptr;
+        shmLen = 0;
+    }
+    isDmabuf = false;
+    activeDmabufIdx = 0;
+    zeroCopyHostPtr = false;
     uploadedOnce = false;
     lastSeq = 0;
+}
+
+static int requestDmabufFd(u32 pid, u32 slot, u32 bufIdx) {
+    int const sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sock < 0) {
+        return -1;
+    }
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    std::string const path = "/tmp/balvr_pc_dmabuf_" + std::to_string(pid) + ".sock";
+    if (path.size() >= sizeof(addr.sun_path)) {
+        close(sock);
+        return -1;
+    }
+    memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    if (connect(sock, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close(sock);
+        return -1;
+    }
+    u32 const req[2] = { slot, bufIdx };
+    if (send(sock, req, sizeof(req), MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(req))) {
+        close(sock);
+        return -1;
+    }
+    char status = 0;
+    struct iovec iov {
+        .iov_base = &status,
+        .iov_len = 1,
+    };
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } cmsgBuf {};
+    struct msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsgBuf.buf;
+    msg.msg_controllen = sizeof(cmsgBuf.buf);
+    ssize_t const n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+    close(sock);
+    if (n <= 0 || status != 'K') {
+        return -1;
+    }
+    for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            int fd = -1;
+            memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
+            return fd;
+        }
+    }
+    return -1;
+}
+
+u32 memoryTypeIndex(VkContext const& ctx, vk::MemoryPropertyFlags properties, u32 typeBits);
+
+static Image importDmabufOverlayImage(
+    VkContext const& ctx, int fd, u32 w, u32 h, u32 stride, u32 offset, u64 modifier
+) {
+    vk::SubresourceLayout planeLayout {
+        .offset = offset,
+        .size = 0,
+        .rowPitch = stride,
+        .arrayPitch = 0,
+        .depthPitch = 0,
+    };
+    vk::ImageDrmFormatModifierExplicitCreateInfoEXT modCI {
+        .drmFormatModifier = modifier,
+        .drmFormatModifierPlaneCount = 1,
+        .pPlaneLayouts = &planeLayout,
+    };
+    vk::ExternalMemoryImageCreateInfo extMemCI {
+        .pNext = &modCI,
+        .handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT,
+    };
+    vk::ImageCreateInfo imgCI {
+        .pNext = &extMemCI,
+        .imageType = vk::ImageType::e2D,
+        .format = vk::Format::eR8G8B8A8Unorm,
+        .extent = { .width = w, .height = h, .depth = 1 },
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eDrmFormatModifierEXT,
+        .usage = vk::ImageUsageFlagBits::eSampled,
+        .sharingMode = vk::SharingMode::eExclusive,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    };
+
+    Image img {};
+    try {
+        img.image = ctx.dev.createImage(imgCI);
+        img.layout = vk::ImageLayout::eUndefined;
+
+        vk::MemoryRequirements2 memReqs {};
+        vk::ImageMemoryRequirementsInfo2 memReqInfo { .image = img.image };
+        ctx.dev.getImageMemoryRequirements2(&memReqInfo, &memReqs);
+
+        auto const fdProps = ctx.dev.getMemoryFdPropertiesKHR(
+            vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, fd, ctx.dispatch
+        );
+        u32 const combinedBits
+            = memReqs.memoryRequirements.memoryTypeBits & fdProps.memoryTypeBits;
+        if (combinedBits == 0) {
+            throw std::runtime_error("no compatible memory type for dmabuf overlay");
+        }
+
+        vk::ImportMemoryFdInfoKHR importInfo {
+            .handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT,
+            .fd = fd,
+        };
+        vk::MemoryDedicatedAllocateInfo dedInfo {
+            .pNext = &importInfo,
+            .image = img.image,
+        };
+        vk::MemoryAllocateInfo allocInfo {
+            .pNext = &dedInfo,
+            .allocationSize = memReqs.memoryRequirements.size,
+            .memoryTypeIndex
+            = memoryTypeIndex(ctx, vk::MemoryPropertyFlags {}, combinedBits),
+        };
+        img.memory = ctx.dev.allocateMemory(allocInfo);
+        fd = -1; // Vulkan now owns fd
+
+        vk::BindImageMemoryInfo bindInfo {
+            .image = img.image,
+            .memory = img.memory,
+            .memoryOffset = 0,
+        };
+        ctx.dev.bindImageMemory2(bindInfo);
+
+        vk::ImageViewCreateInfo viewCI {
+            .image = img.image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .subresourceRange {
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+        img.view = ctx.dev.createImageView(viewCI);
+        return img;
+    } catch (...) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (img.view) {
+            ctx.dev.destroy(img.view);
+        }
+        if (img.image) {
+            ctx.dev.destroy(img.image);
+        }
+        if (img.memory) {
+            ctx.dev.free(img.memory);
+        }
+        throw;
+    }
 }
 
 static void quatRotate(float const q[4], float const v[3], float out[3]) {
@@ -541,6 +713,7 @@ Renderer::Renderer(
     auto stagingImgCI = inputImgCI;
     stagingImgCI.flags = {};
     stagingImgCI.format = unormFormat;
+    stagingFormat = unormFormat;
     stagingImgCI.extent.width = eyeExtent.width * 2;
     stagingImgCI.usage = inputImgCI.usage | vk::ImageUsageFlagBits::eTransferDst
         | vk::ImageUsageFlagBits::eStorage;
@@ -682,12 +855,26 @@ Renderer::Renderer(
 }
 
 void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const waitFds[2]) {
+    renderInternal(vkCtx, leftIdx, rightIdx, waitFds, false);
+}
+
+void Renderer::recompositeOverlays(VkContext& vkCtx) {
+    renderInternal(vkCtx, 0, 0, nullptr, true);
+}
+
+void Renderer::renderInternal(
+    VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const waitFds[2], bool isRecomposite
+) {
+    if (isRecomposite && (!hasBaseVrScene || !baseVrSceneImg.image)) {
+        return;
+    }
+
     // Import the input writers' sync files as temporary binary semaphores;
     // the submission below waits on them at the transfer stage, so the eye
     // copies start exactly when the writes complete.
     vk::Semaphore importedSems[2] = {};
     u32 importedCount = 0;
-    if (waitFds != nullptr) {
+    if (!isRecomposite && waitFds != nullptr) {
         for (int e = 0; e < 2; ++e) {
             if (waitFds[e] < 0) {
                 continue;
@@ -755,35 +942,10 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
     std::vector<vk::ImageMemoryBarrier> barriers;
     Image* prev = nullptr;
 
-    // Copy the left and right eye images into the first working image.
+    // Copy the left and right eye images (or the cached clean VR base scene on synthetic
+    // 90 Hz overlay re-composite frames) into the first working image.
     Image* stageOut
         = pipes.empty() ? (perEyeOutputs ? &sbsOutput : &output.image) : &stagingImgs[0];
-    transitionImage(
-        inputImages[leftIdx],
-        vk::ImageLayout::eGeneral,
-        vk::AccessFlagBits::eNone,
-        vk::AccessFlagBits::eTransferRead,
-        barriers
-    );
-    transitionImage(
-        inputImages[rightIdx],
-        vk::ImageLayout::eGeneral,
-        vk::AccessFlagBits::eNone,
-        vk::AccessFlagBits::eTransferRead,
-        barriers
-    );
-    transitionImage(
-        *stageOut,
-        vk::ImageLayout::eGeneral,
-        vk::AccessFlagBits::eNone,
-        vk::AccessFlagBits::eTransferWrite,
-        barriers
-    );
-
-    flushBarriers(
-        barriers, vk::PipelineStageFlagBits::eBottomOfPipe, vk::PipelineStageFlagBits::eTransfer
-    );
-
     vk::ImageSubresourceLayers subresLayout {
         .aspectMask = vk::ImageAspectFlagBits::eColor,
         .mipLevel = 0,
@@ -791,42 +953,185 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
         .layerCount = 1,
     };
 
-    vk::ImageCopy2KHR leftCopy {
-        .srcSubresource = subresLayout,
-        .srcOffset = {},
-        .dstSubresource = subresLayout,
-        .dstOffset = {},
-        .extent = {
-            .width = eyeExtent.width,
-            .height = eyeExtent.height,
-            .depth = 1,
-        },
-    };
-    vk::CopyImageInfo2KHR leftCopyInfo {
-        .srcImage = inputImages[leftIdx].image,
-        .srcImageLayout = inputImages[leftIdx].layout,
-        .dstImage = stageOut->image,
-        .dstImageLayout = stageOut->layout,
-        .regionCount = 1,
-        .pRegions = &leftCopy,
-    };
-    cmdBuf.copyImage2KHR(leftCopyInfo, vkCtx.dispatch);
+    if (isRecomposite) {
+        transitionImage(
+            baseVrSceneImg,
+            vk::ImageLayout::eGeneral,
+            vk::AccessFlagBits::eNone,
+            vk::AccessFlagBits::eTransferRead,
+            barriers
+        );
+        transitionImage(
+            *stageOut,
+            vk::ImageLayout::eGeneral,
+            vk::AccessFlagBits::eNone,
+            vk::AccessFlagBits::eTransferWrite,
+            barriers
+        );
+        flushBarriers(
+            barriers,
+            vk::PipelineStageFlagBits::eBottomOfPipe,
+            vk::PipelineStageFlagBits::eTransfer
+        );
 
-    auto rightCopy = leftCopy;
-    rightCopy.dstOffset = vk::Offset3D {
-        .x = static_cast<int32_t>(eyeExtent.width),
-        .y = 0,
-        .z = 0,
-    };
-    vk::CopyImageInfo2KHR rightCopyInfo {
-        .srcImage = inputImages[rightIdx].image,
-        .srcImageLayout = inputImages[rightIdx].layout,
-        .dstImage = stageOut->image,
-        .dstImageLayout = stageOut->layout,
-        .regionCount = 1,
-        .pRegions = &rightCopy,
-    };
-    cmdBuf.copyImage2KHR(rightCopyInfo, vkCtx.dispatch);
+        vk::ImageCopy2KHR baseCopy {
+            .srcSubresource = subresLayout,
+            .srcOffset = {},
+            .dstSubresource = subresLayout,
+            .dstOffset = {},
+            .extent = {
+                .width = eyeExtent.width * 2,
+                .height = eyeExtent.height,
+                .depth = 1,
+            },
+        };
+        vk::CopyImageInfo2KHR baseCopyInfo {
+            .srcImage = baseVrSceneImg.image,
+            .srcImageLayout = baseVrSceneImg.layout,
+            .dstImage = stageOut->image,
+            .dstImageLayout = stageOut->layout,
+            .regionCount = 1,
+            .pRegions = &baseCopy,
+        };
+        cmdBuf.copyImage2KHR(baseCopyInfo, vkCtx.dispatch);
+    } else {
+        transitionImage(
+            inputImages[leftIdx],
+            vk::ImageLayout::eGeneral,
+            vk::AccessFlagBits::eNone,
+            vk::AccessFlagBits::eTransferRead,
+            barriers
+        );
+        transitionImage(
+            inputImages[rightIdx],
+            vk::ImageLayout::eGeneral,
+            vk::AccessFlagBits::eNone,
+            vk::AccessFlagBits::eTransferRead,
+            barriers
+        );
+        transitionImage(
+            *stageOut,
+            vk::ImageLayout::eGeneral,
+            vk::AccessFlagBits::eNone,
+            vk::AccessFlagBits::eTransferWrite,
+            barriers
+        );
+
+        flushBarriers(
+            barriers, vk::PipelineStageFlagBits::eBottomOfPipe, vk::PipelineStageFlagBits::eTransfer
+        );
+
+        vk::ImageCopy2KHR leftCopy {
+            .srcSubresource = subresLayout,
+            .srcOffset = {},
+            .dstSubresource = subresLayout,
+            .dstOffset = {},
+            .extent = {
+                .width = eyeExtent.width,
+                .height = eyeExtent.height,
+                .depth = 1,
+            },
+        };
+        vk::CopyImageInfo2KHR leftCopyInfo {
+            .srcImage = inputImages[leftIdx].image,
+            .srcImageLayout = inputImages[leftIdx].layout,
+            .dstImage = stageOut->image,
+            .dstImageLayout = stageOut->layout,
+            .regionCount = 1,
+            .pRegions = &leftCopy,
+        };
+        cmdBuf.copyImage2KHR(leftCopyInfo, vkCtx.dispatch);
+
+        auto rightCopy = leftCopy;
+        rightCopy.dstOffset = vk::Offset3D {
+            .x = static_cast<int32_t>(eyeExtent.width),
+            .y = 0,
+            .z = 0,
+        };
+        vk::CopyImageInfo2KHR rightCopyInfo {
+            .srcImage = inputImages[rightIdx].image,
+            .srcImageLayout = inputImages[rightIdx].layout,
+            .dstImage = stageOut->image,
+            .dstImageLayout = stageOut->layout,
+            .regionCount = 1,
+            .pRegions = &rightCopy,
+        };
+        cmdBuf.copyImage2KHR(rightCopyInfo, vkCtx.dispatch);
+
+        // Snapshot the clean pre-panel VR scene so EncodeWorker can re-composite fresh 90 Hz
+        // PC overlay panel poses + captures when the VR game drops below display refresh rate.
+        if (pcOverlayMask.count > 0 && overlayPipe.has_value()) {
+            if (!baseVrSceneImg.image) {
+                vk::ImageCreateInfo baseCI {
+                    .imageType = vk::ImageType::e2D,
+                    .format = stagingFormat,
+                    .extent = {
+                        .width = eyeExtent.width * 2,
+                        .height = eyeExtent.height,
+                        .depth = 1,
+                    },
+                    .mipLevels = 1,
+                    .arrayLayers = 1,
+                    .samples = vk::SampleCountFlagBits::e1,
+                    .tiling = vk::ImageTiling::eOptimal,
+                    .usage = vk::ImageUsageFlagBits::eTransferSrc
+                        | vk::ImageUsageFlagBits::eTransferDst,
+                    .sharingMode = vk::SharingMode::eExclusive,
+                    .initialLayout = vk::ImageLayout::eUndefined,
+                };
+                baseVrSceneImg = createImage(vkCtx, baseCI);
+            }
+            barriers.push_back(vk::ImageMemoryBarrier {
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = stageOut->layout,
+                .newLayout = stageOut->layout,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = stageOut->image,
+                .subresourceRange {
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            });
+            transitionImage(
+                baseVrSceneImg,
+                vk::ImageLayout::eGeneral,
+                vk::AccessFlagBits::eNone,
+                vk::AccessFlagBits::eTransferWrite,
+                barriers
+            );
+            flushBarriers(
+                barriers,
+                vk::PipelineStageFlagBits::eTransfer,
+                vk::PipelineStageFlagBits::eTransfer
+            );
+            vk::ImageCopy2KHR snapCopy {
+                .srcSubresource = subresLayout,
+                .srcOffset = {},
+                .dstSubresource = subresLayout,
+                .dstOffset = {},
+                .extent = {
+                    .width = eyeExtent.width * 2,
+                    .height = eyeExtent.height,
+                    .depth = 1,
+                },
+            };
+            vk::CopyImageInfo2KHR snapCopyInfo {
+                .srcImage = stageOut->image,
+                .srcImageLayout = stageOut->layout,
+                .dstImage = baseVrSceneImg.image,
+                .dstImageLayout = baseVrSceneImg.layout,
+                .regionCount = 1,
+                .pRegions = &snapCopy,
+            };
+            cmdBuf.copyImage2KHR(snapCopyInfo, vkCtx.dispatch);
+            hasBaseVrScene = true;
+        }
+    }
 
     prev = stageOut;
 
@@ -888,7 +1193,7 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
                     continue;
                 }
                 struct stat st {};
-                if (fstat(fd, &st) != 0 || st.st_size < 64) {
+                if (fstat(fd, &st) != 0 || st.st_size < 4096) {
                     close(fd);
                     continue;
                 }
@@ -905,122 +1210,258 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
                 u32 const h = hdr[3];
                 u32 const stride = hdr[4];
                 u32 const pxFmt = hdr[5];
-                if (magic != 0x424F564Cu || w == 0 || h == 0 || w > 8192 || h > 8192
-                    || stride < w * 4 || 64 + static_cast<usize>(h) * stride > mapLen) {
-                    munmap(ptr, mapLen);
-                    continue;
+
+                if (magic == 0x424F5644u) {
+                    // 'BOVD': zero-copy VRAM DMA-BUF overlay!
+                    if (w == 0 || h == 0 || w > 8192 || h > 8192) {
+                        munmap(ptr, mapLen);
+                        continue;
+                    }
+                    PcOverlayTexture tex {};
+                    tex.handle = quad.sharedHandle;
+                    tex.width = w;
+                    tex.height = h;
+                    tex.pixelFormat = pxFmt;
+                    tex.shmPtr = ptr;
+                    tex.shmLen = mapLen;
+                    tex.isDmabuf = true;
+                    Info("PC overlay texture %ux%u: zero-copy VRAM DMA-BUF\n", w, h);
+                    it = pcOverlayTextures.emplace(quad.sharedHandle, std::move(tex)).first;
+                } else {
+                    u32 const slotStride = hdr[7];
+                    if (magic != 0x424F5632u || w == 0 || h == 0 || w > 8192 || h > 8192
+                        || stride != w * 4 || slotStride < static_cast<usize>(h) * stride
+                        || 4096 + static_cast<usize>(slotStride) * 2 > mapLen) {
+                        munmap(ptr, mapLen);
+                        continue;
+                    }
+
+                    PcOverlayTexture tex {};
+                    tex.handle = quad.sharedHandle;
+                    tex.width = w;
+                    tex.height = h;
+                    tex.pixelFormat = pxFmt;
+                    tex.slotStride = slotStride;
+                    tex.shmPtr = ptr;
+                    tex.shmLen = mapLen;
+
+                    try {
+                        // Prefer zero-copy VK_EXT_external_memory_host wrapping the page-aligned SHM
+                        // mmap directly (eliminates 33 MB CPU memcpy per 4K desktop frame).
+                        bool hostImported = false;
+                        bool const hasHostExt = std::any_of(
+                            vkCtx.meta.devExtensions.begin(),
+                            vkCtx.meta.devExtensions.end(),
+                            [](char const* ext) {
+                                return std::string_view(ext)
+                                    == VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+                            }
+                        );
+                        if (hasHostExt && (reinterpret_cast<uintptr_t>(ptr) % 4096) == 0
+                            && (mapLen % 4096) == 0) {
+                            try {
+                                auto const hostProps = vkCtx.dev.getMemoryHostPointerPropertiesEXT(
+                                    vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT,
+                                    ptr,
+                                    vkCtx.dispatch
+                                );
+                                vk::ExternalMemoryBufferCreateInfo extBufCI {
+                                    .handleTypes
+                                    = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT,
+                                };
+                                vk::BufferCreateInfo bufCI {
+                                    .pNext = &extBufCI,
+                                    .size = mapLen,
+                                    .usage = vk::BufferUsageFlagBits::eTransferSrc,
+                                    .sharingMode = vk::SharingMode::eExclusive,
+                                };
+                                tex.stagingBuf = vkCtx.dev.createBuffer(bufCI);
+                                auto const memReqs
+                                    = vkCtx.dev.getBufferMemoryRequirements(tex.stagingBuf);
+                                u32 const combinedBits
+                                    = memReqs.memoryTypeBits & hostProps.memoryTypeBits;
+                                if (combinedBits != 0) {
+                                    vk::ImportMemoryHostPointerInfoEXT importInfo {
+                                        .handleType
+                                        = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT,
+                                        .pHostPointer = ptr,
+                                    };
+                                    vk::MemoryAllocateInfo allocInfo {
+                                        .pNext = &importInfo,
+                                        .allocationSize = mapLen,
+                                        .memoryTypeIndex = memoryTypeIndex(
+                                            vkCtx, vk::MemoryPropertyFlags {}, combinedBits
+                                        ),
+                                    };
+                                    tex.stagingMem = vkCtx.dev.allocateMemory(allocInfo);
+                                    vkCtx.dev.bindBufferMemory(tex.stagingBuf, tex.stagingMem, 0);
+                                    tex.zeroCopyHostPtr = true;
+                                    hostImported = true;
+                                } else {
+                                    vkCtx.dev.destroy(tex.stagingBuf);
+                                    tex.stagingBuf = VK_NULL_HANDLE;
+                                }
+                            } catch (...) {
+                                if (tex.stagingBuf) {
+                                    vkCtx.dev.destroy(tex.stagingBuf);
+                                    tex.stagingBuf = VK_NULL_HANDLE;
+                                }
+                                if (tex.stagingMem) {
+                                    vkCtx.dev.free(tex.stagingMem);
+                                    tex.stagingMem = VK_NULL_HANDLE;
+                                }
+                                tex.zeroCopyHostPtr = false;
+                            }
+                        }
+
+                        if (!hostImported) {
+                            vk::DeviceSize const bufSize = static_cast<vk::DeviceSize>(w) * h * 4;
+                            vk::BufferCreateInfo bufCI {
+                                .size = bufSize,
+                                .usage = vk::BufferUsageFlagBits::eTransferSrc,
+                                .sharingMode = vk::SharingMode::eExclusive,
+                            };
+                            tex.stagingBuf = vkCtx.dev.createBuffer(bufCI);
+                            auto const memReqs
+                                = vkCtx.dev.getBufferMemoryRequirements(tex.stagingBuf);
+                            vk::MemoryAllocateInfo allocInfo {
+                                .allocationSize = memReqs.size,
+                                .memoryTypeIndex = memoryTypeIndex(
+                                    vkCtx,
+                                    vk::MemoryPropertyFlagBits::eHostVisible
+                                        | vk::MemoryPropertyFlagBits::eHostCoherent,
+                                    memReqs.memoryTypeBits
+                                ),
+                            };
+                            tex.stagingMem = vkCtx.dev.allocateMemory(allocInfo);
+                            vkCtx.dev.bindBufferMemory(tex.stagingBuf, tex.stagingMem, 0);
+                            tex.stagingMapped = vkCtx.dev.mapMemory(tex.stagingMem, 0, bufSize);
+                        }
+
+                        vk::ImageCreateInfo imgCI {
+                            .imageType = vk::ImageType::e2D,
+                            .format = vk::Format::eR8G8B8A8Unorm,
+                            .extent = { .width = w, .height = h, .depth = 1 },
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = vk::SampleCountFlagBits::e1,
+                            .tiling = vk::ImageTiling::eOptimal,
+                            .usage = vk::ImageUsageFlagBits::eTransferDst
+                                | vk::ImageUsageFlagBits::eSampled,
+                            .sharingMode = vk::SharingMode::eExclusive,
+                            .initialLayout = vk::ImageLayout::eUndefined,
+                        };
+                        tex.gpuImage = createImage(vkCtx, imgCI);
+                        Info(
+                            "PC overlay texture %ux%u: %s\n",
+                            w,
+                            h,
+                            hostImported ? "zero-copy VK_EXT_external_memory_host"
+                                         : "staging buffer"
+                        );
+                    } catch (...) {
+                        tex.destroy(vkCtx);
+                        continue;
+                    }
+
+                    it = pcOverlayTextures.emplace(quad.sharedHandle, std::move(tex)).first;
                 }
-
-                PcOverlayTexture tex {};
-                tex.handle = quad.sharedHandle;
-                tex.width = w;
-                tex.height = h;
-                tex.pixelFormat = pxFmt;
-                tex.shmPtr = ptr;
-                tex.shmLen = mapLen;
-
-                try {
-                    vk::DeviceSize const bufSize = static_cast<vk::DeviceSize>(w) * h * 4;
-                    vk::BufferCreateInfo bufCI {
-                        .size = bufSize,
-                        .usage = vk::BufferUsageFlagBits::eTransferSrc,
-                        .sharingMode = vk::SharingMode::eExclusive,
-                    };
-                    tex.stagingBuf = vkCtx.dev.createBuffer(bufCI);
-                    auto const memReqs = vkCtx.dev.getBufferMemoryRequirements(tex.stagingBuf);
-                    vk::MemoryAllocateInfo allocInfo {
-                        .allocationSize = memReqs.size,
-                        .memoryTypeIndex = memoryTypeIndex(
-                            vkCtx,
-                            vk::MemoryPropertyFlagBits::eHostVisible
-                                | vk::MemoryPropertyFlagBits::eHostCoherent,
-                            memReqs.memoryTypeBits
-                        ),
-                    };
-                    tex.stagingMem = vkCtx.dev.allocateMemory(allocInfo);
-                    vkCtx.dev.bindBufferMemory(tex.stagingBuf, tex.stagingMem, 0);
-                    tex.stagingMapped = vkCtx.dev.mapMemory(tex.stagingMem, 0, bufSize);
-
-                    vk::ImageCreateInfo imgCI {
-                        .imageType = vk::ImageType::e2D,
-                        .format = vk::Format::eR8G8B8A8Unorm,
-                        .extent = { .width = w, .height = h, .depth = 1 },
-                        .mipLevels = 1,
-                        .arrayLayers = 1,
-                        .samples = vk::SampleCountFlagBits::e1,
-                        .tiling = vk::ImageTiling::eOptimal,
-                        .usage = vk::ImageUsageFlagBits::eTransferDst
-                            | vk::ImageUsageFlagBits::eSampled,
-                        .sharingMode = vk::SharingMode::eExclusive,
-                        .initialLayout = vk::ImageLayout::eUndefined,
-                    };
-                    tex.gpuImage = createImage(vkCtx, imgCI);
-                } catch (...) {
-                    tex.destroy(vkCtx);
-                    continue;
-                }
-
-                it = pcOverlayTextures.emplace(quad.sharedHandle, std::move(tex)).first;
             }
 
             PcOverlayTexture& tex = it->second;
             auto const* hdr = reinterpret_cast<u32 const*>(tex.shmPtr);
             u32 const seq1 = __atomic_load_n(&hdr[1], __ATOMIC_ACQUIRE);
-            if (seq1 != 0 && (seq1 & 1u) == 0 && seq1 != tex.lastSeq) {
-                u32 const stride = hdr[4];
-                if (stride >= tex.width * 4
-                    && 64 + static_cast<usize>(tex.height) * stride <= tex.shmLen) {
-                    auto const* src = reinterpret_cast<u8 const*>(tex.shmPtr) + 64;
-                    auto* dst = reinterpret_cast<u8*>(tex.stagingMapped);
-                    usize const rowBytes = static_cast<usize>(tex.width) * 4;
-                    if (stride == rowBytes) {
-                        memcpy(dst, src, rowBytes * tex.height);
-                    } else {
-                        for (u32 y = 0; y < tex.height; ++y) {
-                            memcpy(dst + y * rowBytes, src + static_cast<usize>(y) * stride, rowBytes);
+            if (tex.isDmabuf) {
+                if (seq1 != 0) {
+                    u32 const bufIdx = __atomic_load_n(&hdr[6], __ATOMIC_RELAXED);
+                    if (bufIdx < tex.dmabufImages.size()) {
+                        if (!tex.dmabufImages[bufIdx].image) {
+                            u32 const pid = static_cast<u32>(quad.sharedHandle >> 32);
+                            u32 const slot = static_cast<u32>(quad.sharedHandle & 0xFFFFFFFFu);
+                            int const fd = requestDmabufFd(pid, slot, bufIdx);
+                            if (fd >= 0) {
+                                u32 const stride = __atomic_load_n(&hdr[4], __ATOMIC_RELAXED);
+                                u32 const offset = __atomic_load_n(&hdr[7], __ATOMIC_RELAXED);
+                                u64 const mod = (static_cast<u64>(hdr[9]) << 32) | hdr[8];
+                                try {
+                                    tex.dmabufImages[bufIdx] = importDmabufOverlayImage(
+                                        vkCtx, fd, tex.width, tex.height, stride, offset, mod
+                                    );
+                                } catch (std::exception const& e) {
+                                    Error("DMA-BUF overlay import failed: %s\n", e.what());
+                                }
+                            }
+                        }
+                        if (tex.dmabufImages[bufIdx].image) {
+                            if (tex.dmabufImages[bufIdx].layout
+                                != vk::ImageLayout::eShaderReadOnlyOptimal) {
+                                transitionImage(
+                                    tex.dmabufImages[bufIdx],
+                                    vk::ImageLayout::eShaderReadOnlyOptimal,
+                                    vk::AccessFlagBits::eNone,
+                                    vk::AccessFlagBits::eShaderRead,
+                                    barriers
+                                );
+                                flushBarriers(
+                                    barriers,
+                                    vk::PipelineStageFlagBits::eTopOfPipe,
+                                    vk::PipelineStageFlagBits::eComputeShader
+                                );
+                            }
+                            tex.activeDmabufIdx = bufIdx;
+                            tex.pixelFormat = __atomic_load_n(&hdr[5], __ATOMIC_RELAXED);
+                            tex.lastSeq = seq1;
+                            tex.uploadedOnce = true;
                         }
                     }
-                    u32 const seq2 = __atomic_load_n(&hdr[1], __ATOMIC_ACQUIRE);
-                    if (seq2 == seq1) {
-                        tex.pixelFormat = hdr[5];
-                        transitionImage(
-                            tex.gpuImage,
-                            vk::ImageLayout::eTransferDstOptimal,
-                            tex.uploadedOnce ? vk::AccessFlagBits::eShaderRead
-                                             : vk::AccessFlagBits::eNone,
-                            vk::AccessFlagBits::eTransferWrite,
-                            barriers
-                        );
-                        flushBarriers(
-                            barriers,
-                            tex.uploadedOnce ? vk::PipelineStageFlagBits::eComputeShader
-                                             : vk::PipelineStageFlagBits::eTopOfPipe,
-                            vk::PipelineStageFlagBits::eTransfer
-                        );
-                        vk::BufferImageCopy region {
-                            .bufferOffset = 0,
-                            .bufferRowLength = 0,
-                            .bufferImageHeight = 0,
-                            .imageSubresource = {
-                                .aspectMask = vk::ImageAspectFlagBits::eColor,
-                                .mipLevel = 0,
-                                .baseArrayLayer = 0,
-                                .layerCount = 1,
-                            },
-                            .imageOffset = { 0, 0, 0 },
-                            .imageExtent = { tex.width, tex.height, 1 },
-                        };
-                        cmdBuf.copyBufferToImage(
-                            tex.stagingBuf,
-                            tex.gpuImage.image,
-                            vk::ImageLayout::eTransferDstOptimal,
-                            region
-                        );
-                        tex.lastSeq = seq1;
-                        tex.uploadedOnce = true;
-                        uploadedTexs.push_back(&tex);
-                    }
                 }
+            } else if (seq1 != 0 && seq1 != tex.lastSeq) {
+                u32 const activeSlot = __atomic_load_n(&hdr[6], __ATOMIC_RELAXED) & 1u;
+                tex.pixelFormat = __atomic_load_n(&hdr[5], __ATOMIC_RELAXED);
+                usize const srcOff = 4096 + static_cast<usize>(activeSlot) * tex.slotStride;
+                vk::DeviceSize copyOffset = 0;
+                if (tex.zeroCopyHostPtr) {
+                    copyOffset = srcOff;
+                } else {
+                    auto const* src = reinterpret_cast<u8 const*>(tex.shmPtr) + srcOff;
+                    memcpy(tex.stagingMapped, src, static_cast<usize>(tex.width) * tex.height * 4);
+                }
+                transitionImage(
+                    tex.gpuImage,
+                    vk::ImageLayout::eTransferDstOptimal,
+                    tex.uploadedOnce ? vk::AccessFlagBits::eShaderRead
+                                     : vk::AccessFlagBits::eNone,
+                    vk::AccessFlagBits::eTransferWrite,
+                    barriers
+                );
+                flushBarriers(
+                    barriers,
+                    tex.uploadedOnce ? vk::PipelineStageFlagBits::eComputeShader
+                                     : vk::PipelineStageFlagBits::eTopOfPipe,
+                    vk::PipelineStageFlagBits::eTransfer
+                );
+                vk::BufferImageCopy region {
+                    .bufferOffset = copyOffset,
+                    .bufferRowLength = 0,
+                    .bufferImageHeight = 0,
+                    .imageSubresource = {
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .mipLevel = 0,
+                        .baseArrayLayer = 0,
+                        .layerCount = 1,
+                    },
+                    .imageOffset = { 0, 0, 0 },
+                    .imageExtent = { tex.width, tex.height, 1 },
+                };
+                cmdBuf.copyBufferToImage(
+                    tex.stagingBuf,
+                    tex.gpuImage.image,
+                    vk::ImageLayout::eTransferDstOptimal,
+                    region
+                );
+                tex.lastSeq = seq1;
+                tex.uploadedOnce = true;
+                uploadedTexs.push_back(&tex);
             }
 
             if (tex.uploadedOnce) {
@@ -1162,8 +1603,99 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
                     push.eyeWidth = eyeExtent.width;
                     push.eyeHeight = eyeExtent.height;
 
+                    // Compute tight 2D screen-space bounding box for this eye so we only dispatch
+                    // compute workgroups covering the panel (and skip off-screen panels entirely).
+                    u32 minX = 0, minY = 0, maxX = eyeExtent.width, maxY = eyeExtent.height;
+                    {
+                        float const tanL = push.eyeTans[0];
+                        float const tanR = push.eyeTans[1];
+                        float const tanU = push.eyeTans[2];
+                        float const tanD = push.eyeTans[3];
+                        float const invW = 1.f / (tanR - tanL);
+                        float const invH = 1.f / (tanD - tanU);
+                        float fxMin = 1e9f, fyMin = 1e9f, fxMax = -1e9f, fyMax = -1e9f;
+                        bool behindEye = false;
+
+                        float const halfW = quad.size[0] * 0.5f;
+                        float const halfH = quad.size[1] * 0.5f;
+                        int const uSteps = (quad.curve > 1e-4f) ? 4 : 1;
+                        float const radius
+                            = (quad.curve > 1e-4f) ? (quad.size[0] / (2.f * quad.curve)) : 0.f;
+                        for (int iu = 0; iu <= uSteps && !behindEye; ++iu) {
+                            float const fu = -1.f + 2.f * (static_cast<float>(iu) / uSteps);
+                            float pxU = 0.f, pxN = 0.f;
+                            if (quad.curve > 1e-4f) {
+                                float const theta = fu * quad.curve;
+                                pxU = radius * std::sin(theta);
+                                pxN = radius * (1.f - std::cos(theta));
+                            } else {
+                                pxU = fu * halfW;
+                                pxN = 0.f;
+                            }
+                            for (int iv = -1; iv <= 1; iv += 2) {
+                                float const pyV = static_cast<float>(iv) * halfH;
+                                float const pt[3] = {
+                                    eyeC[0] + eyeU[0] * pxU + eyeV[0] * pyV + eyeN[0] * pxN,
+                                    eyeC[1] + eyeU[1] * pxU + eyeV[1] * pyV + eyeN[1] * pxN,
+                                    eyeC[2] + eyeU[2] * pxU + eyeV[2] * pyV + eyeN[2] * pxN,
+                                };
+                                if (pt[2] >= -0.02f) {
+                                    behindEye = true;
+                                    break;
+                                }
+                                float const ndcX = pt[0] / -pt[2];
+                                float const ndcY = pt[1] / -pt[2];
+                                float const uEye = (ndcX - tanL) * invW;
+                                float const vEye = (ndcY - tanU) * invH;
+                                fxMin = std::min(fxMin, uEye * eyeExtent.width);
+                                fxMax = std::max(fxMax, uEye * eyeExtent.width);
+                                fyMin = std::min(fyMin, vEye * eyeExtent.height);
+                                fyMax = std::max(fyMax, vEye * eyeExtent.height);
+                            }
+                        }
+                        if (!behindEye) {
+                            if (fxMax <= 0.f || fyMax <= 0.f
+                                || fxMin >= static_cast<float>(eyeExtent.width)
+                                || fyMin >= static_cast<float>(eyeExtent.height)) {
+                                continue;
+                            }
+                            minX = static_cast<u32>(std::clamp(
+                                static_cast<int>(std::floor(fxMin)) - 2,
+                                0,
+                                static_cast<int>(eyeExtent.width)
+                            ));
+                            minY = static_cast<u32>(std::clamp(
+                                static_cast<int>(std::floor(fyMin)) - 2,
+                                0,
+                                static_cast<int>(eyeExtent.height)
+                            ));
+                            maxX = static_cast<u32>(std::clamp(
+                                static_cast<int>(std::ceil(fxMax)) + 2,
+                                0,
+                                static_cast<int>(eyeExtent.width)
+                            ));
+                            maxY = static_cast<u32>(std::clamp(
+                                static_cast<int>(std::ceil(fyMax)) + 2,
+                                0,
+                                static_cast<int>(eyeExtent.height)
+                            ));
+                            if (minX >= maxX || minY >= maxY) {
+                                continue;
+                            }
+                        }
+                    }
+
+                    push.bboxOrigin = (minX & 0xFFFFu) | ((minY & 0xFFFFu) << 16);
+                    vk::Extent2D const dispatchExtent {
+                        .width = maxX - minX,
+                        .height = maxY - minY,
+                    };
+
+                    vk::ImageView const sampleView = tex->isDmabuf
+                        ? tex->dmabufImages[tex->activeDmabufIdx].view
+                        : tex->gpuImage.view;
                     overlayPipe->render(
-                        vkCtx, cmdBuf, tex->gpuImage.view, stageOut->view, eyeExtent, &push, sizeof(push)
+                        vkCtx, cmdBuf, sampleView, stageOut->view, dispatchExtent, &push, sizeof(push)
                     );
                 }
             }
@@ -1450,6 +1982,12 @@ void Renderer::destroy(VkContext const& ctx) {
     } else {
         output.destroy(ctx);
     }
+
+    if (baseVrSceneImg.image) {
+        baseVrSceneImg.destroy(ctx);
+        baseVrSceneImg = {};
+    }
+    hasBaseVrScene = false;
 
     for (auto& img : stagingImgs) {
         img.destroy(ctx);

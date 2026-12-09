@@ -105,7 +105,8 @@ static bool BuildWarpParams(
     const FfiQuat& latestOrientation,
     const FfiFov& leftFov,
     const FfiFov& rightFov,
-    balvr::render::WarpParams& params
+    balvr::render::WarpParams& params,
+    bool applyDeadband = true
 ) {
     float leftTans[4]
         = { tanf(leftFov.left), tanf(leftFov.right), tanf(leftFov.up), tanf(leftFov.down) };
@@ -130,7 +131,7 @@ static bool BuildWarpParams(
 
     const double sinHalfSq
         = qDelta.x * qDelta.x + qDelta.y * qDelta.y + qDelta.z * qDelta.z;
-    if (sinHalfSq < WarpDeadbandSinHalfSq) {
+    if (applyDeadband && sinHalfSq < WarpDeadbandSinHalfSq) {
         return false;
     }
 
@@ -188,16 +189,105 @@ void OvrDirectModeComponent::DrainPendingJob() {
 }
 
 void OvrDirectModeComponent::EncodeWorkerLoop() {
+    uint64_t lastRealTargetTs = 0;
+    vr::HmdQuaternion_t lastRealRenderOrientation = HmdQuaternion_Init(0.0, 0.0, 0.0, 1.0);
+    uint64_t lastRealGeneration = 0;
+    uint64_t lastSentStampTs = 0;
+    auto lastEncodeStart = std::chrono::steady_clock::now();
+    bool prevWasSynthetic = false;
+
     while (true) {
         FrameJob job;
+        bool isSynthetic = false;
         {
             std::unique_lock<std::mutex> lock(m_jobMutex);
-            m_jobCv.wait(lock, [this] { return !std::holds_alternative<MailboxEmpty>(m_mailbox); });
+            bool const canRecomposite = (lastRealTargetTs > 0)
+                && (GetVrPcOverlayQuads(lastRealTargetTs).count > 0);
+            if (canRecomposite && std::holds_alternative<MailboxEmpty>(m_mailbox)) {
+                double const hz
+                    = std::max(30.0, static_cast<double>(Settings_Instance()->m_refreshRate));
+                double const frameMs = 1000.0 / hz;
+                // Wait 2.0x frame interval after a real game frame (measured from the end of the
+                // previous encode) so brief compositor hiccups like Alt-Tab never trigger a
+                // synthetic-frame feedback loop against a 90 Hz game; once in synthetic fill mode
+                // (e.g. a 30-45 FPS game), pace at 1.0x frameMs.
+                double const targetGapMs = prevWasSynthetic ? frameMs : (frameMs * 2.0);
+                double const elapsedMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - lastEncodeStart
+                ).count();
+                int const waitMs = elapsedMs >= targetGapMs
+                    ? 1
+                    : static_cast<int>(std::ceil(targetGapMs - elapsedMs));
+                m_jobCv.wait_for(lock, std::chrono::milliseconds(waitMs), [this] {
+                    return !std::holds_alternative<MailboxEmpty>(m_mailbox);
+                });
+            } else {
+                m_jobCv.wait(lock, [this] {
+                    return !std::holds_alternative<MailboxEmpty>(m_mailbox);
+                });
+            }
             if (std::holds_alternative<MailboxExiting>(m_mailbox)) {
                 break;
             }
-            job = std::move(std::get<FrameJob>(m_mailbox));
-            m_mailbox.emplace<MailboxEmpty>();
+            if (auto* realJob = std::get_if<FrameJob>(&m_mailbox)) {
+                job = std::move(*realJob);
+                m_mailbox.emplace<MailboxEmpty>();
+            } else {
+                isSynthetic = true;
+            }
+        }
+
+        if (isSynthetic) {
+            try {
+                std::lock_guard<std::mutex> encLock(m_encMutex);
+                if (lastRealGeneration != m_encGeneration || !enc.canRecompositeOverlays()) {
+                    lastRealTargetTs = 0;
+                    prevWasSynthetic = false;
+                    continue;
+                }
+
+                uint64_t stampTimestampNs = lastRealTargetTs;
+                balvr::render::WarpParams warpParams {};
+                if (enc.warpCapable()) {
+                    auto latest = m_poseHistory->GetLatestPose();
+
+                    std::optional<std::array<FfiViewParams, 2>> viewParams;
+                    {
+                        std::lock_guard<std::mutex> vpLock(m_viewParamsMutex);
+                        viewParams = m_viewParams;
+                    }
+
+                    if (latest && viewParams
+                        && BuildWarpParams(
+                            lastRealRenderOrientation,
+                            latest->motion.pose.orientation,
+                            (*viewParams)[0].fov,
+                            (*viewParams)[1].fov,
+                            warpParams,
+                            false
+                        )) {
+                        stampTimestampNs = latest->targetTimestampNs;
+                    }
+                }
+
+                if (stampTimestampNs <= lastSentStampTs) {
+                    uint64_t const nextTs = lastSentStampTs + 1;
+                    if (!CloneHeadPoseForRecomposite(stampTimestampNs, nextTs)) {
+                        continue;
+                    }
+                    stampTimestampNs = nextTs;
+                }
+
+                lastEncodeStart = std::chrono::steady_clock::now();
+                enc.recomposite(stampTimestampNs, lastRealTargetTs, warpParams);
+                lastSentStampTs = stampTimestampNs;
+                prevWasSynthetic = true;
+            } catch (std::exception const& e) {
+                Error("Encode worker (recomposite): %s\n", e.what());
+                lastRealTargetTs = 0;
+                prevWasSynthetic = false;
+            }
+            continue;
         }
 
         auto const ageLimit = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -307,6 +397,14 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 }
             }
 
+            if (stampTimestampNs <= lastSentStampTs) {
+                uint64_t const nextTs = lastSentStampTs + 1;
+                if (CloneHeadPoseForRecomposite(stampTimestampNs, nextTs)) {
+                    stampTimestampNs = nextTs;
+                }
+            }
+
+            lastEncodeStart = std::chrono::steady_clock::now();
             enc.present(
                 job.leftIdx,
                 job.rightIdx,
@@ -315,6 +413,14 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 warpParams,
                 job.waitFds
             );
+            // Measure idle gap for entering synthetic mode from the END of real encode so a
+            // single slow real frame never immediately triggers synthetic re-compositing.
+            lastEncodeStart = std::chrono::steady_clock::now();
+            lastRealTargetTs = job.targetTimestampNs;
+            lastRealRenderOrientation = job.renderOrientation;
+            lastRealGeneration = job.generation;
+            lastSentStampTs = std::max(lastSentStampTs, stampTimestampNs);
+            prevWasSynthetic = false;
         } catch (std::exception const& e) {
             // An exception escaping a thread's start function is
             // std::terminate, which takes vrserver with it. Same recovery as

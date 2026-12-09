@@ -149,7 +149,7 @@ struct OverlayPanelPush {
     u32 eyeIndex = 0;         // 96
     u32 eyeWidth = 0;         // 100
     u32 eyeHeight = 0;        // 104
-    u32 _pad = 0;             // 108
+    u32 bboxOrigin = 0;       // 108: x | (y << 16)
 };
 static_assert(sizeof(OverlayPanelPush) == 112);
 static_assert(sizeof(OverlayPanelPush) <= sizeof(PushConstants));
@@ -160,11 +160,16 @@ struct PcOverlayTexture {
     u32 height = 0;
     u32 lastSeq = 0;
     u32 pixelFormat = 0; // 0 = BGRA/BGRx, 1 = RGBA/RGBx
+    u32 slotStride = 0;
     void* shmPtr = nullptr;
     usize shmLen = 0;
     vk::Buffer stagingBuf = VK_NULL_HANDLE;
     vk::DeviceMemory stagingMem = VK_NULL_HANDLE;
     void* stagingMapped = nullptr;
+    bool zeroCopyHostPtr = false;
+    bool isDmabuf = false;
+    u32 activeDmabufIdx = 0;
+    std::array<Image, 16> dmabufImages {};
     Image gpuImage;
     bool uploadedOnce = false;
 
@@ -204,6 +209,9 @@ class Renderer {
 
     Image inputImages[ImageCount];
     Image stagingImgs[StagingImgCount];
+    vk::Format stagingFormat = vk::Format::eR8G8B8A8Unorm;
+    Image baseVrSceneImg;
+    bool hasBaseVrScene = false;
     bool perEyeOutputs = false;
     Image sbsOutput;
     Output output;
@@ -224,6 +232,10 @@ class Renderer {
 
     // vk::Semaphore renderFinishedSem;
 
+    void renderInternal(
+        VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const waitFds[2], bool isRecomposite
+    );
+
 public:
     Renderer(
         VkContext const& vkCtx,
@@ -240,6 +252,8 @@ public:
     // this call: a successful import hands the fd to Vulkan, a failed one is
     // closed here.
     void render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const waitFds[2] = nullptr);
+    void recompositeOverlays(VkContext& vkCtx);
+    bool hasBaseVrSceneReady() const { return hasBaseVrScene; }
 
     WarpParams warpParams {};
 

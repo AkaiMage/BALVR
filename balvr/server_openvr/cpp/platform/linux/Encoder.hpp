@@ -15,6 +15,10 @@
 #include "balvr_server/bindings.h"
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <unistd.h>
 
 namespace balvr {
@@ -93,14 +97,92 @@ inline auto makeFoveation(Settings const& settings) {
 }
 
 class Encoder {
+    // Single-task persistent worker thread so Eye 1 VA-API encode and PyroWave inset encode
+    // overlap with Eye 0 VA-API encode with zero per-frame thread creation overhead.
+    class ParallelWorker {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::function<void()> task;
+        std::exception_ptr err;
+        bool busy = false;
+        bool exiting = false;
+        std::thread worker;
+
+    public:
+        ParallelWorker()
+            : worker([this] {
+                while (true) {
+                    std::function<void()> fn;
+                    {
+                        std::unique_lock<std::mutex> lock(mtx);
+                        cv.wait(lock, [this] { return busy || exiting; });
+                        if (exiting && !busy) {
+                            break;
+                        }
+                        fn = std::move(task);
+                    }
+                    std::exception_ptr caught;
+                    try {
+                        if (fn) {
+                            fn();
+                        }
+                    } catch (...) {
+                        caught = std::current_exception();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mtx);
+                        err = caught;
+                        busy = false;
+                    }
+                    cv.notify_one();
+                }
+            }) { }
+
+        ~ParallelWorker() {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                exiting = true;
+            }
+            cv.notify_one();
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+
+        void start(std::function<void()> fn) {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                task = std::move(fn);
+                err = nullptr;
+                busy = true;
+            }
+            cv.notify_one();
+        }
+
+        void wait() {
+            std::exception_ptr toRethrow;
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                cv.wait(lock, [this] { return !busy; });
+                toRethrow = err;
+                err = nullptr;
+            }
+            if (toRethrow) {
+                std::rethrow_exception(toRethrow);
+            }
+        }
+    };
+
     // Owns renderer, frame(s), and encoder(s) together so teardown always destroys them
-    // in strict reverse dependency order: encoders -> frames -> renderer.
+    // in strict reverse dependency order: workers -> encoders -> frames -> renderer.
     struct ActiveEncodeSession {
         VkContext& vkCtx;
         render::Renderer renderer;
         std::unique_ptr<VkFrame> frames[2];
         std::unique_ptr<EncodePipeline> encoders[2];
         std::unique_ptr<EncodePipelinePyrowave> insetEncoder;
+        ParallelWorker eye1Worker;
+        ParallelWorker insetWorker;
         uint16_t insetOrigins[2][2] {};
         bool insetReadyForFrame = false;
         // Whether the pass chain ends in a shader carrying the warp fold (ffr.comp or quad.comp).
@@ -367,7 +449,40 @@ public:
         );
         session->renderer.render(vkCtx, leftIdx, rightIdx, waitFds);
         ReportComposed(targetTimestampNs, 0);
+        encodeAndTransmit(targetTimestampNs);
+    }
 
+    bool canRecompositeOverlays() const {
+        return session && session->encoders[0] && (!session->perEyeStreams || session->encoders[1])
+            && session->renderer.hasBaseVrSceneReady();
+    }
+
+    void recomposite(
+        u64 targetTimestampNs, u64 renderTimestampNs, render::WarpParams const& warp
+    ) {
+        if (!canRecompositeOverlays()) {
+            return;
+        }
+        session->renderer.warpParams = warp;
+        ReportPresent(targetTimestampNs, 0);
+        updateFoveationCenters(targetTimestampNs);
+        updateColorCorrection();
+        session->renderer.pcOverlayMask = GetVrPcOverlayQuads(
+            renderTimestampNs != 0 ? renderTimestampNs : targetTimestampNs
+        );
+        session->renderer.recompositeOverlays(vkCtx);
+        ReportComposed(targetTimestampNs, 0);
+        encodeAndTransmit(targetTimestampNs);
+    }
+
+    void requestIdr() { idrScheduler.InsertIDR(); }
+
+    // True when engaging the reprojection actually warps pixels with the
+    // current pass chain. Also false while the encoder has not been built.
+    bool warpCapable() const { return session && session->warpCapableChain; }
+
+private:
+    void encodeAndTransmit(u64 targetTimestampNs) {
         auto params = GetDynamicEncoderParams();
         bool const idr = idrScheduler.CheckIDRInsertion();
 
@@ -376,29 +491,73 @@ public:
             if (eyeParams.updated && eyeParams.bitrate_bps > 0) {
                 eyeParams.bitrate_bps = std::max<uint64_t>(1, eyeParams.bitrate_bps / 2);
             }
-            // Submit both eyes before reading packets so hardware VCN can overlap them.
-            for (u32 eye = 0; eye < 2; ++eye) {
-                session->encoders[eye]->SetParams(eyeParams);
-                session->encoders[eye]->PushFrame(targetTimestampNs, idr);
-            }
-            // Overlap PyroWave GPU compute inset encode with VCN hardware encode.
-            if (session->insetEncoder && session->insetReadyForFrame) {
-                session->insetEncoder->TransmitInset(targetTimestampNs, session->insetOrigins);
-            }
-            for (u32 eye = 0; eye < 2; ++eye) {
+            // Run Eye 0, Eye 1, and PyroWave foveal inset concurrently: FFmpeg vaapi_encode blocks
+            // inside avcodec_send_frame (and scale_vaapi), so serializing them doubled encode time.
+            session->eye1Worker.start([this, eyeParams, targetTimestampNs, idr] {
+                session->encoders[1]->SetParams(eyeParams);
+                session->encoders[1]->PushFrame(targetTimestampNs, idr);
                 balvr::FramePacket framePacket {};
-                if (!session->encoders[eye]->GetEncoded(framePacket)) {
-                    continue;
+                if (session->encoders[1]->GetEncoded(framePacket)) {
+                    ParseFrameNals(
+                        session->encoders[1]->GetCodec(),
+                        framePacket.data,
+                        framePacket.size,
+                        targetTimestampNs,
+                        framePacket.isIDR,
+                        true,
+                        1
+                    );
                 }
-                ParseFrameNals(
-                    session->encoders[eye]->GetCodec(),
-                    framePacket.data,
-                    framePacket.size,
-                    targetTimestampNs,
-                    framePacket.isIDR,
-                    true,
-                    static_cast<int>(eye)
-                );
+            });
+            bool const runInset = session->insetEncoder && session->insetReadyForFrame;
+            if (runInset) {
+                session->insetWorker.start([this, targetTimestampNs] {
+                    session->insetEncoder->TransmitInset(targetTimestampNs, session->insetOrigins);
+                });
+            }
+
+            std::exception_ptr eye0Err;
+            try {
+                session->encoders[0]->SetParams(eyeParams);
+                session->encoders[0]->PushFrame(targetTimestampNs, idr);
+                balvr::FramePacket framePacket {};
+                if (session->encoders[0]->GetEncoded(framePacket)) {
+                    ParseFrameNals(
+                        session->encoders[0]->GetCodec(),
+                        framePacket.data,
+                        framePacket.size,
+                        targetTimestampNs,
+                        framePacket.isIDR,
+                        true,
+                        0
+                    );
+                }
+            } catch (...) {
+                eye0Err = std::current_exception();
+            }
+
+            std::exception_ptr workerErr;
+            try {
+                session->eye1Worker.wait();
+            } catch (...) {
+                if (!workerErr) {
+                    workerErr = std::current_exception();
+                }
+            }
+            if (runInset) {
+                try {
+                    session->insetWorker.wait();
+                } catch (...) {
+                    if (!workerErr) {
+                        workerErr = std::current_exception();
+                    }
+                }
+            }
+            if (eye0Err) {
+                std::rethrow_exception(eye0Err);
+            }
+            if (workerErr) {
+                std::rethrow_exception(workerErr);
             }
         } else {
             session->encoders[0]->SetParams(params);
@@ -428,14 +587,6 @@ public:
             }
         }
     }
-
-    void requestIdr() { idrScheduler.InsertIDR(); }
-
-    // True when engaging the reprojection actually warps pixels with the
-    // current pass chain. Also false while the encoder has not been built.
-    bool warpCapable() const { return session && session->warpCapableChain; }
-
-private:
     void updateColorCorrection() {
         if (!session || !session->renderer.colorCorrectionEnabled) {
             return;

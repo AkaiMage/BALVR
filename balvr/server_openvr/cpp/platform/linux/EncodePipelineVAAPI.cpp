@@ -5,6 +5,7 @@
 #include "balvr_server/bindings.h"
 #include "ffmpeg_helper.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -167,7 +168,7 @@ map_frame(AVBufferRef* hw_frames_ref, AVBufferRef* drm_device_ctx, balvr::VkFram
 }
 
 // Last target the bitrate manager delivered; see initEncoding.
-int64_t last_known_bitrate_bps = 0;
+std::atomic<int64_t> last_known_bitrate_bps { 0 };
 
 }
 
@@ -294,8 +295,9 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     // session has to reuse the last one. Per-eye streams each get half of the
     // total stream bitrate.
     auto params = GetDynamicEncoderParams();
+    int64_t const prevKnown = last_known_bitrate_bps.load(std::memory_order_relaxed);
     if (!params.updated || params.bitrate_bps <= 0) {
-        params.bitrate_bps = last_known_bitrate_bps > 0 ? last_known_bitrate_bps : 30'000'000;
+        params.bitrate_bps = prevKnown > 0 ? prevKnown : 30'000'000;
     } else if (eye_index >= 0) {
         params.bitrate_bps = std::max<uint64_t>(1, params.bitrate_bps / 2);
     }
@@ -582,7 +584,7 @@ void balvr::EncodePipelineVAAPI::SetParams(FfiDynamicEncoderParams params) {
         return;
     }
     // Survives encoder rebuilds; see the note on the variable.
-    last_known_bitrate_bps = params.bitrate_bps;
+    last_known_bitrate_bps.store(params.bitrate_bps, std::memory_order_relaxed);
     encoder_ctx->bit_rate = params.bitrate_bps;
     encoder_ctx->framerate = AVRational { int(params.framerate * 1000), 1000 };
     // 1.1x single-frame VBV (matches Windows AMF AmfVbvBufferSize) to avoid CBR QP spikes.

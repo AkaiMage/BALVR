@@ -868,18 +868,229 @@ struct EncodeParams {
     pc_composite_only: bool,
 }
 
-const PC_OVL_SHM_MAGIC: u32 = 0x424F_564C; // 'BOVL'
-const PC_OVL_SHM_HEADER_BYTES: usize = 64;
+const PC_OVL_SHM_MAGIC: u32 = 0x424F_5632; // 'BOV2' (double-buffered, 4096-byte page-aligned)
+const PC_OVL_DMABUF_MAGIC: u32 = 0x424F_5644; // 'BOVD' (zero-copy DMA-BUF header)
+const PC_OVL_SHM_HEADER_BYTES: usize = 4096;
 static PC_OVL_SLOT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct DmabufRegistry {
+    fds: Mutex<std::collections::HashMap<(u32, u32), std::os::fd::OwnedFd>>,
+}
+
+static DMABUF_REGISTRY: std::sync::OnceLock<Arc<DmabufRegistry>> = std::sync::OnceLock::new();
+
+fn start_dmabuf_registry() -> Arc<DmabufRegistry> {
+    DMABUF_REGISTRY
+        .get_or_init(|| {
+            let reg = Arc::new(DmabufRegistry {
+                fds: Mutex::new(std::collections::HashMap::new()),
+            });
+            let pid = std::process::id();
+            let sock_path = format!("/tmp/balvr_pc_dmabuf_{pid}.sock");
+            let _ = fs::remove_file(&sock_path);
+            if let Ok(listener) = std::os::unix::net::UnixListener::bind(&sock_path) {
+                let reg_srv = Arc::clone(&reg);
+                let _ = thread::Builder::new()
+                    .name("balvr-dmabuf-srv".into())
+                    .spawn(move || {
+                        use std::io::Read;
+                        use std::os::fd::AsRawFd;
+                        for stream in listener.incoming().flatten() {
+                            let mut stream = stream;
+                            let mut req = [0u8; 8];
+                            if stream.read_exact(&mut req).is_err() {
+                                continue;
+                            }
+                            let slot = u32::from_le_bytes([req[0], req[1], req[2], req[3]]);
+                            let buf_idx = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+                            let fd_opt = {
+                                let map = reg_srv.fds.lock();
+                                map.get(&(slot, buf_idx)).map(|f| f.as_raw_fd())
+                            };
+                            if let Some(send_fd) = fd_opt {
+                                unsafe {
+                                    let mut data = [b'K'];
+                                    let mut iov = libc::iovec {
+                                        iov_base: data.as_mut_ptr() as *mut c_void,
+                                        iov_len: 1,
+                                    };
+                                    let mut cmsg_buf = [0u8; 64];
+                                    let cmsg_space = libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32)
+                                        as usize;
+                                    let mut msg: libc::msghdr = std::mem::zeroed();
+                                    msg.msg_iov = &mut iov;
+                                    msg.msg_iovlen = 1;
+                                    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut c_void;
+                                    msg.msg_controllen = cmsg_space as _;
+                                    let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                                    if !cmsg.is_null() {
+                                        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                                        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                                        (*cmsg).cmsg_len =
+                                            libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as _;
+                                        std::ptr::copy_nonoverlapping(
+                                            &send_fd as *const i32 as *const u8,
+                                            libc::CMSG_DATA(cmsg),
+                                            std::mem::size_of::<i32>(),
+                                        );
+                                    }
+                                    let _ = libc::sendmsg(stream.as_raw_fd(), &msg, 0);
+                                }
+                            } else {
+                                use std::io::Write;
+                                let _ = stream.write_all(b"E");
+                            }
+                        }
+                    });
+            }
+            reg
+        })
+        .clone()
+}
+
+fn register_dmabuf_fd(slot: u32, buf_idx: u32, raw_fd: i32) -> bool {
+    let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return false;
+    }
+    use std::os::fd::FromRawFd;
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup_fd) };
+    let reg = start_dmabuf_registry();
+    reg.fds.lock().insert((slot, buf_idx), owned);
+    true
+}
+
+fn unregister_dmabuf_slot(slot: u32) {
+    if let Some(reg) = DMABUF_REGISTRY.get() {
+        reg.fds.lock().retain(|&(s, _), _| s != slot);
+    }
+}
+
+struct ShmDmabufHeader {
+    path: PathBuf,
+    slot: u32,
+    handle: u64,
+    ptr: *mut u8,
+    seq: u32,
+}
+
+unsafe impl Send for ShmDmabufHeader {}
+
+impl ShmDmabufHeader {
+    fn new(width: u32, height: u32, pixel_format: u32, modifier: u64) -> Option<Self> {
+        let slot = PC_OVL_SLOT_SEQ.fetch_add(1, Ordering::Relaxed) as u32;
+        let pid = std::process::id();
+        let handle = ((pid as u64) << 32) | (slot as u64);
+        let path = PathBuf::from(format!("/dev/shm/balvr_pc_ovl_{pid}_{slot}"));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .ok()?;
+        file.set_len(PC_OVL_SHM_HEADER_BYTES as u64).ok()?;
+        use std::os::fd::AsRawFd;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                PC_OVL_SHM_HEADER_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        let header = ptr as *mut u32;
+        unsafe {
+            std::ptr::write_bytes(ptr, 0, PC_OVL_SHM_HEADER_BYTES);
+            *header.add(0) = PC_OVL_DMABUF_MAGIC;
+            *header.add(1) = 0;
+            *header.add(2) = width;
+            *header.add(3) = height;
+            *header.add(4) = width * 4;
+            *header.add(5) = pixel_format;
+            *header.add(6) = 0; // active_buf_idx
+            *header.add(7) = 0; // offset
+            *header.add(8) = (modifier & 0xFFFF_FFFF) as u32;
+            *header.add(9) = (modifier >> 32) as u32;
+        }
+        Some(Self {
+            path,
+            slot,
+            handle,
+            ptr: ptr as *mut u8,
+            seq: 0,
+        })
+    }
+
+    fn publish(&mut self, buf_idx: u32, stride: u32, offset: u32, pixel_format: u32) {
+        unsafe {
+            let header = self.ptr as *mut std::sync::atomic::AtomicU32;
+            (*header.add(4)).store(stride, Ordering::Relaxed);
+            (*header.add(5)).store(pixel_format, Ordering::Relaxed);
+            (*header.add(6)).store(buf_idx, Ordering::Relaxed);
+            (*header.add(7)).store(offset, Ordering::Relaxed);
+            self.seq = self.seq.wrapping_add(1).max(1);
+            (*header.add(1)).store(self.seq, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for ShmDmabufHeader {
+    fn drop(&mut self) {
+        unregister_dmabuf_slot(self.slot);
+        if !self.ptr.is_null() {
+            unsafe {
+                libc::munmap(self.ptr as *mut c_void, PC_OVL_SHM_HEADER_BYTES);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn cleanup_stale_shm_overlays() {
+    let Ok(entries) = fs::read_dir("/dev/shm") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix("balvr_pc_ovl_") else {
+            continue;
+        };
+        let Some((pid_str, _)) = rest.split_once('_') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        let alive = unsafe { libc::kill(pid, 0) == 0 || *libc::__errno_location() != libc::ESRCH };
+        if !alive {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
 
 struct ShmOverlayBuffer {
     path: PathBuf,
     handle: u64,
     ptr: *mut u8,
     map_len: usize,
+    slot_stride: usize,
     width: u32,
     height: u32,
-    pixel_format: u32,
+    active_slot: u32,
     seq: u32,
 }
 
@@ -891,7 +1102,9 @@ impl ShmOverlayBuffer {
         let pid = std::process::id();
         let handle = ((pid as u64) << 32) | (slot as u64);
         let path = PathBuf::from(format!("/dev/shm/balvr_pc_ovl_{pid}_{slot}"));
-        let map_len = PC_OVL_SHM_HEADER_BYTES + (width as usize) * (height as usize) * 4;
+        let frame_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let slot_stride = (frame_bytes + 4095) & !4095;
+        let map_len = PC_OVL_SHM_HEADER_BYTES + slot_stride.checked_mul(2)?;
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -924,28 +1137,28 @@ impl ShmOverlayBuffer {
             *header.add(3) = height;
             *header.add(4) = width * 4;
             *header.add(5) = pixel_format;
+            *header.add(6) = 0; // active_slot
+            *header.add(7) = slot_stride as u32;
         }
         Some(Self {
             path,
             handle,
             ptr: ptr as *mut u8,
             map_len,
+            slot_stride,
             width,
             height,
-            pixel_format,
+            active_slot: 0,
             seq: 0,
         })
     }
 
     fn write_frame(&mut self, pixels: &[u8], stride: u32, pixel_format: u32) {
         let row_bytes = (self.width as usize) * 4;
-        let header = self.ptr as *mut std::sync::atomic::AtomicU32;
-        let seq_atomic = unsafe { &*header.add(1) };
-        self.seq = self.seq.wrapping_add(1);
-        seq_atomic.store(self.seq, Ordering::Release); // odd = writing
+        let back_slot = 1 - (self.active_slot & 1);
+        let dst_off = PC_OVL_SHM_HEADER_BYTES + (back_slot as usize) * self.slot_stride;
         unsafe {
-            *(self.ptr as *mut u32).add(5) = pixel_format;
-            let dst_base = self.ptr.add(PC_OVL_SHM_HEADER_BYTES);
+            let dst_base = self.ptr.add(dst_off);
             if stride as usize == row_bytes {
                 std::ptr::copy_nonoverlapping(
                     pixels.as_ptr(),
@@ -964,9 +1177,13 @@ impl ShmOverlayBuffer {
                     }
                 }
             }
+            let header = self.ptr as *mut std::sync::atomic::AtomicU32;
+            (*header.add(5)).store(pixel_format, Ordering::Relaxed);
+            (*header.add(6)).store(back_slot, Ordering::Relaxed);
+            self.active_slot = back_slot;
+            self.seq = self.seq.wrapping_add(1).max(1);
+            (*header.add(1)).store(self.seq, Ordering::Release);
         }
-        self.seq = self.seq.wrapping_add(1);
-        seq_atomic.store(self.seq, Ordering::Release); // even = stable
     }
 }
 
@@ -1785,6 +2002,8 @@ struct PipeWireStreamUserData {
     video_info: VideoInfoRaw,
     encoder: *mut c_void,
     shm_overlay: Option<ShmOverlayBuffer>,
+    dmabuf_overlay: Option<ShmDmabufHeader>,
+    dmabuf_fds: Vec<(i32, u32)>,
     cb_state: Box<CallbackState>,
     enc_w: u32,
     enc_h: u32,
@@ -1800,6 +2019,109 @@ impl Drop for PipeWireStreamUserData {
             self.encoder = std::ptr::null_mut();
         }
     }
+}
+
+fn build_video_format_pod_dmabuf(max_fps: u32) -> Vec<u8> {
+    let mut obj = spa::pod::object!(
+        spa::utils::SpaTypes::ObjectParamFormat,
+        spa::param::ParamType::EnumFormat,
+        spa::pod::property!(
+            spa::param::format::FormatProperties::MediaType,
+            Id,
+            MediaType::Video
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::MediaSubtype,
+            Id,
+            MediaSubtype::Raw
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::VideoFormat,
+            Choice,
+            Enum,
+            Id,
+            VideoFormat::BGRx,
+            VideoFormat::BGRx,
+            VideoFormat::BGRA,
+            VideoFormat::RGBx,
+            VideoFormat::RGBA
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::VideoSize,
+            Choice,
+            Range,
+            Rectangle,
+            Rectangle {
+                width: 1920,
+                height: 1080
+            },
+            Rectangle {
+                width: 1,
+                height: 1
+            },
+            Rectangle {
+                width: 16384,
+                height: 16384
+            }
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::VideoFramerate,
+            Choice,
+            Range,
+            Fraction,
+            Fraction {
+                num: max_fps.max(1),
+                denom: 1
+            },
+            Fraction { num: 0, denom: 1 },
+            Fraction {
+                num: 1000,
+                denom: 1
+            }
+        ),
+    );
+    // Offer DRM_FORMAT_MOD_LINEAR (0) for single-plane zero-copy VRAM DMA-BUF.
+    obj.properties.push(spa::pod::Property {
+        key: spa::param::format::FormatProperties::VideoModifier.as_raw(),
+        flags: spa::pod::PropertyFlags::MANDATORY,
+        value: Value::Choice(spa::pod::ChoiceValue::Long(spa::utils::Choice(
+            spa::utils::ChoiceFlags::empty(),
+            spa::utils::ChoiceEnum::Enum {
+                default: 0i64,
+                alternatives: vec![0i64],
+            },
+        ))),
+    });
+    PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(obj))
+        .expect("serialize spa dmabuf video format pod")
+        .0
+        .into_inner()
+}
+
+fn build_video_buffers_pod_dmabuf() -> Vec<u8> {
+    let data_types = (1i32 << spa::buffer::DataType::DmaBuf.as_raw())
+        | (1i32 << spa::buffer::DataType::MemPtr.as_raw())
+        | (1i32 << spa::buffer::DataType::MemFd.as_raw());
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
+        id: spa::param::ParamType::Buffers.as_raw(),
+        properties: vec![
+            spa::pod::Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_blocks,
+                flags: spa::pod::PropertyFlags::empty(),
+                value: Value::Int(1),
+            },
+            spa::pod::Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_dataType,
+                flags: spa::pod::PropertyFlags::empty(),
+                value: Value::Int(data_types),
+            },
+        ],
+    };
+    PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(obj))
+        .expect("serialize spa dmabuf buffers pod")
+        .0
+        .into_inner()
 }
 
 fn build_video_format_pod(max_fps: u32) -> Vec<u8> {
@@ -2039,6 +2361,8 @@ fn spawn_pipewire_capture(
                     video_info: VideoInfoRaw::default(),
                     encoder: std::ptr::null_mut(),
                     shm_overlay: None,
+                    dmabuf_overlay: None,
+                    dmabuf_fds: Vec::new(),
                     cb_state,
                     enc_w,
                     enc_h,
@@ -2070,7 +2394,15 @@ fn spawn_pipewire_capture(
                                 let size = info.size();
                                 data.video_info = info;
                                 if size.width > 0 && size.height > 0 {
-                                    let buf_pod = build_video_buffers_pod(size.width, size.height);
+                                    let is_dmabuf = data.params.pc_composite_only
+                                        && (info.flags().bits()
+                                            & spa::sys::SPA_VIDEO_FLAG_MODIFIER)
+                                            != 0;
+                                    let buf_pod = if is_dmabuf {
+                                        build_video_buffers_pod_dmabuf()
+                                    } else {
+                                        build_video_buffers_pod(size.width, size.height)
+                                    };
                                     if let Some(pod) = Pod::from_bytes(&buf_pod) {
                                         let mut params = [pod];
                                         let _ = stream.update_params(&mut params);
@@ -2109,15 +2441,32 @@ fn spawn_pipewire_capture(
                                                 VideoFormat::RGBA | VideoFormat::RGBx => 1u32,
                                                 _ => 0u32,
                                             };
-                                            data.shm_overlay =
-                                                ShmOverlayBuffer::new(size.width, size.height, px_fmt);
-                                            if let Some(buf) = &data.shm_overlay {
+                                            data.dmabuf_fds.clear();
+                                            let handle_opt = if is_dmabuf {
+                                                data.shm_overlay = None;
+                                                data.dmabuf_overlay = ShmDmabufHeader::new(
+                                                    size.width,
+                                                    size.height,
+                                                    px_fmt,
+                                                    info.modifier(),
+                                                );
+                                                data.dmabuf_overlay.as_ref().map(|b| b.handle)
+                                            } else {
+                                                data.dmabuf_overlay = None;
+                                                data.shm_overlay = ShmOverlayBuffer::new(
+                                                    size.width,
+                                                    size.height,
+                                                    px_fmt,
+                                                );
+                                                data.shm_overlay.as_ref().map(|b| b.handle)
+                                            };
+                                            if let Some(shared_handle) = handle_opt {
                                                 upsert_pc_texture(
                                                     &data.sink,
                                                     &data.catalog,
                                                     balvr_packets::overlay_ipc::PcCompositeTextureInfo {
                                                         source: data.meta.source_id,
-                                                        shared_handle: buf.handle,
+                                                        shared_handle,
                                                         width: size.width,
                                                         height: size.height,
                                                         dxgi_format: px_fmt,
@@ -2218,6 +2567,60 @@ fn spawn_pipewire_capture(
                         };
                         let offset = chunk.offset() as usize;
                         let len = chunk.size() as usize;
+
+                        if data.params.pc_composite_only
+                            && plane.type_() == spa::buffer::DataType::DmaBuf
+                        {
+                            let raw_fd = plane.as_raw().fd as i32;
+                            if raw_fd >= 0 {
+                                if data.dmabuf_overlay.is_none() {
+                                    data.shm_overlay = None;
+                                    data.dmabuf_fds.clear();
+                                    data.dmabuf_overlay = ShmDmabufHeader::new(
+                                        size.width,
+                                        size.height,
+                                        pixel_format as u32,
+                                        data.video_info.modifier(),
+                                    );
+                                    if let Some(hdr) = &data.dmabuf_overlay {
+                                        upsert_pc_texture(
+                                            &data.sink,
+                                            &data.catalog,
+                                            balvr_packets::overlay_ipc::PcCompositeTextureInfo {
+                                                source: data.meta.source_id,
+                                                shared_handle: hdr.handle,
+                                                width: size.width,
+                                                height: size.height,
+                                                dxgi_format: pixel_format as u32,
+                                            },
+                                        );
+                                    }
+                                }
+                                if let Some(hdr) = &mut data.dmabuf_overlay {
+                                    let buf_idx = if let Some(&(_, idx)) =
+                                        data.dmabuf_fds.iter().find(|&&(fd, _)| fd == raw_fd)
+                                    {
+                                        Some(idx)
+                                    } else if data.dmabuf_fds.len() < 16 {
+                                        let idx = data.dmabuf_fds.len() as u32;
+                                        if register_dmabuf_fd(hdr.slot, idx, raw_fd) {
+                                            data.dmabuf_fds.push((raw_fd, idx));
+                                            Some(idx)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(idx) = buf_idx {
+                                        hdr.publish(idx, stride, offset as u32, pixel_format as u32);
+                                        data.last_encode = Some(now);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+
                         let Some(slice) = plane.data() else {
                             return;
                         };
@@ -2311,14 +2714,23 @@ fn spawn_pipewire_capture(
                     }
                 };
 
-                let pod_bytes =
-                    build_video_format_pod(params.refresh_rate.round().max(1.0) as u32);
-                let mut pod_params = [Pod::from_bytes(&pod_bytes).expect("valid pod")];
+                let max_fps = params.refresh_rate.round().max(1.0) as u32;
+                let shm_pod_bytes = build_video_format_pod(max_fps);
+                let dmabuf_pod_bytes = if params.pc_composite_only {
+                    Some(build_video_format_pod_dmabuf(max_fps))
+                } else {
+                    None
+                };
+                let mut pod_vec: Vec<&Pod> = Vec::with_capacity(2);
+                if let Some(ref db) = dmabuf_pod_bytes {
+                    pod_vec.push(Pod::from_bytes(db).expect("valid dmabuf pod"));
+                }
+                pod_vec.push(Pod::from_bytes(&shm_pod_bytes).expect("valid pod"));
                 if let Err(e) = stream.connect(
                     Direction::Input,
                     Some(meta.node_id),
                     pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-                    &mut pod_params,
+                    &mut pod_vec,
                 ) {
                     error!(
                         "PipeWire stream connect failed for node {}: {e}",
@@ -2476,6 +2888,8 @@ pub fn run() {
 /// On-demand VR overlay sidecar (`balvr_desktop_streamer --overlay --overlay-port <port>`).
 pub fn run_overlay(port: u16) {
     balvr_server_core::init_logging(None, None);
+    cleanup_stale_shm_overlays();
+    let _ = start_dmabuf_registry();
     let stream = match TcpStream::connect(("127.0.0.1", port)) {
         Ok(s) => s,
         Err(e) => {
