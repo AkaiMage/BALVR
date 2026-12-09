@@ -76,11 +76,26 @@ pub struct SessionConfig {
     pub body_tracking_turned_on: bool,
 }
 
+pub const WIRED_CLIENT_HOSTNAME: &str = "client.wired";
+
+pub fn default_client_connections() -> HashMap<String, ClientConnectionConfig> {
+    HashMap::from([(
+        WIRED_CLIENT_HOSTNAME.to_owned(),
+        ClientConnectionConfig {
+            display_name: "Unknown".into(),
+            current_ip: None,
+            manual_ips: HashSet::new(),
+            trusted: true,
+            connection_state: ConnectionState::Disconnected,
+        },
+    )])
+}
+
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             server_version: BALVR_VERSION.clone(),
-            client_connections: HashMap::new(),
+            client_connections: default_client_connections(),
             session_settings: settings::session_settings_default(),
             restart_settings_hash: 0,
             stream_settings_hash: 0,
@@ -900,5 +915,27 @@ mod tests {
         assert_eq!(usb_audio.buffering.batch_ms, 5);
         assert_eq!(wifi_audio.buffering.average_buffering_ms, 50);
         assert_eq!(wifi_audio.buffering.batch_ms, 10);
+    }
+
+    #[test]
+    fn default_session_enables_wired_connection() {
+        let default = SessionConfig::default();
+        let wired = default
+            .client_connections
+            .get(WIRED_CLIENT_HOSTNAME)
+            .expect("wired client should be present by default");
+        assert!(wired.trusted);
+        assert_eq!(wired.connection_state, ConnectionState::Disconnected);
+
+        let mut disabled = SessionConfig::default();
+        disabled.client_connections.clear();
+        let disabled_json = json::to_value(&disabled).unwrap();
+        let mut loaded = SessionConfig::default();
+        loaded.merge_from_json(&disabled_json).unwrap();
+        assert!(
+            !loaded
+                .client_connections
+                .contains_key(WIRED_CLIENT_HOSTNAME)
+        );
     }
 }

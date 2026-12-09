@@ -143,7 +143,7 @@ pub fn clean_session() {
     if session_manager.session().server_version != *BALVR_VERSION {
         let mut session_ref = session_manager.session_mut();
         session_ref.server_version = BALVR_VERSION.clone();
-        session_ref.client_connections.clear();
+        session_ref.client_connections = balvr_session::default_client_connections();
         session_ref.session_settings.extra.open_setup_wizard = true;
         session_ref
             .session_settings
