@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let args: Vec<String> = std::env::args().collect();
         if args.iter().any(|arg| arg == "--overlay") {
@@ -13,17 +13,28 @@ fn main() {
                     eprintln!("--overlay requires --overlay-port <port>");
                     std::process::exit(1);
                 });
+            #[cfg(windows)]
             desktop::run_overlay(port);
+            #[cfg(target_os = "linux")]
+            desktop_linux::run_overlay(port);
         } else {
+            #[cfg(windows)]
             desktop::run();
+            #[cfg(target_os = "linux")]
+            desktop_linux::run();
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
-        eprintln!("The BALVR desktop streamer is implemented for Windows.");
+        eprintln!("The BALVR desktop streamer is implemented for Windows and Linux.");
         std::process::exit(1);
     }
 }
+
+#[cfg(target_os = "linux")]
+extern crate balvr_xr_runtime;
+#[cfg(target_os = "linux")]
+mod desktop_linux;
 
 #[cfg(windows)]
 mod desktop;

@@ -432,7 +432,7 @@ impl HomePage {
         let pending = self.action_state.pending_action();
         let starting = pending == Some(action);
         let stopping = active && pending == Some(StreamAction::Stop);
-        let unsupported = desktop && !cfg!(windows);
+        let unsupported = desktop && !cfg!(any(windows, target_os = "linux"));
         let state = if stopping {
             "Stopping"
         } else if active {

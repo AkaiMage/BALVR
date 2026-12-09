@@ -434,6 +434,7 @@ dependencies = [
  "getrandom 0.4.2",
  "serde",
  "serde_repr",
+ "tokio",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -977,6 +978,7 @@ dependencies = [
 name = "balvr_server_openxr"
 version = "21.0.0-dev14"
 dependencies = [
+ "ashpd",
  "balvr_common",
  "balvr_filesystem",
  "balvr_packets",
@@ -984,8 +986,14 @@ dependencies = [
  "balvr_session",
  "bindgen",
  "cc",
+ "pipewire",
+ "pkg-config",
+ "serde",
+ "serde_json",
+ "tokio",
  "walkdir",
  "windows 0.62.2",
+ "zbus",
 ]
 
 [[package]]
@@ -8073,8 +8081,10 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -10187,6 +10197,7 @@ dependencies = [
  "rustix 1.1.4",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

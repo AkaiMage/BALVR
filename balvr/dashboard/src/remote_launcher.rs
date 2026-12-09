@@ -227,16 +227,37 @@ fn pc_hostname() -> String {
         .unwrap_or_else(|_| "PC".to_owned())
 }
 
+fn is_desktop_streamer_process(proc: &sysinfo::Process) -> bool {
+    let expected = afs::exec_fname("balvr_desktop_streamer");
+    let expected_os = OsStr::new(&expected);
+    if proc.name() == expected_os {
+        return true;
+    }
+    if proc.exe().and_then(|p| p.file_name()) == Some(expected_os) {
+        return true;
+    }
+    // Linux /proc/<pid>/comm truncates process names to 15 bytes ("balvr_desktop_s").
+    #[cfg(target_os = "linux")]
+    if proc.name() == OsStr::new("balvr_desktop_s") {
+        return true;
+    }
+    false
+}
+
 pub fn is_desktop_streamer_running() -> bool {
     steamvr_launcher::process_snapshot()
-        .processes_by_name(OsStr::new(&afs::exec_fname("balvr_desktop_streamer")))
-        .count()
-        != 0
+        .processes()
+        .values()
+        .any(is_desktop_streamer_process)
 }
 
 fn stop_desktop_streamer() {
     let snapshot = steamvr_launcher::process_snapshot();
-    for proc in snapshot.processes_by_name(OsStr::new(&afs::exec_fname("balvr_desktop_streamer"))) {
+    for proc in snapshot
+        .processes()
+        .values()
+        .filter(|p| is_desktop_streamer_process(p))
+    {
         info!("Remote launcher: stopping balvr_desktop_streamer");
         proc.kill();
     }
@@ -255,9 +276,9 @@ fn current_mode(controller: &LauncherController) -> LauncherMode {
         .next()
         .is_some();
     let desktop_running = snapshot
-        .processes_by_name(OsStr::new(&afs::exec_fname("balvr_desktop_streamer")))
-        .next()
-        .is_some();
+        .processes()
+        .values()
+        .any(is_desktop_streamer_process);
 
     let mut state = controller.state.lock();
     match *state {

@@ -231,6 +231,22 @@ pub fn build_streamer(
                     .unwrap();
             }
         }
+    } else if cfg!(target_os = "linux") {
+        let _push_guard = sh.push_dir(afs::crate_dir("server_openxr"));
+        cmd!(
+            sh,
+            "cargo build --bin balvr_desktop_streamer {common_flags_ref...}"
+        )
+        .run()
+        .unwrap();
+
+        sh.copy_file(
+            artifacts_dir.join(afs::exec_fname("balvr_desktop_streamer")),
+            build_layout
+                .executables_dir
+                .join(afs::exec_fname("balvr_desktop_streamer")),
+        )
+        .unwrap();
     }
 
     // copy dependencies

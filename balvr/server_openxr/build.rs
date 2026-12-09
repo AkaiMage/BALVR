@@ -1,11 +1,17 @@
-use std::{env, path::PathBuf};
+use std::env;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 fn main() {
-    let platform = env::var("CARGO_CFG_TARGET_OS").unwrap();
-    if platform != "windows" {
-        return;
-    }
+    #[cfg(target_os = "linux")]
+    build_linux();
 
+    #[cfg(windows)]
+    build_windows();
+}
+
+#[cfg(windows)]
+fn build_windows() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let openvr_cpp = balvr_filesystem::crate_dir("server_openvr").join("cpp");
 
@@ -132,6 +138,7 @@ fn main() {
     }
 }
 
+#[cfg(windows)]
 fn windows_sdk_cppwinrt() -> PathBuf {
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
     println!("cargo:rerun-if-env-changed=ProgramFiles(x86)");
@@ -167,6 +174,7 @@ fn windows_sdk_cppwinrt() -> PathBuf {
         .expect("Windows SDK C++/WinRT headers are missing")
 }
 
+#[cfg(windows)]
 fn encoder_source(path: &std::path::Path) -> bool {
     let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
     if ext != "cpp" && ext != "c" {
@@ -195,3 +203,43 @@ fn encoder_source(path: &std::path::Path) -> bool {
     ];
     !SKIP.iter().any(|needle| text.contains(needle))
 }
+
+#[cfg(target_os = "linux")]
+fn build_linux() {
+    let ffmpeg_dir = balvr_filesystem::deps_dir().join("linux/ffmpeg/balvr_build");
+    let ffmpeg_include = ffmpeg_dir.join("include");
+    let ffmpeg_lib = ffmpeg_dir.join("lib");
+    let ffmpeg_pkg = ffmpeg_lib.join("pkgconfig");
+
+    println!("cargo:rerun-if-changed=cpp/desktop_encode_linux.cpp");
+    println!("cargo:rerun-if-changed=cpp/desktop_encode_linux.h");
+    println!("cargo:rerun-if-changed=cpp/kde_screencast.cpp");
+    println!("cargo:rerun-if-changed=cpp/kde_screencast.h");
+
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .std("c++17")
+        .file("cpp/desktop_encode_linux.cpp")
+        .file("cpp/kde_screencast.cpp")
+        .include(&ffmpeg_include)
+        .flag_if_supported("-fdiagnostics-color=always");
+    build.compile("balvr_desktop_encode_linux");
+
+    println!("cargo:rustc-link-search=native={}", ffmpeg_lib.display());
+    println!("cargo:rustc-link-lib=wayland-client");
+    let pkg_path = ffmpeg_pkg.to_string_lossy().to_string();
+    unsafe {
+        env::set_var(
+            "PKG_CONFIG_PATH",
+            env::var("PKG_CONFIG_PATH").map_or(pkg_path.clone(), |old| format!("{pkg_path}:{old}")),
+        );
+    }
+    let pkg = pkg_config::Config::new().statik(true).to_owned();
+    for lib in ["libavcodec", "libavutil"] {
+        pkg.probe(lib).unwrap();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_linux() {}
