@@ -355,6 +355,10 @@ private:
         shifts.right[0] = centers[1][0];
         shifts.right[1] = centers[1][1];
 
+        if (session->encoder) {
+            session->encoder->UpdateEyeCenterRoi(centers);
+        }
+
         ReportEncoderFoveationCenters(
             targetTimestampNs, shifts.left[0], shifts.left[1], shifts.right[0], shifts.right[1]
         );

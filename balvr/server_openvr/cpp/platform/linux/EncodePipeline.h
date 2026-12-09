@@ -38,6 +38,7 @@ public:
     virtual int GetCodec();
 
     virtual void SetParams(FfiDynamicEncoderParams params);
+    virtual void UpdateEyeCenterRoi(const float shifts[2][2]) { (void)shifts; }
     static std::unique_ptr<EncodePipeline> Create(
         balvr::VkContext& vk_ctx,
         std::string devicePath,

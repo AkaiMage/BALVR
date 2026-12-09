@@ -37,12 +37,18 @@ constexpr uint32_t GpuWaitDisarmThreshold = 30;
 // free.
 constexpr int64_t GpuWaitPollCapFrames = 2;
 
-// Guard sleep before render, ms. The compositor's own scene writes carry only
+// Minimum age before render, ms. The compositor's own scene writes carry only
 // detached pre-signaled placeholder fences, so the GPU-side fence wait cannot
-// see them; this bounds how fresh such a write can be when the read starts.
-// Runs on the worker, so it costs pipeline depth, not compositor-thread
-// budget.
-constexpr int GuardSleepMs = 4;
+// see them; this bounds how fresh such a write can be when the read starts
+// without stacking a flat sleep on top of fence polling and dragging 90 Hz
+// below frame rate.
+constexpr int GuardMinAgeMs = 2;
+
+// Rotational warp deadband (~0.5 deg: sin^2(0.25 deg) ~= 1.90e-5). Below this
+// angle, skip PC-side rotational warping so the 1:1 foveal center is sampled
+// without sub-pixel bilinear softening; the headset's OpenXR ATW still
+// reprojects from the original render pose cleanly.
+constexpr double WarpDeadbandSinHalfSq = 1.90e-5;
 
 // The negotiated refresh rate expressed as a frame period.
 static std::chrono::nanoseconds frameInterval() {
@@ -121,6 +127,12 @@ static bool BuildWarpParams(
     vr::HmdQuaternion_t qLatest
         = { latestOrientation.w, latestOrientation.x, latestOrientation.y, latestOrientation.z };
     vr::HmdQuaternion_t qDelta = vrmath::quaternionConjugate(renderOrientation) * qLatest;
+
+    const double sinHalfSq
+        = qDelta.x * qDelta.x + qDelta.y * qDelta.y + qDelta.z * qDelta.z;
+    if (sinHalfSq < WarpDeadbandSinHalfSq) {
+        return false;
+    }
 
     vr::HmdMatrix34_t rot;
     HmdMatrix_QuatToMat(qDelta.w, qDelta.x, qDelta.y, qDelta.z, &rot);
@@ -256,8 +268,12 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
             }
         }
 
-        if (GuardSleepMs > 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(GuardSleepMs));
+        if (GuardMinAgeMs > 0) {
+            auto const minReadyAt = job.enqueueTime + std::chrono::milliseconds(GuardMinAgeMs);
+            auto const now = std::chrono::steady_clock::now();
+            if (now < minReadyAt) {
+                std::this_thread::sleep_until(minReadyAt);
+            }
         }
 
         try {
@@ -380,7 +396,9 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
             pSwapTextureSetDesc->nHeight,
             true,
             false,
-            true,
+            // No compute access: sRGB formats cannot be storage images, and
+            // with it SteamVR's own scene arrives as linear values.
+            false,
             1,
             1,
             creationFlags,

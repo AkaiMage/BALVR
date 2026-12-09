@@ -4,18 +4,98 @@
 #include "balvr_server/Logger.h"
 #include "balvr_server/bindings.h"
 #include "ffmpeg_helper.h"
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
+#include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 }
 
 namespace {
+
+// Post-warp 1:1 foveal center size and midpoint along one axis (matches CenterRoiMap.cpp).
+float roiCenterFraction(float center, float edge) {
+    center = std::clamp(center, 0.05f, 1.0f);
+    if (edge < 1.01f) {
+        return center;
+    }
+    float scale = center + (1.0f - center) / edge;
+    if (scale < 0.05f) {
+        return center;
+    }
+    return std::clamp(center / scale, 0.05f, 1.0f);
+}
+
+float roiWarpedCenterMid(float center, float edge, float shift) {
+    if (center <= 0.0f || center >= 1.0f) {
+        return 0.5f;
+    }
+    if (edge < 1.01f) {
+        return 0.5f + 0.5f * (1.0f - center) * shift;
+    }
+    float c0 = (1.0f - center) * 0.5f;
+    float c2 = (edge - 1.0f) * center + 1.0f;
+    float lo = c0 * (shift + 1.0f) / c2;
+    float hi = c0 * (shift - 1.0f) / c2 + 1.0f;
+    return (lo + hi) * 0.5f;
+}
+
+AVRegionOfInterest makeEyeRoiRect(
+    int eyeIndex,
+    int frameWidth,
+    int frameHeight,
+    const float viewRatio[2],
+    float midX,
+    float midY,
+    float halfW,
+    float halfH,
+    AVRational qoffset
+) {
+    const int eyeW = frameWidth / 2;
+    const float ratioX = viewRatio[0] > 0.05f ? viewRatio[0] : 1.0f;
+    const float ratioY = viewRatio[1] > 0.05f ? viewRatio[1] : 1.0f;
+
+    float vLeft = std::clamp(midX - halfW, 0.0f, 1.0f) * ratioX;
+    float vRight = std::clamp(midX + halfW, 0.0f, 1.0f) * ratioX;
+    float vTop = std::clamp(midY - halfH, 0.0f, 1.0f) * ratioY;
+    float vBottom = std::clamp(midY + halfH, 0.0f, 1.0f) * ratioY;
+
+    // Right eye is horizontally mirrored in the side-by-side foveated texture (matches ffr.comp).
+    if (eyeIndex == 1) {
+        float mLeft = 1.0f - vRight;
+        float mRight = 1.0f - vLeft;
+        vLeft = mLeft;
+        vRight = mRight;
+    }
+
+    const int xBase = eyeIndex * eyeW;
+    int left = xBase + static_cast<int>(std::floor(vLeft * eyeW));
+    int right = xBase + static_cast<int>(std::ceil(vRight * eyeW));
+    int top = static_cast<int>(std::floor(vTop * frameHeight));
+    int bottom = static_cast<int>(std::ceil(vBottom * frameHeight));
+
+    left = std::clamp(left, xBase, xBase + eyeW - 1);
+    right = std::clamp(right, left + 1, xBase + eyeW);
+    top = std::clamp(top, 0, frameHeight - 1);
+    bottom = std::clamp(bottom, top + 1, frameHeight);
+
+    AVRegionOfInterest roi {};
+    roi.self_size = sizeof(AVRegionOfInterest);
+    roi.top = top;
+    roi.bottom = bottom;
+    roi.left = left;
+    roi.right = right;
+    roi.qoffset = qoffset;
+    return roi;
+}
 
 using balvr::Vendor;
 
@@ -167,6 +247,9 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
         encoder_ctx->profile = Settings_Instance()->m_use10bitEncoder ? AV_PROFILE_HEVC_MAIN_10
                                                                       : AV_PROFILE_HEVC_MAIN;
         encoder_ctx->gop_size = INT16_MAX;
+        if (settings->m_decoderMaxLevel == 0 || settings->m_decoderHighTier) {
+            av_opt_set(encoder_ctx->priv_data, "tier", "high", 0);
+        }
         break;
     case BALVR_CODEC_AV1:
         encoder_ctx->profile = AV_PROFILE_AV1_MAIN;
@@ -210,6 +293,7 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     SetParams(params);
 
     vlVaQualityBits quality = {};
+    quality.valid_setting = 1;
     quality.vbaq_mode
         = Settings_Instance()
               ->m_enableVbaq; // No noticable performance difference and should improve subjective
@@ -344,6 +428,12 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     }
 
     err = avcodec_open2(encoder_ctx, codec, NULL);
+    if (err < 0 && codec_id == BALVR_CODEC_HEVC
+        && (settings->m_decoderMaxLevel == 0 || settings->m_decoderHighTier)) {
+        Warn("VAAPI HEVC High Tier open failed (%d); falling back to Main Tier\n", err);
+        av_opt_set(encoder_ctx->priv_data, "tier", "main", 0);
+        err = avcodec_open2(encoder_ctx, codec, NULL);
+    }
     if (err < 0) {
         throw balvr::AvException("Cannot open video encoder codec:", err);
     }
@@ -357,6 +447,11 @@ balvr::EncodePipelineVAAPI::~EncodePipelineVAAPI() {
     av_frame_free(&encoder_frame);
     av_buffer_unref(&hw_ctx);
     av_buffer_unref(&drm_ctx);
+}
+
+void balvr::EncodePipelineVAAPI::UpdateEyeCenterRoi(const float shifts[2][2]) {
+    std::memcpy(roi_center_shifts, shifts, sizeof(roi_center_shifts));
+    has_roi_shifts = true;
 }
 
 void balvr::EncodePipelineVAAPI::PushFrame(uint64_t targetTimestampNs, bool idr) {
@@ -373,6 +468,54 @@ void balvr::EncodePipelineVAAPI::PushFrame(uint64_t targetTimestampNs, bool idr)
     err = av_buffersink_get_frame(filter_out, encoder_frame);
     if (err != 0) {
         throw balvr::AvException("av_buffersink_get_frame failed", err);
+    }
+
+    const auto* settings = Settings_Instance();
+    if (settings->m_enableFoveatedEncoding && settings->m_amf.centerBitratePriority
+        && encoder_ctx->width >= 2 && encoder_ctx->height >= 2) {
+        const auto& fov = settings->m_foveatedEncoding;
+        const float (*shifts)[2] = has_roi_shifts ? roi_center_shifts : fov.centerShifts;
+        const float fracX = roiCenterFraction(fov.centerSize[0], fov.edgeRatio[0]);
+        const float fracY = roiCenterFraction(fov.centerSize[1], fov.edgeRatio[1]);
+        const float coreHalfX = fracX * 0.5f;
+        const float coreHalfY = fracY * 0.5f;
+        const float ringHalfX = std::min(fracX, 1.0f);
+        const float ringHalfY = std::min(fracY, 1.0f);
+
+        // Overlapping ROIs: FFmpeg vaapi_encode gives priority to earlier entries, so list the
+        // two 1:1 foveal cores (-6 QP) first, followed by the two transition rings (-2 QP).
+        AVFrameSideData* sd = av_frame_new_side_data(
+            encoder_frame, AV_FRAME_DATA_REGIONS_OF_INTEREST, 4 * sizeof(AVRegionOfInterest)
+        );
+        if (sd) {
+            auto* rois = reinterpret_cast<AVRegionOfInterest*>(sd->data);
+            for (int eye = 0; eye < 2; ++eye) {
+                const float midX = roiWarpedCenterMid(fov.centerSize[0], fov.edgeRatio[0], shifts[eye][0]);
+                const float midY = roiWarpedCenterMid(fov.centerSize[1], fov.edgeRatio[1], shifts[eye][1]);
+                rois[eye] = makeEyeRoiRect(
+                    eye,
+                    encoder_ctx->width,
+                    encoder_ctx->height,
+                    fov.viewRatio,
+                    midX,
+                    midY,
+                    coreHalfX,
+                    coreHalfY,
+                    AVRational { -6, 51 }
+                );
+                rois[2 + eye] = makeEyeRoiRect(
+                    eye,
+                    encoder_ctx->width,
+                    encoder_ctx->height,
+                    fov.viewRatio,
+                    midX,
+                    midY,
+                    ringHalfX,
+                    ringHalfY,
+                    AVRational { -2, 51 }
+                );
+            }
+        }
     }
 
     encoder_frame->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
@@ -392,7 +535,9 @@ void balvr::EncodePipelineVAAPI::SetParams(FfiDynamicEncoderParams params) {
     last_known_bitrate_bps = params.bitrate_bps;
     encoder_ctx->bit_rate = params.bitrate_bps;
     encoder_ctx->framerate = AVRational { int(params.framerate * 1000), 1000 };
-    encoder_ctx->rc_buffer_size = encoder_ctx->bit_rate / params.framerate;
+    // 1.1x single-frame VBV (matches Windows AMF AmfVbvBufferSize) to avoid CBR QP spikes.
+    encoder_ctx->rc_buffer_size
+        = static_cast<int64_t>(encoder_ctx->bit_rate / params.framerate * 1.1);
     encoder_ctx->rc_max_rate = encoder_ctx->bit_rate;
     encoder_ctx->rc_initial_buffer_occupancy = encoder_ctx->rc_buffer_size;
 

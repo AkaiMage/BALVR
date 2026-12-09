@@ -35,6 +35,7 @@ public:
     // with dumped videos?)
     void PushFrame(uint64_t targetTimestampNs, bool idr) override;
     void SetParams(FfiDynamicEncoderParams params) override;
+    void UpdateEyeCenterRoi(const float shifts[2][2]) override;
 
 private:
     AVBufferRef* hw_ctx = nullptr;
@@ -44,6 +45,8 @@ private:
     AVFilterGraph* filter_graph = nullptr;
     AVFilterContext* filter_in = nullptr;
     AVFilterContext* filter_out = nullptr;
+    float roi_center_shifts[2][2] = {};
+    bool has_roi_shifts = false;
 
     union vlVaQualityBits {
         unsigned int quality;
