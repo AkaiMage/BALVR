@@ -1176,7 +1176,13 @@ pub fn entry_point() {
                                     }
                                 }
                             }
+                            xr::SessionState::FOCUSED => {
+                                #[cfg(target_os = "android")]
+                                pico_color::set_activity_resumed(true);
+                            }
                             xr::SessionState::STOPPING => {
+                                #[cfg(target_os = "android")]
+                                pico_color::set_activity_resumed(false);
                                 // Keep the network stream and decoders alive across short pauses
                                 // (e.g. double-tap system passthrough) so returning to READY
                                 // resumes on the next vsync without reconnecting. If the headset
@@ -1191,6 +1197,8 @@ pub fn entry_point() {
                                 );
                             }
                             xr::SessionState::EXITING => {
+                                #[cfg(target_os = "android")]
+                                pico_color::set_activity_resumed(false);
                                 info!("OpenXR session is exiting");
                                 stop_xr_session(
                                     &xr_session,
@@ -1202,6 +1210,8 @@ pub fn entry_point() {
                                 break 'render_loop;
                             }
                             xr::SessionState::LOSS_PENDING => {
+                                #[cfg(target_os = "android")]
+                                pico_color::set_activity_resumed(false);
                                 info!("OpenXR session lost; the instance will be recreated");
                                 stop_xr_session(
                                     &xr_session,
@@ -2289,7 +2299,6 @@ fn android_main(app: android_activity::AndroidApp) {
     let mut capture_button = CaptureButton::new();
     let mut logged_capture_key = false;
     let mut capture_key_claimed = set_pico_capture_key_blocked(true);
-    pico_color::set_activity_resumed(true);
 
     let mut should_quit = false;
     while !should_quit {
@@ -2305,7 +2314,6 @@ fn android_main(app: android_activity::AndroidApp) {
             }
             PollEvent::Main(MainEvent::Resume { .. }) | PollEvent::Main(MainEvent::Start) => {
                 ACTIVITY_RESUMED.store(true, Ordering::Relaxed);
-                pico_color::set_activity_resumed(true);
                 if !capture_key_claimed {
                     capture_key_claimed = set_pico_capture_key_blocked(true);
                 }

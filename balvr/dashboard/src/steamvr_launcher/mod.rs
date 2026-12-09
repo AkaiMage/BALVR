@@ -268,9 +268,8 @@ impl Launcher {
                 if let Err(e) = spawn_and_reap(&mut Command::new(&start_script)) {
                     error!("Failed to run VR server start script: {e}");
                 }
-            } else if let Ok(steamvr_bin_dir) =
-                balvr_server_io::steamvr_root_dir().map(|root| root.join("bin"))
-            {
+            } else if let Ok(steamvr_root_dir) = balvr_server_io::steamvr_root_dir() {
+                let steamvr_bin_dir = steamvr_root_dir.join("bin");
                 let steamvr_path = if cfg!(windows) {
                     steamvr_bin_dir.join("win64").join("vrstartup.exe")
                 } else {
@@ -279,7 +278,11 @@ impl Launcher {
 
                 debug!("Launching SteamVR from path: {}", steamvr_path.display());
 
-                if let Err(e) = spawn_and_reap(&mut Command::new(&steamvr_path)) {
+                let mut cmd = Command::new(&steamvr_path);
+                #[cfg(target_os = "linux")]
+                linux_steamvr::configure_vrmonitor_env(&mut cmd, &steamvr_root_dir);
+
+                if let Err(e) = spawn_and_reap(&mut cmd) {
                     error!(
                         "Failed to run SteamVR from automatically detected path {} with error: {e}",
                         steamvr_path.display()

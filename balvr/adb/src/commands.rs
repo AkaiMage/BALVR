@@ -7,9 +7,10 @@ use std::{
     collections::HashSet,
     io::{Cursor, Read},
     net::Ipv4Addr,
-    process::Command,
+    process::{Command, Output, Stdio},
     str::FromStr,
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 use zip::ZipArchive;
 
@@ -33,6 +34,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for reading a download body. Multi-megabyte files must not hit the short request
 /// timeout on slow links, but a stalled transfer still has to end eventually.
 const DOWNLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Default bound for fast `adb` queries/shell commands so a sleeping headset or stalled USB pipe
+/// cannot wedge USB preparation indefinitely.
+const ADB_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longer bound for installing/uninstalling APKs over USB.
+const ADB_INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+const ADB_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 fn get_command(adb_path: &str, args: &[&str]) -> Command {
     let mut command = Command::new(adb_path);
@@ -42,6 +49,69 @@ fn get_command(adb_path: &str, args: &[&str]) -> Command {
     command.creation_flags(0x08000000); // CREATE_NO_WINDOW
 
     command
+}
+
+fn run_command_with_timeout(mut command: Command, timeout: Duration) -> Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(anyhow!(
+                "USB headset did not respond within {}s (wake the headset or reconnect the cable)",
+                timeout.as_secs()
+            ));
+        }
+        thread::sleep((deadline - now).min(ADB_POLL_INTERVAL));
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_adb(adb_path: &str, args: &[&str], timeout: Duration) -> Result<Output> {
+    run_command_with_timeout(get_command(adb_path, args), timeout)
 }
 
 pub fn download(url: &str, progress_callback: impl Fn(usize, Option<usize>)) -> Result<Vec<u8>> {
@@ -82,11 +152,11 @@ pub fn get_process_id(
     device_serial: &str,
     process_name: &str,
 ) -> Result<Option<usize>> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &["-s", device_serial, "shell", "pidof", process_name],
+        ADB_COMMAND_TIMEOUT,
     )
-    .output()
     .context(format!("Failed to get ID of process {process_name}"))?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if !output.status.success() && output.status.code() != Some(1) {
@@ -110,7 +180,7 @@ pub fn is_activity_resumed(
     device_serial: &str,
     activity_name: &str,
 ) -> Result<bool> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &[
             "-s",
@@ -120,8 +190,8 @@ pub fn is_activity_resumed(
             "activity",
             activity_name,
         ],
+        ADB_COMMAND_TIMEOUT,
     )
-    .output()
     .context(format!("Failed to get state of activity {activity_name}"))?;
     if !output.status.success() {
         return Err(anyhow!(
@@ -197,7 +267,7 @@ fn get_platform_tools_url() -> String {
 // Applications
 
 pub fn start_application(adb_path: &str, device_serial: &str, application_id: &str) -> Result<()> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &[
             "-s",
@@ -208,8 +278,8 @@ pub fn start_application(adb_path: &str, device_serial: &str, application_id: &s
             application_id,
             "1",
         ],
+        ADB_COMMAND_TIMEOUT,
     )
-    .output()
     .context(format!("Failed to start {application_id}"))?;
     if !output.status.success() {
         return Err(anyhow!(
@@ -226,11 +296,11 @@ pub fn start_application(adb_path: &str, device_serial: &str, application_id: &s
 // Devices
 
 pub fn wifi_ipv4(adb_path: &str, device_serial: &str) -> Result<Option<Ipv4Addr>> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &["-s", device_serial, "shell", "ip", "-4", "addr"],
+        ADB_COMMAND_TIMEOUT,
     )
-    .output()
     .context("Failed to read the headset Wi-Fi address")?;
     if !output.status.success() {
         return Err(anyhow!(
@@ -244,8 +314,7 @@ pub fn wifi_ipv4(adb_path: &str, device_serial: &str) -> Result<Option<Ipv4Addr>
 }
 
 pub fn list_devices(adb_path: &str) -> Result<Vec<Device>> {
-    let output = get_command(adb_path, &["devices", "-l"])
-        .output()
+    let output = run_adb(adb_path, &["devices", "-l"], ADB_COMMAND_TIMEOUT)
         .context("Failed to list ADB devices")?;
     if !output.status.success() {
         return Err(anyhow!(
@@ -269,11 +338,11 @@ pub fn list_devices(adb_path: &str) -> Result<Vec<Device>> {
 /// Installs or replaces `apk_path`. `-d` lets a build with a lower version code replace the
 /// installed one.
 pub fn install_package(adb_path: &str, device_serial: &str, apk_path: &str) -> Result<()> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &["-s", device_serial, "install", "-r", "-d", apk_path],
+        ADB_INSTALL_TIMEOUT,
     )
-    .output()
     .with_context(|| format!("Failed to install {apk_path}"))?;
     if !output.status.success() {
         return Err(anyhow!(
@@ -292,11 +361,11 @@ pub fn installed_apk_path(
     device_serial: &str,
     application_id: &str,
 ) -> Result<Option<String>> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &["-s", device_serial, "shell", "pm", "path", application_id],
+        ADB_COMMAND_TIMEOUT,
     )
-    .output()
     .with_context(|| format!("Failed to find the APK of {application_id}"))?;
     // `pm path` exits with 1 and prints nothing when the package is missing. Anything else that
     // fails (device offline, adb error) is an error, not "not installed".
@@ -324,9 +393,12 @@ pub fn installed_apk_path(
 
 /// Lowercase hex SHA-256 of a file on the device.
 pub fn file_sha256(adb_path: &str, device_serial: &str, path: &str) -> Result<String> {
-    let output = get_command(adb_path, &["-s", device_serial, "shell", "sha256sum", path])
-        .output()
-        .with_context(|| format!("Failed to hash {path} on the headset"))?;
+    let output = run_adb(
+        adb_path,
+        &["-s", device_serial, "shell", "sha256sum", path],
+        ADB_COMMAND_TIMEOUT,
+    )
+    .with_context(|| format!("Failed to hash {path} on the headset"))?;
     if !output.status.success() {
         return Err(anyhow!(
             "sha256sum {path} failed on the headset: {}",
@@ -356,11 +428,11 @@ pub fn is_package_installed(
 }
 
 pub fn uninstall_package(adb_path: &str, device_serial: &str, application_id: &str) -> Result<()> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &["-s", device_serial, "uninstall", application_id],
+        ADB_INSTALL_TIMEOUT,
     )
-    .output()
     .context(format!("Failed to uninstall {application_id}"))?;
     if !output.status.success() {
         return Err(anyhow!(
@@ -374,9 +446,12 @@ pub fn uninstall_package(adb_path: &str, device_serial: &str, application_id: &s
 }
 
 pub fn device_property(adb_path: &str, device_serial: &str, name: &str) -> Result<String> {
-    let output = get_command(adb_path, &["-s", device_serial, "shell", "getprop", name])
-        .output()
-        .with_context(|| format!("Failed to read {name}"))?;
+    let output = run_adb(
+        adb_path,
+        &["-s", device_serial, "shell", "getprop", name],
+        ADB_COMMAND_TIMEOUT,
+    )
+    .with_context(|| format!("Failed to read {name}"))?;
     if !output.status.success() {
         return Err(anyhow!(
             "getprop {name} failed: {}",
@@ -394,7 +469,7 @@ pub fn get_setting(
     namespace: &str,
     key: &str,
 ) -> Result<String> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &[
             "-s",
@@ -405,8 +480,8 @@ pub fn get_setting(
             namespace,
             key,
         ],
+        ADB_COMMAND_TIMEOUT,
     )
-    .output()
     .with_context(|| format!("Failed to read setting {namespace}/{key}"))?;
     if !output.status.success() {
         return Err(anyhow!(
@@ -424,7 +499,7 @@ pub fn put_setting(
     key: &str,
     value: &str,
 ) -> Result<()> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &[
             "-s",
@@ -436,8 +511,8 @@ pub fn put_setting(
             key,
             value,
         ],
+        ADB_COMMAND_TIMEOUT,
     )
-    .output()
     .with_context(|| format!("Failed to write setting {namespace}/{key}"))?;
     if !output.status.success() {
         return Err(anyhow!(
@@ -454,7 +529,7 @@ pub fn grant_permission(
     application_id: &str,
     permission: &str,
 ) -> Result<()> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &[
             "-s",
@@ -465,8 +540,8 @@ pub fn grant_permission(
             application_id,
             permission,
         ],
+        ADB_COMMAND_TIMEOUT,
     )
-    .output()
     .with_context(|| format!("Failed to grant {permission} to {application_id}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -497,11 +572,11 @@ pub fn grant_pico_capture_permission(
 }
 
 pub fn list_installed_packages(adb_path: &str, device_serial: &str) -> Result<HashSet<String>> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &["-s", device_serial, "shell", "pm", "list", "package"],
+        ADB_COMMAND_TIMEOUT,
     )
-    .output()
     .context("Failed to list installed packages")?;
     if !output.status.success() {
         return Err(anyhow!(
@@ -537,11 +612,11 @@ pub fn get_adb_path(layout: &afs::Layout) -> Option<String> {
 
 pub fn reverse_port(adb_path: &str, device_serial: &str, port: u16) -> Result<()> {
     let port_spec = format!("tcp:{port}");
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &["-s", device_serial, "reverse", &port_spec, &port_spec],
+        ADB_COMMAND_TIMEOUT,
     )
-    .output()
     .context(format!("Failed to reverse-forward port {port}"))?;
     if !output.status.success() {
         return Err(anyhow!(
@@ -556,11 +631,11 @@ pub fn reverse_port(adb_path: &str, device_serial: &str, port: u16) -> Result<()
 ////////
 // Utility
 pub fn get_uptime(adb_path: &str, device_serial: &str) -> Result<Duration> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &["-s", device_serial, "shell", "cat", "/proc/uptime"],
+        ADB_COMMAND_TIMEOUT,
     )
-    .output()
     .context("Failed to get system uptime")?;
     if !output.status.success() {
         return Err(anyhow!(
@@ -585,11 +660,14 @@ pub fn get_uptime(adb_path: &str, device_serial: &str) -> Result<Duration> {
 // Port forwarding
 
 pub fn list_forwarded_ports(adb_path: &str, device_serial: &str) -> Result<Vec<ForwardedPorts>> {
-    let output = get_command(adb_path, &["-s", device_serial, "forward", "--list"])
-        .output()
-        .context(format!(
-            "Failed to list forwarded ports of device {device_serial:?}"
-        ))?;
+    let output = run_adb(
+        adb_path,
+        &["-s", device_serial, "forward", "--list"],
+        ADB_COMMAND_TIMEOUT,
+    )
+    .context(format!(
+        "Failed to list forwarded ports of device {device_serial:?}"
+    ))?;
     if !output.status.success() {
         return Err(anyhow!(
             "adb forward --list failed: {}",
@@ -606,7 +684,7 @@ pub fn list_forwarded_ports(adb_path: &str, device_serial: &str) -> Result<Vec<F
 }
 
 pub fn forward_port(adb_path: &str, device_serial: &str, port: u16) -> Result<()> {
-    let output = get_command(
+    let output = run_adb(
         adb_path,
         &[
             "-s",
@@ -615,8 +693,8 @@ pub fn forward_port(adb_path: &str, device_serial: &str, port: u16) -> Result<()
             &format!("tcp:{port}"),
             &format!("tcp:{port}"),
         ],
+        ADB_COMMAND_TIMEOUT,
     )
-    .output()
     .context(format!(
         "Failed to forward port {port:?} of device {device_serial:?}"
     ))?;
@@ -628,4 +706,36 @@ pub fn forward_port(adb_path: &str, device_serial: &str, port: u16) -> Result<()
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_timeout_kills_stalled_subprocess() {
+        let cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 10 127.0.0.1 >nul"]);
+            #[cfg(windows)]
+            c.creation_flags(0x08000000);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("10");
+            c
+        };
+
+        let started = Instant::now();
+        let err = run_command_with_timeout(cmd, Duration::from_millis(150)).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timed-out subprocess took too long to terminate: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().contains("did not respond"),
+            "unexpected timeout error: {err:#}"
+        );
+    }
 }

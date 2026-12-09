@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::Path;
+use std::os::unix::fs as unix_fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use balvr_common::{
@@ -7,6 +8,61 @@ use balvr_common::{
     debug, error, info, warn,
 };
 use sysinfo::Process;
+
+/// SteamVR's `vrmonitor` ships Qt5 `libQt5Network.so.5`, which `dlopen`s `libssl.so.1.0.0` and
+/// falls back to `libssl.so`. On distros with OpenSSL 3/4 (e.g. Fedora/Bazzite), that fallback
+/// loads an incompatible OpenSSL and segfaults `vrmonitor` on startup when launched directly
+/// outside the Steam Runtime. Expose only Steam's `libssl.so.1.0.0` and `libcrypto.so.1.0.0`
+/// via an isolated symlink directory so `vrmonitor` loads OpenSSL 1.0 without shadowing any
+/// other host libraries.
+pub fn configure_vrmonitor_env(command: &mut Command, steamvr_root_dir: &Path) {
+    const SSL_LIBS: [&str; 2] = ["libssl.so.1.0.0", "libcrypto.so.1.0.0"];
+
+    let mut candidates = Vec::new();
+    if let Some(common_dir) = steamvr_root_dir.parent() {
+        candidates.push(common_dir.join("LegacySteamRuntime/steam-runtime/lib/x86_64-linux-gnu"));
+    }
+    if let Some(steam_dir) = steamvr_root_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        candidates.push(steam_dir.join("ubuntu12_32/steam-runtime/lib/x86_64-linux-gnu"));
+    }
+
+    let Some(runtime_lib_dir) = candidates
+        .into_iter()
+        .find(|dir| SSL_LIBS.iter().all(|lib| dir.join(lib).is_file()))
+    else {
+        return;
+    };
+
+    let shim_dir: PathBuf = std::env::temp_dir().join("balvr-vrmonitor-ssl10");
+    if let Err(e) = fs::create_dir_all(&shim_dir) {
+        warn!("Could not create vrmonitor OpenSSL shim dir: {e}");
+        return;
+    }
+
+    for lib in SSL_LIBS {
+        let link = shim_dir.join(lib);
+        let target = runtime_lib_dir.join(lib);
+        if fs::read_link(&link).ok().as_deref() != Some(target.as_path()) {
+            let _ = fs::remove_file(&link);
+            if let Err(e) = unix_fs::symlink(&target, &link) {
+                warn!("Could not link {lib} for vrmonitor: {e}");
+                return;
+            }
+        }
+    }
+
+    let mut paths = vec![shim_dir];
+    if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        command.env("LD_LIBRARY_PATH", joined);
+    }
+}
 
 pub fn launch_steamvr_with_steam() {
     if let Err(e) = super::spawn_and_reap(Command::new("steam").args(["steam://rungameid/250820"]))
