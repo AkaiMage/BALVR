@@ -103,6 +103,73 @@ unsafe extern "C" {
         timeout_ms: i32,
     ) -> *mut c_void;
     fn balvr_kde_window_stream_destroy(stream: *mut c_void);
+
+    fn balvr_wl_capture_create() -> *mut c_void;
+    fn balvr_wl_capture_destroy(cap: *mut c_void);
+    fn balvr_wl_capture_mode(cap: *const c_void) -> i32;
+    fn balvr_wl_capture_list_toplevels(
+        cap: *mut c_void,
+        out: *mut WlToplevelInfo,
+        max_count: usize,
+    ) -> usize;
+    fn balvr_wl_capture_start_window(
+        cap: *mut c_void,
+        window_key: *const std::ffi::c_char,
+        max_fps: u32,
+        cb: WlFrameCallback,
+        userdata: *mut c_void,
+    ) -> *mut c_void;
+    fn balvr_wl_capture_stop_window(stream: *mut c_void);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WlToplevelInfo {
+    identifier: [std::ffi::c_char; 256],
+    title: [std::ffi::c_char; 256],
+    app_id: [std::ffi::c_char; 256],
+}
+
+impl Default for WlToplevelInfo {
+    fn default() -> Self {
+        Self {
+            identifier: [0; 256],
+            title: [0; 256],
+            app_id: [0; 256],
+        }
+    }
+}
+
+type WlFrameCallback = unsafe extern "C" fn(
+    userdata: *mut c_void,
+    pixels: *const u8,
+    stride: u32,
+    width: u32,
+    height: u32,
+    pixel_format: i32,
+);
+
+struct WlCaptureHandle(*mut c_void);
+unsafe impl Send for WlCaptureHandle {}
+unsafe impl Sync for WlCaptureHandle {}
+impl Drop for WlCaptureHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { balvr_wl_capture_destroy(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+struct WlWindowStreamHandle(*mut c_void);
+unsafe impl Send for WlWindowStreamHandle {}
+impl Drop for WlWindowStreamHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { balvr_wl_capture_stop_window(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
 }
 
 struct KdeScreencastHandle(*mut c_void);
@@ -264,7 +331,10 @@ struct KWinWindowInfo {
 #[derive(Clone, Debug)]
 struct MappedWindow {
     source_id: StreamSourceId,
-    kwin_id: String,
+    /// KWin UUID (KDE), ext-foreign-toplevel identifier (mode 1), or Hyprland hex address (mode 2).
+    capture_key: String,
+    /// Optional Hyprland address (e.g. "0x...") for focusing on click.
+    hypr_address: Option<String>,
     title: String,
     node_id: u32,
     /// Logical coordinates inside the monitor's stream (for pointer input).
@@ -436,7 +506,8 @@ fn map_windows_to_streams(
         let id = h.finish().max(1);
         out.push(MappedWindow {
             source_id: StreamSourceId::Window(id),
-            kwin_id: win.id.clone(),
+            capture_key: win.id.clone(),
+            hypr_address: None,
             title: win.title.clone(),
             node_id: mon.node_id,
             rel_x: x0,
@@ -446,6 +517,279 @@ fn map_windows_to_streams(
         });
     }
     out
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct HyprClientInfo {
+    address: String,
+    title: String,
+    #[serde(default)]
+    class: String,
+    #[serde(default)]
+    at: [i32; 2],
+    #[serde(default)]
+    size: [i32; 2],
+}
+
+fn is_hyprland_desktop() -> bool {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        || std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|v| v.to_ascii_uppercase().contains("HYPRLAND"))
+            .unwrap_or(false)
+}
+
+fn query_hyprland_clients() -> Vec<HyprClientInfo> {
+    if !is_hyprland_desktop() {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("hyprctl").args(["clients", "-j"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    serde_json::from_slice::<Vec<HyprClientInfo>>(&out.stdout).unwrap_or_default()
+}
+
+fn focus_hyprland_window(address: &str) {
+    let target = format!("address:{address}");
+    let _ = Command::new("hyprctl")
+        .args(["dispatch", "focuswindow", &target])
+        .output();
+}
+
+fn cstr_to_string(buf: &[std::ffi::c_char]) -> String {
+    unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn query_non_kde_windows(
+    wl_cap: &WlCaptureHandle,
+    streams: &[CapturedStreamMeta],
+) -> Vec<MappedWindow> {
+    let mode = unsafe { balvr_wl_capture_mode(wl_cap.0) };
+    let default_mon = streams
+        .iter()
+        .find(|s| matches!(s.source_id, StreamSourceId::Monitor(_)));
+    let hypr_clients = query_hyprland_clients();
+
+    let mut out = Vec::new();
+    if mode == 1 {
+        let mut raw = vec![WlToplevelInfo::default(); 64];
+        let count =
+            unsafe { balvr_wl_capture_list_toplevels(wl_cap.0, raw.as_mut_ptr(), raw.len()) };
+        for item in &raw[..count] {
+            let id_str = cstr_to_string(&item.identifier);
+            if id_str.is_empty() {
+                continue;
+            }
+            let title = cstr_to_string(&item.title);
+            let app_id = cstr_to_string(&item.app_id);
+            let matched_hypr = hypr_clients.iter().find(|c| {
+                (!title.is_empty() && c.title == title) || (!app_id.is_empty() && c.class == app_id)
+            });
+
+            let (mon, rel_x, rel_y, w, h, hypr_addr) = if let Some(hc) = matched_hypr {
+                let cx = hc.at[0] as f64 + hc.size[0] as f64 * 0.5;
+                let cy = hc.at[1] as f64 + hc.size[1] as f64 * 0.5;
+                let mon = streams
+                    .iter()
+                    .find(|s| {
+                        matches!(s.source_id, StreamSourceId::Monitor(_))
+                            && cx >= s.logical_x as f64
+                            && cx <= (s.logical_x as f64 + s.logical_width as f64)
+                            && cy >= s.logical_y as f64
+                            && cy <= (s.logical_y as f64 + s.logical_height as f64)
+                    })
+                    .or(default_mon);
+                let mx = mon.map_or(0.0, |m| m.logical_x as f64);
+                let my = mon.map_or(0.0, |m| m.logical_y as f64);
+                (
+                    mon,
+                    (hc.at[0] as f64 - mx).max(0.0),
+                    (hc.at[1] as f64 - my).max(0.0),
+                    hc.size[0].max(64) as f64,
+                    hc.size[1].max(64) as f64,
+                    Some(hc.address.clone()),
+                )
+            } else {
+                (
+                    default_mon,
+                    0.0,
+                    0.0,
+                    default_mon.map_or(1920.0, |m| m.logical_width as f64),
+                    default_mon.map_or(1080.0, |m| m.logical_height as f64),
+                    None,
+                )
+            };
+
+            let mut hsh = DefaultHasher::new();
+            id_str.hash(&mut hsh);
+            out.push(MappedWindow {
+                source_id: StreamSourceId::Window(hsh.finish().max(1)),
+                capture_key: id_str,
+                hypr_address: hypr_addr,
+                title: if title.is_empty() { app_id } else { title },
+                node_id: mon.map_or(0, |m| m.node_id),
+                rel_x,
+                rel_y,
+                w,
+                h,
+            });
+        }
+    } else if mode == 2 {
+        for hc in hypr_clients {
+            if hc.size[0] < 64 || hc.size[1] < 64 {
+                continue;
+            }
+            let cx = hc.at[0] as f64 + hc.size[0] as f64 * 0.5;
+            let cy = hc.at[1] as f64 + hc.size[1] as f64 * 0.5;
+            let mon = streams
+                .iter()
+                .find(|s| {
+                    matches!(s.source_id, StreamSourceId::Monitor(_))
+                        && cx >= s.logical_x as f64
+                        && cx <= (s.logical_x as f64 + s.logical_width as f64)
+                        && cy >= s.logical_y as f64
+                        && cy <= (s.logical_y as f64 + s.logical_height as f64)
+                })
+                .or(default_mon);
+            let mx = mon.map_or(0.0, |m| m.logical_x as f64);
+            let my = mon.map_or(0.0, |m| m.logical_y as f64);
+            let mut hsh = DefaultHasher::new();
+            hc.address.hash(&mut hsh);
+            out.push(MappedWindow {
+                source_id: StreamSourceId::Window(hsh.finish().max(1)),
+                capture_key: hc.address.clone(),
+                hypr_address: Some(hc.address),
+                title: if hc.title.is_empty() {
+                    hc.class
+                } else {
+                    hc.title
+                },
+                node_id: mon.map_or(0, |m| m.node_id),
+                rel_x: (hc.at[0] as f64 - mx).max(0.0),
+                rel_y: (hc.at[1] as f64 - my).max(0.0),
+                w: hc.size[0] as f64,
+                h: hc.size[1] as f64,
+            });
+        }
+    }
+    out
+}
+
+struct WlShmEncoderState {
+    stream_idx: u8,
+    params: EncodeParams,
+    sink: Arc<dyn DesktopSessionSink>,
+    catalog: Arc<Mutex<SharedCatalog>>,
+    active: Arc<AtomicBool>,
+    idr_flags: Arc<Mutex<Vec<bool>>>,
+    encoder: *mut c_void,
+    cb_state: Box<CallbackState>,
+    enc_w: u32,
+    enc_h: u32,
+    last_bitrate: u64,
+}
+
+impl Drop for WlShmEncoderState {
+    fn drop(&mut self) {
+        if !self.encoder.is_null() {
+            unsafe { balvr_linux_desktop_encoder_destroy(self.encoder) };
+            self.encoder = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe extern "C" fn on_wl_shm_frame(
+    userdata: *mut c_void,
+    pixels: *const u8,
+    stride: u32,
+    width: u32,
+    height: u32,
+    pixel_format: i32,
+) {
+    if userdata.is_null() || pixels.is_null() || width == 0 || height == 0 {
+        return;
+    }
+    let state = unsafe { &mut *(userdata as *mut WlShmEncoderState) };
+    if !state.active.load(Ordering::Acquire) {
+        return;
+    }
+    let (tw, th) = target_dimensions(width, height, state.params.max_long_side);
+    if state.encoder.is_null() || tw != state.enc_w || th != state.enc_h {
+        if !state.encoder.is_null() {
+            unsafe { balvr_linux_desktop_encoder_destroy(state.encoder) };
+            state.encoder = std::ptr::null_mut();
+        }
+        state.enc_w = tw;
+        state.enc_h = th;
+        {
+            let mut cat = state.catalog.lock();
+            if let Some(m) = cat
+                .streams
+                .iter_mut()
+                .find(|m| m.stream_idx == state.stream_idx)
+            {
+                m.width = width;
+                m.height = height;
+                m.enc_width = tw;
+                m.enc_height = th;
+                m.ready = true;
+            }
+        }
+        let stream_count = state.catalog.lock().streams.len().max(1) as u64;
+        let total_br = state.sink.desktop_bitrate_bps().max(10_000_000);
+        let per_stream_br = (total_br / stream_count).max(4_000_000);
+        state.last_bitrate = per_stream_br;
+        let cb_ptr = (&*state.cb_state as *const CallbackState) as *mut c_void;
+        state.encoder = unsafe {
+            balvr_linux_desktop_encoder_create(
+                tw,
+                th,
+                state.params.refresh_rate.round().max(1.0) as u32,
+                per_stream_br,
+                codec_to_ffi(state.params.codec),
+                0,
+                state.params.adapter_index,
+                on_encoded_nal,
+                cb_ptr,
+            )
+        };
+        publish_shared_catalog(&state.sink, &state.catalog);
+        if state.encoder.is_null() {
+            error!(
+                "Linux Wayland window encoder creation failed for stream {} ({tw}x{th})",
+                state.stream_idx
+            );
+            return;
+        }
+    }
+
+    let force_idr = {
+        let mut flags = state.idr_flags.lock();
+        let idx = state.stream_idx as usize;
+        if idx < flags.len() && flags[idx] {
+            flags[idx] = false;
+            1
+        } else {
+            0
+        }
+    };
+    let ts_us = u64::try_from(EPOCH.elapsed().as_micros()).unwrap_or(u64::MAX);
+    unsafe {
+        balvr_linux_desktop_encoder_encode_frame(
+            state.encoder,
+            pixels,
+            stride,
+            width,
+            height,
+            pixel_format,
+            ts_us,
+            force_idr,
+        );
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -597,17 +941,31 @@ fn codec_to_ffi(codec: CodecType) -> i32 {
     }
 }
 
-struct ActiveWindowCapture {
-    _kde_stream: KdeWindowStreamHandle,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+enum ActiveWindowCapture {
+    KdePipeWire {
+        _kde_stream: KdeWindowStreamHandle,
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    },
+    WaylandShm {
+        stream: Option<WlWindowStreamHandle>,
+        _encoder_state: Box<WlShmEncoderState>,
+    },
 }
 
 impl Drop for ActiveWindowCapture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
+        match self {
+            ActiveWindowCapture::KdePipeWire { stop, thread, .. } => {
+                stop.store(true, Ordering::Release);
+                if let Some(h) = thread.take() {
+                    let _ = h.join();
+                }
+            }
+            ActiveWindowCapture::WaylandShm { stream, .. } => {
+                // Stop worker thread before `_encoder_state` is dropped.
+                stream.take();
+            }
         }
     }
 }
@@ -653,10 +1011,27 @@ fn start_portal_session(
                     Ok((rd, session, streams, pw_fd)) => {
                         let kde_sc_raw = unsafe { balvr_kde_screencast_create() };
                         let kde_sc = (!kde_sc_raw.is_null()).then(|| KdeScreencastHandle(kde_sc_raw));
-                        dlog(&format!(
-                            "zkde_screencast_unstable_v1 available: {}",
-                            kde_sc.is_some()
-                        ));
+                        let wl_cap = if kde_sc.is_none() {
+                            let raw = unsafe { balvr_wl_capture_create() };
+                            (!raw.is_null()).then(|| WlCaptureHandle(raw))
+                        } else {
+                            None
+                        };
+                        if kde_sc.is_some() {
+                            dlog("Per-window capture backend: KDE zkde_screencast_unstable_v1");
+                        } else if let Some(cap) = &wl_cap {
+                            let mode = unsafe { balvr_wl_capture_mode(cap.0) };
+                            dlog(&format!(
+                                "Per-window capture backend: {}",
+                                if mode == 1 {
+                                    "Wayland ext-image-copy-capture-v1"
+                                } else {
+                                    "Hyprland hyprland-toplevel-export-v1"
+                                }
+                            ));
+                        } else {
+                            dlog("Per-window capture backend: xdg-desktop-portal fallback");
+                        }
                         let dbus_conn = if kde_sc.is_some() {
                             zbus::Connection::session().await.ok()
                         } else {
@@ -668,12 +1043,14 @@ fn start_portal_session(
                             if let Some(conn) = &dbus_conn {
                                 let raw_wins = query_kwin_windows(conn).await;
                                 cat.windows = map_windows_to_streams(&cat.streams, &raw_wins);
-                                dlog(&format!(
-                                    "portal ready: {} stream(s), {} KWin window(s)",
-                                    cat.streams.len(),
-                                    cat.windows.len()
-                                ));
+                            } else if let Some(cap) = &wl_cap {
+                                cat.windows = query_non_kde_windows(cap, &cat.streams);
                             }
+                            dlog(&format!(
+                                "portal ready: {} stream(s), {} window(s)",
+                                cat.streams.len(),
+                                cat.windows.len()
+                            ));
                         }
                         let _ = init_tx.send(Ok((streams, pw_fd)));
 
@@ -721,6 +1098,22 @@ fn start_portal_session(
                                             if changed && catalog.lock().streams.iter().any(|s| s.ready) {
                                                 publish_shared_catalog(&sink, &catalog);
                                             }
+                                        } else if let Some(cap) = &wl_cap {
+                                            let changed = {
+                                                let mut cat = catalog.lock();
+                                                let next = query_non_kde_windows(cap, &cat.streams);
+                                                let diff = next.len() != cat.windows.len()
+                                                    || next.iter().zip(cat.windows.iter()).any(|(a, b)| {
+                                                        a.source_id != b.source_id || a.title != b.title
+                                                    });
+                                                if diff {
+                                                    cat.windows = next;
+                                                }
+                                                diff
+                                            };
+                                            if changed && catalog.lock().streams.iter().any(|s| s.ready) {
+                                                publish_shared_catalog(&sink, &catalog);
+                                            }
                                         }
                                     }
                                 }
@@ -741,14 +1134,18 @@ fn start_portal_session(
                                     if p.pressed
                                         && let StreamSourceId::Window(_) = p.source
                                     {
-                                        let kwin_id = catalog
+                                        let win_focus = catalog
                                             .lock()
                                             .windows
                                             .iter()
                                             .find(|w| w.source_id == p.source)
-                                            .map(|w| w.kwin_id.clone());
-                                        if let Some(id) = kwin_id {
-                                            focus_kwin_window(&id);
+                                            .map(|w| (w.capture_key.clone(), w.hypr_address.clone()));
+                                        if let Some((key, hypr_addr)) = win_focus {
+                                            if kde_sc.is_some() {
+                                                focus_kwin_window(&key);
+                                            } else if let Some(addr) = hypr_addr {
+                                                focus_hyprland_window(&addr);
+                                            }
                                         }
                                     }
                                     if let Some((node_id, px, py)) = map_coords(p.source, p.x, p.y) {
@@ -829,91 +1226,171 @@ fn start_portal_session(
                                                 .cloned()
                                         }
                                     };
-                                    if let Some(win) = win_info
-                                        && let Some(sc) = &kde_sc
-                                    {
-                                        // Unminimize if minimized so KWin produces frames.
-                                        focus_kwin_window(&win.kwin_id);
-                                        if let Ok(uuid_c) = std::ffi::CString::new(win.kwin_id.as_str()) {
-                                            let mut node_id: u32 = 0;
+                                    if let Some(win) = win_info {
+                                        if let Some(sc) = &kde_sc {
+                                            // Unminimize if minimized so KWin produces frames.
+                                            focus_kwin_window(&win.capture_key);
+                                            if let Ok(uuid_c) = std::ffi::CString::new(win.capture_key.as_str()) {
+                                                let mut node_id: u32 = 0;
+                                                let raw_stream = unsafe {
+                                                    balvr_kde_screencast_stream_window(
+                                                        sc.0,
+                                                        uuid_c.as_ptr(),
+                                                        &mut node_id,
+                                                        2000,
+                                                    )
+                                                };
+                                                if !raw_stream.is_null() && node_id != 0 {
+                                                    let stream_idx = {
+                                                        let mut cat = catalog.lock();
+                                                        let next_idx = cat
+                                                            .streams
+                                                            .iter()
+                                                            .map(|s| s.stream_idx)
+                                                            .max()
+                                                            .map_or(0, |m| m.saturating_add(1));
+                                                        let w = (win.w.round() as u32).max(16);
+                                                        let h = (win.h.round() as u32).max(16);
+                                                        let (ew, eh) =
+                                                            target_dimensions(w, h, params.max_long_side);
+                                                        cat.streams.push(CapturedStreamMeta {
+                                                            stream_idx: next_idx,
+                                                            source_id: win.source_id,
+                                                            node_id,
+                                                            logical_x: 0,
+                                                            logical_y: 0,
+                                                            logical_width: w,
+                                                            logical_height: h,
+                                                            width: w,
+                                                            height: h,
+                                                            enc_width: ew,
+                                                            enc_height: eh,
+                                                            ready: false,
+                                                            name: win.title.clone(),
+                                                        });
+                                                        next_idx
+                                                    };
+                                                    {
+                                                        let mut flags = idr_flags.lock();
+                                                        if flags.len() <= stream_idx as usize {
+                                                            flags.resize(stream_idx as usize + 1, true);
+                                                        }
+                                                    }
+                                                    let meta = {
+                                                        catalog
+                                                            .lock()
+                                                            .streams
+                                                            .iter()
+                                                            .find(|s| s.stream_idx == stream_idx)
+                                                            .cloned()
+                                                            .unwrap()
+                                                    };
+                                                    dlog(&format!(
+                                                        "started independent KWin stream idx={stream_idx} node={node_id} for {:?}",
+                                                        win.title
+                                                    ));
+                                                    let stop = Arc::new(AtomicBool::new(false));
+                                                    let handle = spawn_pipewire_capture(
+                                                        None,
+                                                        vec![meta],
+                                                        params.clone(),
+                                                        Arc::clone(&sink),
+                                                        Arc::clone(&catalog),
+                                                        Arc::clone(&active_flag),
+                                                        Arc::clone(&stop),
+                                                        Arc::clone(&idr_flags),
+                                                    );
+                                                    window_captures.push(ActiveWindowCapture::KdePipeWire {
+                                                        _kde_stream: KdeWindowStreamHandle(raw_stream),
+                                                        stop,
+                                                        thread: Some(handle),
+                                                    });
+                                                } else {
+                                                    dlog(&format!(
+                                                        "KWin stream_window failed for {:?} (uuid={})",
+                                                        win.title, win.capture_key
+                                                    ));
+                                                }
+                                            }
+                                        } else if let Some(cap) = &wl_cap
+                                            && let Ok(key_c) = std::ffi::CString::new(win.capture_key.as_str())
+                                        {
+                                            let stream_idx = {
+                                                let mut cat = catalog.lock();
+                                                let next_idx = cat
+                                                    .streams
+                                                    .iter()
+                                                    .map(|s| s.stream_idx)
+                                                    .max()
+                                                    .map_or(0, |m| m.saturating_add(1));
+                                                let w = (win.w.round() as u32).max(16);
+                                                let h = (win.h.round() as u32).max(16);
+                                                let (ew, eh) =
+                                                    target_dimensions(w, h, params.max_long_side);
+                                                cat.streams.push(CapturedStreamMeta {
+                                                    stream_idx: next_idx,
+                                                    source_id: win.source_id,
+                                                    node_id: win.node_id,
+                                                    logical_x: 0,
+                                                    logical_y: 0,
+                                                    logical_width: w,
+                                                    logical_height: h,
+                                                    width: w,
+                                                    height: h,
+                                                    enc_width: ew,
+                                                    enc_height: eh,
+                                                    ready: false,
+                                                    name: win.title.clone(),
+                                                });
+                                                next_idx
+                                            };
+                                            {
+                                                let mut flags = idr_flags.lock();
+                                                if flags.len() <= stream_idx as usize {
+                                                    flags.resize(stream_idx as usize + 1, true);
+                                                }
+                                            }
+                                            let effective_codec = if params.codec == CodecType::Pyrowave {
+                                                CodecType::Hevc
+                                            } else {
+                                                params.codec
+                                            };
+                                            let mut enc_state = Box::new(WlShmEncoderState {
+                                                stream_idx,
+                                                params: params.clone(),
+                                                sink: Arc::clone(&sink),
+                                                catalog: Arc::clone(&catalog),
+                                                active: Arc::clone(&active_flag),
+                                                idr_flags: Arc::clone(&idr_flags),
+                                                encoder: std::ptr::null_mut(),
+                                                cb_state: Box::new(CallbackState {
+                                                    sink: Arc::clone(&sink),
+                                                    stream_idx,
+                                                    codec: effective_codec,
+                                                }),
+                                                enc_w: 0,
+                                                enc_h: 0,
+                                                last_bitrate: 0,
+                                            });
+                                            let state_ptr = (&mut *enc_state as *mut WlShmEncoderState) as *mut c_void;
                                             let raw_stream = unsafe {
-                                                balvr_kde_screencast_stream_window(
-                                                    sc.0,
-                                                    uuid_c.as_ptr(),
-                                                    &mut node_id,
-                                                    2000,
+                                                balvr_wl_capture_start_window(
+                                                    cap.0,
+                                                    key_c.as_ptr(),
+                                                    params.refresh_rate.round().max(1.0) as u32,
+                                                    on_wl_shm_frame,
+                                                    state_ptr,
                                                 )
                                             };
-                                            if !raw_stream.is_null() && node_id != 0 {
-                                                let stream_idx = {
-                                                    let mut cat = catalog.lock();
-                                                    let next_idx = cat
-                                                        .streams
-                                                        .iter()
-                                                        .map(|s| s.stream_idx)
-                                                        .max()
-                                                        .map_or(0, |m| m.saturating_add(1));
-                                                    let w = (win.w.round() as u32).max(16);
-                                                    let h = (win.h.round() as u32).max(16);
-                                                    let (ew, eh) =
-                                                        target_dimensions(w, h, params.max_long_side);
-                                                    cat.streams.push(CapturedStreamMeta {
-                                                        stream_idx: next_idx,
-                                                        source_id: win.source_id,
-                                                        node_id,
-                                                        logical_x: 0,
-                                                        logical_y: 0,
-                                                        logical_width: w,
-                                                        logical_height: h,
-                                                        width: w,
-                                                        height: h,
-                                                        enc_width: ew,
-                                                        enc_height: eh,
-                                                        ready: false,
-                                                        name: win.title.clone(),
-                                                    });
-                                                    next_idx
-                                                };
-                                                {
-                                                    let mut flags = idr_flags.lock();
-                                                    if flags.len() <= stream_idx as usize {
-                                                        flags.resize(stream_idx as usize + 1, true);
-                                                    }
-                                                }
-                                                let meta = {
-                                                    catalog
-                                                        .lock()
-                                                        .streams
-                                                        .iter()
-                                                        .find(|s| s.stream_idx == stream_idx)
-                                                        .cloned()
-                                                        .unwrap()
-                                                };
+                                            if !raw_stream.is_null() {
                                                 dlog(&format!(
-                                                    "started independent KWin stream idx={stream_idx} node={node_id} for {:?}",
+                                                    "started independent Wayland SHM capture stream idx={stream_idx} for {:?}",
                                                     win.title
                                                 ));
-                                                let stop = Arc::new(AtomicBool::new(false));
-                                                let handle = spawn_pipewire_capture(
-                                                    None,
-                                                    vec![meta],
-                                                    params.clone(),
-                                                    Arc::clone(&sink),
-                                                    Arc::clone(&catalog),
-                                                    Arc::clone(&active_flag),
-                                                    Arc::clone(&stop),
-                                                    Arc::clone(&idr_flags),
-                                                );
-                                                window_captures.push(ActiveWindowCapture {
-                                                    _kde_stream: KdeWindowStreamHandle(raw_stream),
-                                                    stop,
-                                                    thread: Some(handle),
+                                                window_captures.push(ActiveWindowCapture::WaylandShm {
+                                                    stream: Some(WlWindowStreamHandle(raw_stream)),
+                                                    _encoder_state: enc_state,
                                                 });
-                                            } else {
-                                                dlog(&format!(
-                                                    "KWin stream_window failed for {:?} (uuid={})",
-                                                    win.title, win.kwin_id
-                                                ));
                                             }
                                         }
                                     }

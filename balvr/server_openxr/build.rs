@@ -215,6 +215,8 @@ fn build_linux() {
     println!("cargo:rerun-if-changed=cpp/desktop_encode_linux.h");
     println!("cargo:rerun-if-changed=cpp/kde_screencast.cpp");
     println!("cargo:rerun-if-changed=cpp/kde_screencast.h");
+    println!("cargo:rerun-if-changed=cpp/wayland_toplevel_capture.cpp");
+    println!("cargo:rerun-if-changed=cpp/wayland_toplevel_capture.h");
 
     let mut build = cc::Build::new();
     build
@@ -222,6 +224,7 @@ fn build_linux() {
         .std("c++17")
         .file("cpp/desktop_encode_linux.cpp")
         .file("cpp/kde_screencast.cpp")
+        .file("cpp/wayland_toplevel_capture.cpp")
         .include(&ffmpeg_include)
         .flag_if_supported("-fdiagnostics-color=always");
     build.compile("balvr_desktop_encode_linux");

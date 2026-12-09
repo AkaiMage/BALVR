@@ -421,10 +421,20 @@ mod imp {
     }
 
     #[derive(Clone)]
+    struct SavedHyprWindow {
+        address: String,
+        width: i32,
+        height: i32,
+        floating: bool,
+        workspace_id: i32,
+    }
+
+    #[derive(Clone)]
     struct ManagedLinuxWindow {
         pid: u32,
         applied_mode: GameWindowMode,
         kwin: bool,
+        hypr: Option<SavedHyprWindow>,
         x11: Option<SavedX11Window>,
     }
 
@@ -496,6 +506,103 @@ mod imp {
         std::env::var("XDG_CURRENT_DESKTOP")
             .map(|v| v.to_ascii_uppercase().contains("KDE"))
             .unwrap_or(false)
+    }
+
+    fn is_hyprland_desktop() -> bool {
+        std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+            || std::env::var("XDG_CURRENT_DESKTOP")
+                .map(|v| v.to_ascii_uppercase().contains("HYPRLAND"))
+                .unwrap_or(false)
+    }
+
+    fn find_hypr_window(pids: &[u32]) -> Option<SavedHyprWindow> {
+        let out = Command::new("hyprctl")
+            .args(["clients", "-j"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        let arr = val.as_array()?;
+        let mut best: Option<(i64, SavedHyprWindow)> = None;
+        for c in arr {
+            let pid = c.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            if !pids.contains(&pid) {
+                continue;
+            }
+            let Some(address) = c.get("address").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let w = c.pointer("/size/0").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let h = c.pointer("/size/1").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if w < 64 || h < 64 {
+                continue;
+            }
+            let floating = c.get("floating").and_then(|v| v.as_bool()).unwrap_or(false);
+            let workspace_id = c
+                .pointer("/workspace/id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1) as i32;
+            let area = (w as i64).saturating_mul(h as i64);
+            if best.as_ref().is_none_or(|(ba, _)| area > *ba) {
+                best = Some((
+                    area,
+                    SavedHyprWindow {
+                        address: address.to_owned(),
+                        width: w,
+                        height: h,
+                        floating,
+                        workspace_id,
+                    },
+                ));
+            }
+        }
+        best.map(|(_, w)| w)
+    }
+
+    fn apply_hypr_mode(win: &SavedHyprWindow, mode: GameWindowMode) -> bool {
+        let target = format!("address:{}", win.address);
+        match mode {
+            GameWindowMode::Off => {
+                let ws_arg = format!("{},{}", win.workspace_id, target);
+                let _ = Command::new("hyprctl")
+                    .args(["dispatch", "movetoworkspacesilent", &ws_arg])
+                    .status();
+                if win.floating {
+                    let sz = format!("exact {} {},{}", win.width, win.height, target);
+                    let _ = Command::new("hyprctl")
+                        .args(["dispatch", "resizewindowpixel", &sz])
+                        .status();
+                } else {
+                    let _ = Command::new("hyprctl")
+                        .args(["dispatch", "settiled", &target])
+                        .status();
+                }
+                true
+            }
+            GameWindowMode::Shrink => {
+                let ws_arg = format!("{},{}", win.workspace_id, target);
+                let _ = Command::new("hyprctl")
+                    .args(["dispatch", "movetoworkspacesilent", &ws_arg])
+                    .status();
+                let _ = Command::new("hyprctl")
+                    .args(["dispatch", "setfloating", &target])
+                    .status();
+                let sz = format!("exact {SHRINK_WIDTH_PX} {SHRINK_HEIGHT_PX},{target}");
+                Command::new("hyprctl")
+                    .args(["dispatch", "resizewindowpixel", &sz])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            }
+            GameWindowMode::Minimize => {
+                let arg = format!("special:balvr_minimized,{target}");
+                Command::new("hyprctl")
+                    .args(["dispatch", "movetoworkspacesilent", &arg])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            }
+        }
     }
 
     /// Runs a transient KWin script via `gdbus` on Plasma 5/6 (works for both Wayland & XWayland).
@@ -743,6 +850,9 @@ mod imp {
             let pids = collect_pid_tree(saved.pid);
             let _ = run_kwin_script(&pids, GameWindowMode::Off);
             debug!("Restored VR game window via KWin (pid={})", saved.pid);
+        } else if let Some(hypr) = saved.hypr {
+            let _ = apply_hypr_mode(&hypr, GameWindowMode::Off);
+            debug!("Restored VR game window via Hyprland (pid={})", saved.pid);
         } else if let Some(x11) = saved.x11 {
             let _ = apply_x11_mode(&x11, GameWindowMode::Off);
             debug!("Restored VR game window via X11 (pid={})", saved.pid);
@@ -767,9 +877,31 @@ mod imp {
                     pid,
                     applied_mode: mode,
                     kwin: true,
+                    hypr: None,
                     x11: None,
                 });
             }
+        }
+
+        if is_hyprland_desktop() {
+            let hypr = existing
+                .as_ref()
+                .and_then(|e| e.hypr.clone())
+                .or_else(|| find_hypr_window(&pids))?;
+            if apply_hypr_mode(&hypr, mode) {
+                if mode == GameWindowMode::Off {
+                    return None;
+                }
+                info!("Applied VR game window mode {mode:?} via Hyprland (pid={pid})");
+                return Some(ManagedLinuxWindow {
+                    pid,
+                    applied_mode: mode,
+                    kwin: false,
+                    hypr: Some(hypr),
+                    x11: None,
+                });
+            }
+            return None;
         }
 
         let x11 = existing
@@ -784,6 +916,7 @@ mod imp {
                 pid,
                 applied_mode: mode,
                 kwin: false,
+                hypr: None,
                 x11: Some(x11),
             })
         } else {
