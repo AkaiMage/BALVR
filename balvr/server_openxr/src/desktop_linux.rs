@@ -92,6 +92,18 @@ unsafe extern "C" {
         timestamp_us: u64,
         force_idr: i32,
     ) -> i32;
+    fn balvr_linux_desktop_encoder_encode_dmabuf(
+        enc: *mut c_void,
+        dmabuf_fd: i32,
+        stride: u32,
+        offset: u32,
+        src_w: u32,
+        src_h: u32,
+        drm_modifier: u64,
+        pixel_format: i32,
+        timestamp_us: u64,
+        force_idr: i32,
+    ) -> i32;
     fn balvr_linux_desktop_encoder_destroy(enc: *mut c_void);
 
     fn balvr_kde_screencast_create() -> *mut c_void;
@@ -1478,7 +1490,11 @@ fn start_portal_session(
                             match input_rx.recv_timeout(Duration::from_millis(50)) {
                                 Ok(InputCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    if last_win_poll.elapsed() >= Duration::from_secs(1) {
+                                    // Skip KWin D-Bus script polling when inactive (e.g. VR game
+                                    // without edit mode) and throttle to 3s when active.
+                                    if active_flag.load(Ordering::Acquire)
+                                        && last_win_poll.elapsed() >= Duration::from_secs(3)
+                                    {
                                         last_win_poll = Instant::now();
                                         if let Some(conn) = &dbus_conn {
                                             let raw_wins = query_kwin_windows(conn).await;
@@ -2394,10 +2410,9 @@ fn spawn_pipewire_capture(
                                 let size = info.size();
                                 data.video_info = info;
                                 if size.width > 0 && size.height > 0 {
-                                    let is_dmabuf = data.params.pc_composite_only
-                                        && (info.flags().bits()
-                                            & spa::sys::SPA_VIDEO_FLAG_MODIFIER)
-                                            != 0;
+                                    let is_dmabuf = (info.flags().bits()
+                                        & spa::sys::SPA_VIDEO_FLAG_MODIFIER)
+                                        != 0;
                                     let buf_pod = if is_dmabuf {
                                         build_video_buffers_pod_dmabuf()
                                     } else {
@@ -2568,53 +2583,122 @@ fn spawn_pipewire_capture(
                         let offset = chunk.offset() as usize;
                         let len = chunk.size() as usize;
 
-                        if data.params.pc_composite_only
-                            && plane.type_() == spa::buffer::DataType::DmaBuf
-                        {
+                        if plane.type_() == spa::buffer::DataType::DmaBuf {
                             let raw_fd = plane.as_raw().fd as i32;
-                            if raw_fd >= 0 {
-                                if data.dmabuf_overlay.is_none() {
-                                    data.shm_overlay = None;
-                                    data.dmabuf_fds.clear();
-                                    data.dmabuf_overlay = ShmDmabufHeader::new(
-                                        size.width,
-                                        size.height,
-                                        pixel_format as u32,
-                                        data.video_info.modifier(),
-                                    );
-                                    if let Some(hdr) = &data.dmabuf_overlay {
-                                        upsert_pc_texture(
-                                            &data.sink,
-                                            &data.catalog,
-                                            balvr_packets::overlay_ipc::PcCompositeTextureInfo {
-                                                source: data.meta.source_id,
-                                                shared_handle: hdr.handle,
-                                                width: size.width,
-                                                height: size.height,
-                                                dxgi_format: pixel_format as u32,
-                                            },
+                            if data.params.pc_composite_only {
+                                if raw_fd >= 0 {
+                                    if data.dmabuf_overlay.is_none() {
+                                        data.shm_overlay = None;
+                                        data.dmabuf_fds.clear();
+                                        data.dmabuf_overlay = ShmDmabufHeader::new(
+                                            size.width,
+                                            size.height,
+                                            pixel_format as u32,
+                                            data.video_info.modifier(),
                                         );
+                                        if let Some(hdr) = &data.dmabuf_overlay {
+                                            upsert_pc_texture(
+                                                &data.sink,
+                                                &data.catalog,
+                                                balvr_packets::overlay_ipc::PcCompositeTextureInfo {
+                                                    source: data.meta.source_id,
+                                                    shared_handle: hdr.handle,
+                                                    width: size.width,
+                                                    height: size.height,
+                                                    dxgi_format: pixel_format as u32,
+                                                },
+                                            );
+                                        }
                                     }
-                                }
-                                if let Some(hdr) = &mut data.dmabuf_overlay {
-                                    let buf_idx = if let Some(&(_, idx)) =
-                                        data.dmabuf_fds.iter().find(|&&(fd, _)| fd == raw_fd)
-                                    {
-                                        Some(idx)
-                                    } else if data.dmabuf_fds.len() < 16 {
-                                        let idx = data.dmabuf_fds.len() as u32;
-                                        if register_dmabuf_fd(hdr.slot, idx, raw_fd) {
-                                            data.dmabuf_fds.push((raw_fd, idx));
+                                    if let Some(hdr) = &mut data.dmabuf_overlay {
+                                        let buf_idx = if let Some(&(_, idx)) =
+                                            data.dmabuf_fds.iter().find(|&&(fd, _)| fd == raw_fd)
+                                        {
                                             Some(idx)
+                                        } else if data.dmabuf_fds.len() < 16 {
+                                            let idx = data.dmabuf_fds.len() as u32;
+                                            if register_dmabuf_fd(hdr.slot, idx, raw_fd) {
+                                                data.dmabuf_fds.push((raw_fd, idx));
+                                                Some(idx)
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
+                                        };
+                                        if let Some(idx) = buf_idx {
+                                            hdr.publish(
+                                                idx,
+                                                stride,
+                                                offset as u32,
+                                                pixel_format as u32,
+                                            );
+                                            data.last_encode = Some(now);
                                         }
+                                    }
+                                }
+                                return;
+                            }
+
+                            // Desktop mode zero-copy DMA-BUF -> scale_vaapi -> VA-API encode!
+                            if raw_fd >= 0 && !data.encoder.is_null() {
+                                let total_br = data.sink.desktop_bitrate_bps();
+                                if total_br > 0 {
+                                    let target_br = (total_br / stream_count).max(4_000_000);
+                                    if data.last_bitrate == 0
+                                        || (target_br as f64 - data.last_bitrate as f64).abs()
+                                            / data.last_bitrate as f64
+                                            >= 0.2
+                                    {
+                                        data.last_bitrate = target_br;
+                                        unsafe {
+                                            balvr_linux_desktop_encoder_set_bitrate(
+                                                data.encoder,
+                                                target_br,
+                                                data.params.refresh_rate.round().max(1.0) as u32,
+                                            );
+                                        }
+                                    }
+                                }
+                                let force_idr = {
+                                    let mut flags = data.idr_flags.lock();
+                                    let idx = data.meta.stream_idx as usize;
+                                    if idx < flags.len() && flags[idx] {
+                                        flags[idx] = false;
+                                        1
                                     } else {
-                                        None
-                                    };
-                                    if let Some(idx) = buf_idx {
-                                        hdr.publish(idx, stride, offset as u32, pixel_format as u32);
-                                        data.last_encode = Some(now);
+                                        0
+                                    }
+                                };
+                                let ts_us =
+                                    u64::try_from(EPOCH.elapsed().as_micros()).unwrap_or(u64::MAX);
+                                let res = unsafe {
+                                    balvr_linux_desktop_encoder_encode_dmabuf(
+                                        data.encoder,
+                                        raw_fd,
+                                        stride,
+                                        offset as u32,
+                                        size.width,
+                                        size.height,
+                                        data.video_info.modifier(),
+                                        pixel_format,
+                                        ts_us,
+                                        force_idr,
+                                    )
+                                };
+                                if res >= 0 {
+                                    data.last_encode = Some(now);
+                                    data.encoded_frames += 1;
+                                    if data.encoded_frames == 1 || data.encoded_frames % 180 == 0 {
+                                        dlog(&format!(
+                                            "encoded dmabuf frame #{} stream={} {}x{} stride={} emitted={}",
+                                            data.encoded_frames,
+                                            data.meta.stream_idx,
+                                            size.width,
+                                            size.height,
+                                            stride,
+                                            res
+                                        ));
                                     }
                                 }
                             }
@@ -2715,17 +2799,12 @@ fn spawn_pipewire_capture(
                 };
 
                 let max_fps = params.refresh_rate.round().max(1.0) as u32;
+                let dmabuf_pod_bytes = build_video_format_pod_dmabuf(max_fps);
                 let shm_pod_bytes = build_video_format_pod(max_fps);
-                let dmabuf_pod_bytes = if params.pc_composite_only {
-                    Some(build_video_format_pod_dmabuf(max_fps))
-                } else {
-                    None
-                };
-                let mut pod_vec: Vec<&Pod> = Vec::with_capacity(2);
-                if let Some(ref db) = dmabuf_pod_bytes {
-                    pod_vec.push(Pod::from_bytes(db).expect("valid dmabuf pod"));
-                }
-                pod_vec.push(Pod::from_bytes(&shm_pod_bytes).expect("valid pod"));
+                let mut pod_vec = [
+                    Pod::from_bytes(&dmabuf_pod_bytes).expect("valid dmabuf pod"),
+                    Pod::from_bytes(&shm_pod_bytes).expect("valid pod"),
+                ];
                 if let Err(e) = stream.connect(
                     Direction::Input,
                     Some(meta.node_id),

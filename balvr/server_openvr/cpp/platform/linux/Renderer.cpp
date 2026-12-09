@@ -939,7 +939,8 @@ void Renderer::renderInternal(
         image.layout = newLayout;
     };
 
-    std::vector<vk::ImageMemoryBarrier> barriers;
+    auto& barriers = scratchBarriers;
+    barriers.clear();
     Image* prev = nullptr;
 
     // Copy the left and right eye images (or the cached clean VR base scene on synthetic
@@ -1518,35 +1519,13 @@ void Renderer::renderInternal(
             float const localV[3] = { 0.f, 1.f, 0.f };
             float const localN[3] = { 0.f, 0.f, 1.f };
 
-            for (usize i = 0; i < drawList.size(); ++i) {
-                if (i > 0) {
-                    vk::ImageMemoryBarrier rwBarrier {
-                        .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
-                        .dstAccessMask
-                        = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
-                        .oldLayout = stageOut->layout,
-                        .newLayout = stageOut->layout,
-                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                        .image = stageOut->image,
-                        .subresourceRange {
-                            .aspectMask = vk::ImageAspectFlagBits::eColor,
-                            .baseMipLevel = 0,
-                            .levelCount = 1,
-                            .baseArrayLayer = 0,
-                            .layerCount = 1,
-                        },
-                    };
-                    cmdBuf.pipelineBarrier(
-                        vk::PipelineStageFlagBits::eComputeShader,
-                        vk::PipelineStageFlagBits::eComputeShader,
-                        {},
-                        {},
-                        {},
-                        rwBarrier
-                    );
-                }
+            struct PanelBBox {
+                u32 x0, y0, x1, y1;
+            };
+            PanelBBox waveBoxes[2][8] {};
+            u32 waveCount[2] = { 0, 0 };
 
+            for (usize i = 0; i < drawList.size(); ++i) {
                 auto const& quad = pcOverlayMask.quads[drawList[i].quadIdx];
                 auto* tex = drawList[i].tex;
 
@@ -1554,6 +1533,11 @@ void Renderer::renderInternal(
                 quatRotate(quad.orientation, localU, worldU);
                 quatRotate(quad.orientation, localV, worldV);
                 quatRotate(quad.orientation, localN, worldN);
+
+                OverlayPanelPush eyePush[2] {};
+                PanelBBox eyeBox[2] {};
+                bool eyeVisible[2] = { false, false };
+                bool overlapsWave = false;
 
                 for (u32 e = 0; e < 2; ++e) {
                     auto const& ev = pcOverlayMask.eyes[e];
@@ -1574,7 +1558,7 @@ void Renderer::renderInternal(
                     quatRotate(invEyeQ, worldV, eyeV);
                     quatRotate(invEyeQ, worldN, eyeN);
 
-                    OverlayPanelPush push {};
+                    OverlayPanelPush& push = eyePush[e];
                     push.eyeTans[0] = std::tan(ev.fov[0]);
                     push.eyeTans[1] = std::tan(ev.fov[1]);
                     push.eyeTans[2] = std::tan(ev.fov[2]);
@@ -1686,17 +1670,76 @@ void Renderer::renderInternal(
                     }
 
                     push.bboxOrigin = (minX & 0xFFFFu) | ((minY & 0xFFFFu) << 16);
-                    vk::Extent2D const dispatchExtent {
-                        .width = maxX - minX,
-                        .height = maxY - minY,
-                    };
+                    eyeBox[e] = { minX, minY, maxX, maxY };
+                    eyeVisible[e] = true;
+                    for (u32 w = 0; w < waveCount[e]; ++w) {
+                        auto const& b = waveBoxes[e][w];
+                        if (minX < b.x1 && maxX > b.x0 && minY < b.y1 && maxY > b.y0) {
+                            overlapsWave = true;
+                            break;
+                        }
+                    }
+                }
 
-                    vk::ImageView const sampleView = tex->isDmabuf
-                        ? tex->dmabufImages[tex->activeDmabufIdx].view
-                        : tex->gpuImage.view;
-                    overlayPipe->render(
-                        vkCtx, cmdBuf, sampleView, stageOut->view, dispatchExtent, &push, sizeof(push)
+                if (!eyeVisible[0] && !eyeVisible[1]) {
+                    continue;
+                }
+
+                // Only stall the compute pipeline when this panel overlaps an earlier panel in the
+                // current dispatch wave; non-overlapping panels run concurrently across all CUs.
+                if (overlapsWave) {
+                    vk::ImageMemoryBarrier rwBarrier {
+                        .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+                        .dstAccessMask
+                        = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
+                        .oldLayout = stageOut->layout,
+                        .newLayout = stageOut->layout,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = stageOut->image,
+                        .subresourceRange {
+                            .aspectMask = vk::ImageAspectFlagBits::eColor,
+                            .baseMipLevel = 0,
+                            .levelCount = 1,
+                            .baseArrayLayer = 0,
+                            .layerCount = 1,
+                        },
+                    };
+                    cmdBuf.pipelineBarrier(
+                        vk::PipelineStageFlagBits::eComputeShader,
+                        vk::PipelineStageFlagBits::eComputeShader,
+                        {},
+                        {},
+                        {},
+                        rwBarrier
                     );
+                    waveCount[0] = 0;
+                    waveCount[1] = 0;
+                }
+
+                vk::ImageView const sampleView = tex->isDmabuf
+                    ? tex->dmabufImages[tex->activeDmabufIdx].view
+                    : tex->gpuImage.view;
+                for (u32 e = 0; e < 2; ++e) {
+                    if (!eyeVisible[e]) {
+                        continue;
+                    }
+                    vk::Extent2D const dispatchExtent {
+                        .width = eyeBox[e].x1 - eyeBox[e].x0,
+                        .height = eyeBox[e].y1 - eyeBox[e].y0,
+                    };
+                    overlayPipe->render(
+                        vkCtx,
+                        cmdBuf,
+                        sampleView,
+                        stageOut->view,
+                        dispatchExtent,
+                        &eyePush[e],
+                        sizeof(eyePush[e])
+                    );
+                    if (waveCount[e] < 8) {
+                        waveBoxes[e][waveCount[e]++] = eyeBox[e];
+                    }
                 }
             }
         }

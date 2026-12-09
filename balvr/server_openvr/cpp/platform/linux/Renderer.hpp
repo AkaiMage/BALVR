@@ -229,6 +229,7 @@ class Renderer {
     std::vector<detail::RenderPipeline> pipes;
     std::optional<detail::RenderPipeline> overlayPipe;
     std::unordered_map<u64, PcOverlayTexture> pcOverlayTextures;
+    std::vector<vk::ImageMemoryBarrier> scratchBarriers;
 
     // vk::Semaphore renderFinishedSem;
 

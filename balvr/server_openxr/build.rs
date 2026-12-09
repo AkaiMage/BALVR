@@ -239,7 +239,7 @@ fn build_linux() {
         );
     }
     let pkg = pkg_config::Config::new().statik(true).to_owned();
-    for lib in ["libavcodec", "libavutil"] {
+    for lib in ["libavfilter", "libavcodec", "libavutil"] {
         pkg.probe(lib).unwrap();
     }
 }

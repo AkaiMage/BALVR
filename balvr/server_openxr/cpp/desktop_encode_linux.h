@@ -42,6 +42,20 @@ int balvr_linux_desktop_encoder_encode_frame(
     int force_idr
 );
 
+// Zero-copy DMA-BUF -> VA-API VPP (scale_vaapi) -> VA-API hardware encode.
+int balvr_linux_desktop_encoder_encode_dmabuf(
+    void* enc,
+    int dmabuf_fd,
+    uint32_t stride,
+    uint32_t offset,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint64_t drm_modifier,
+    int pixel_format,
+    uint64_t timestamp_us,
+    int force_idr
+);
+
 void balvr_linux_desktop_encoder_destroy(void* enc);
 
 #ifdef __cplusplus

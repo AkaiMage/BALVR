@@ -10,11 +10,22 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
 #include <libavutil/avutil.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_drm.h>
 #include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/opt.h>
 }
+
+#ifndef DRM_FORMAT_ARGB8888
+#define BALVR_FOURCC(a, b, c, d)                                                                   \
+    ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+#define DRM_FORMAT_ARGB8888 BALVR_FOURCC('A', 'R', '2', '4')
+#define DRM_FORMAT_ABGR8888 BALVR_FOURCC('A', 'B', '2', '4')
+#endif
 
 namespace {
 
@@ -30,6 +41,19 @@ struct LinuxDesktopEncoder {
     AVFrame* hw_frame = nullptr;
     AVPacket* packet = nullptr;
 
+    // Lazy zero-copy DMA-BUF -> scale_vaapi -> VA-API VPP pipeline.
+    AVBufferRef* drm_device_ctx = nullptr;
+    AVBufferRef* drm_frames_ctx = nullptr;
+    AVBufferRef* dmabuf_vaapi_frames_ctx = nullptr;
+    AVFilterGraph* vpp_graph = nullptr;
+    AVFilterContext* vpp_in = nullptr;
+    AVFilterContext* vpp_out = nullptr;
+    AVFrame* vpp_mapped = nullptr;
+    AVFrame* vpp_frame = nullptr;
+    uint32_t vpp_src_w = 0;
+    uint32_t vpp_src_h = 0;
+    int vpp_pixel_format = -1;
+
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t fps = 60;
@@ -40,7 +64,22 @@ struct LinuxDesktopEncoder {
     balvr_linux_desktop_nal_cb cb = nullptr;
     void* userdata = nullptr;
 
+    void reset_vpp() {
+        av_frame_free(&vpp_frame);
+        av_frame_free(&vpp_mapped);
+        avfilter_graph_free(&vpp_graph);
+        vpp_in = nullptr;
+        vpp_out = nullptr;
+        av_buffer_unref(&dmabuf_vaapi_frames_ctx);
+        av_buffer_unref(&drm_frames_ctx);
+        vpp_src_w = 0;
+        vpp_src_h = 0;
+        vpp_pixel_format = -1;
+    }
+
     ~LinuxDesktopEncoder() {
+        reset_vpp();
+        av_buffer_unref(&drm_device_ctx);
         av_packet_free(&packet);
         av_frame_free(&hw_frame);
         av_frame_free(&sw_frame);
@@ -456,6 +495,225 @@ int balvr_linux_desktop_encoder_encode_frame(
         }
         bool const is_idr = (enc->packet->flags & AV_PKT_FLAG_KEY) != 0;
         emit_packet_with_config(enc, enc->packet->data, (size_t)enc->packet->size, timestamp_us, is_idr);
+        ++emitted;
+    }
+    return emitted;
+}
+
+static bool ensure_dmabuf_vpp(
+    LinuxDesktopEncoder* enc, uint32_t src_w, uint32_t src_h, int pixel_format
+) {
+    if (enc->vpp_graph && enc->vpp_src_w == src_w && enc->vpp_src_h == src_h
+        && enc->vpp_pixel_format == pixel_format) {
+        return true;
+    }
+    enc->reset_vpp();
+
+    if (!enc->drm_device_ctx) {
+        enc->drm_device_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_DRM);
+        if (!enc->drm_device_ctx) {
+            return false;
+        }
+        auto* hwctx = (AVHWDeviceContext*)enc->drm_device_ctx->data;
+        auto* drmctx = (AVDRMDeviceContext*)hwctx->hwctx;
+        drmctx->fd = -1;
+        if (av_hwdevice_ctx_init(enc->drm_device_ctx) < 0) {
+            av_buffer_unref(&enc->drm_device_ctx);
+            return false;
+        }
+    }
+
+    enc->drm_frames_ctx = av_hwframe_ctx_alloc(enc->drm_device_ctx);
+    if (!enc->drm_frames_ctx) {
+        return false;
+    }
+    auto* drm_fctx = (AVHWFramesContext*)enc->drm_frames_ctx->data;
+    drm_fctx->format = AV_PIX_FMT_DRM_PRIME;
+    drm_fctx->sw_format = (pixel_format == 1) ? AV_PIX_FMT_RGBA : AV_PIX_FMT_BGRA;
+    drm_fctx->width = (int)src_w;
+    drm_fctx->height = (int)src_h;
+    if (av_hwframe_ctx_init(enc->drm_frames_ctx) < 0) {
+        enc->reset_vpp();
+        return false;
+    }
+
+    enc->dmabuf_vaapi_frames_ctx = av_hwframe_ctx_alloc(enc->hw_device_ctx);
+    if (!enc->dmabuf_vaapi_frames_ctx) {
+        return false;
+    }
+    auto* fctx = (AVHWFramesContext*)enc->dmabuf_vaapi_frames_ctx->data;
+    fctx->format = AV_PIX_FMT_VAAPI;
+    fctx->sw_format = (pixel_format == 1) ? AV_PIX_FMT_RGBA : AV_PIX_FMT_BGRA;
+    fctx->width = (int)src_w;
+    fctx->height = (int)src_h;
+    fctx->initial_pool_size = 1;
+    if (av_hwframe_ctx_init(enc->dmabuf_vaapi_frames_ctx) < 0) {
+        enc->reset_vpp();
+        return false;
+    }
+
+    enc->vpp_graph = avfilter_graph_alloc();
+    if (!enc->vpp_graph) {
+        enc->reset_vpp();
+        return false;
+    }
+
+    enc->vpp_in = avfilter_graph_alloc_filter(enc->vpp_graph, avfilter_get_by_name("buffer"), "in");
+    if (!enc->vpp_in) {
+        enc->reset_vpp();
+        return false;
+    }
+    AVBufferSrcParameters* par = av_buffersrc_parameters_alloc();
+    par->format = AV_PIX_FMT_VAAPI;
+    par->width = (int)src_w;
+    par->height = (int)src_h;
+    par->time_base = AVRational { 1, 1000000 };
+    par->hw_frames_ctx = av_buffer_ref(enc->dmabuf_vaapi_frames_ctx);
+    av_buffersrc_parameters_set(enc->vpp_in, par);
+    av_free(par);
+    std::string buf_args
+        = "video_size=" + std::to_string(src_w) + "x" + std::to_string(src_h) + ":time_base=1/1000000";
+    if (avfilter_init_str(enc->vpp_in, buf_args.c_str()) < 0) {
+        enc->reset_vpp();
+        return false;
+    }
+
+    if (avfilter_graph_create_filter(
+            &enc->vpp_out, avfilter_get_by_name("buffersink"), "out", nullptr, nullptr, enc->vpp_graph
+        )
+        < 0) {
+        enc->reset_vpp();
+        return false;
+    }
+
+    AVFilterInOut* outputs = avfilter_inout_alloc();
+    AVFilterInOut* inputs = avfilter_inout_alloc();
+    outputs->name = av_strdup("in");
+    outputs->filter_ctx = enc->vpp_in;
+    outputs->pad_idx = 0;
+    outputs->next = nullptr;
+    inputs->name = av_strdup("out");
+    inputs->filter_ctx = enc->vpp_out;
+    inputs->pad_idx = 0;
+    inputs->next = nullptr;
+
+    std::string filter_desc = "scale_vaapi=w=" + std::to_string(enc->width)
+        + ":h=" + std::to_string(enc->height)
+        + ":out_range=full:out_color_matrix=bt709:format=nv12";
+    int err = avfilter_graph_parse_ptr(enc->vpp_graph, filter_desc.c_str(), &inputs, &outputs, nullptr);
+    avfilter_inout_free(&outputs);
+    avfilter_inout_free(&inputs);
+    if (err < 0) {
+        enc->reset_vpp();
+        return false;
+    }
+
+    for (unsigned i = 0; i < enc->vpp_graph->nb_filters; ++i) {
+        enc->vpp_graph->filters[i]->hw_device_ctx = av_buffer_ref(enc->hw_device_ctx);
+    }
+    if (avfilter_graph_config(enc->vpp_graph, nullptr) < 0) {
+        enc->reset_vpp();
+        return false;
+    }
+
+    enc->vpp_mapped = av_frame_alloc();
+    enc->vpp_frame = av_frame_alloc();
+    enc->vpp_src_w = src_w;
+    enc->vpp_src_h = src_h;
+    enc->vpp_pixel_format = pixel_format;
+    return true;
+}
+
+int balvr_linux_desktop_encoder_encode_dmabuf(
+    void* handle,
+    int dmabuf_fd,
+    uint32_t stride,
+    uint32_t offset,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint64_t drm_modifier,
+    int pixel_format,
+    uint64_t timestamp_us,
+    int force_idr
+) {
+    auto* enc = static_cast<LinuxDesktopEncoder*>(handle);
+    if (!enc || !enc->codec_ctx || dmabuf_fd < 0 || src_w == 0 || src_h == 0) {
+        return -1;
+    }
+    if (!ensure_dmabuf_vpp(enc, src_w, src_h, pixel_format)) {
+        return -1;
+    }
+
+    AVDRMFrameDescriptor drm_desc {};
+    drm_desc.nb_objects = 1;
+    drm_desc.objects[0].fd = dmabuf_fd;
+    drm_desc.objects[0].size = (size_t)stride * src_h + offset;
+    drm_desc.objects[0].format_modifier = drm_modifier;
+    drm_desc.nb_layers = 1;
+    drm_desc.layers[0].format = (pixel_format == 1) ? DRM_FORMAT_ABGR8888 : DRM_FORMAT_ARGB8888;
+    drm_desc.layers[0].nb_planes = 1;
+    drm_desc.layers[0].planes[0].object_index = 0;
+    drm_desc.layers[0].planes[0].offset = (ptrdiff_t)offset;
+    drm_desc.layers[0].planes[0].pitch = (ptrdiff_t)stride;
+
+    AVFrame* drm_frame = av_frame_alloc();
+    drm_frame->format = AV_PIX_FMT_DRM_PRIME;
+    drm_frame->width = (int)src_w;
+    drm_frame->height = (int)src_h;
+    drm_frame->data[0] = (uint8_t*)&drm_desc;
+    drm_frame->hw_frames_ctx = av_buffer_ref(enc->drm_frames_ctx);
+
+    av_frame_unref(enc->vpp_mapped);
+    enc->vpp_mapped->format = AV_PIX_FMT_VAAPI;
+    enc->vpp_mapped->hw_frames_ctx = av_buffer_ref(enc->dmabuf_vaapi_frames_ctx);
+    int err = av_hwframe_map(enc->vpp_mapped, drm_frame, AV_HWFRAME_MAP_READ);
+    av_frame_free(&drm_frame);
+    if (err < 0) {
+        av_frame_unref(enc->vpp_mapped);
+        return err;
+    }
+    enc->vpp_mapped->width = (int)src_w;
+    enc->vpp_mapped->height = (int)src_h;
+
+    err = av_buffersrc_add_frame_flags(
+        enc->vpp_in, enc->vpp_mapped, AV_BUFFERSRC_FLAG_PUSH | AV_BUFFERSRC_FLAG_KEEP_REF
+    );
+    av_frame_unref(enc->vpp_mapped);
+    if (err < 0) {
+        return err;
+    }
+
+    av_frame_unref(enc->vpp_frame);
+    err = av_buffersink_get_frame(enc->vpp_out, enc->vpp_frame);
+    if (err < 0) {
+        return err;
+    }
+
+    enc->vpp_frame->pts = (int64_t)timestamp_us;
+    enc->vpp_frame->pict_type
+        = (force_idr || !enc->sent_config) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    enc->vpp_frame->flags = (force_idr || !enc->sent_config) ? AV_FRAME_FLAG_KEY : 0;
+
+    err = avcodec_send_frame(enc->codec_ctx, enc->vpp_frame);
+    av_frame_unref(enc->vpp_frame);
+    if (err < 0) {
+        return err;
+    }
+
+    int emitted = 0;
+    while (true) {
+        av_packet_unref(enc->packet);
+        err = avcodec_receive_packet(enc->codec_ctx, enc->packet);
+        if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) {
+            break;
+        }
+        if (err < 0) {
+            return err;
+        }
+        bool const is_idr = (enc->packet->flags & AV_PKT_FLAG_KEY) != 0;
+        emit_packet_with_config(
+            enc, enc->packet->data, (size_t)enc->packet->size, timestamp_us, is_idr
+        );
         ++emitted;
     }
     return emitted;

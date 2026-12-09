@@ -207,11 +207,10 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 double const hz
                     = std::max(30.0, static_cast<double>(Settings_Instance()->m_refreshRate));
                 double const frameMs = 1000.0 / hz;
-                // Wait 2.0x frame interval after a real game frame (measured from the end of the
-                // previous encode) so brief compositor hiccups like Alt-Tab never trigger a
-                // synthetic-frame feedback loop against a 90 Hz game; once in synthetic fill mode
-                // (e.g. a 30-45 FPS game), pace at 1.0x frameMs.
-                double const targetGapMs = prevWasSynthetic ? frameMs : (frameMs * 2.0);
+                // Wait 3.0x frame interval (~33 ms at 90 Hz) after a real game frame finishes so
+                // brief compositor hiccups like Alt-Tab never enter synthetic mode; once in
+                // synthetic fill mode (e.g. a 25-30 FPS game), pace at 1.0x frameMs.
+                double const targetGapMs = prevWasSynthetic ? frameMs : (frameMs * 3.0);
                 double const elapsedMs = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - lastEncodeStart
                 ).count();
@@ -246,41 +245,21 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                     continue;
                 }
 
-                uint64_t stampTimestampNs = lastRealTargetTs;
-                balvr::render::WarpParams warpParams {};
-                if (enc.warpCapable()) {
-                    auto latest = m_poseHistory->GetLatestPose();
-
-                    std::optional<std::array<FfiViewParams, 2>> viewParams;
-                    {
-                        std::lock_guard<std::mutex> vpLock(m_viewParamsMutex);
-                        viewParams = m_viewParams;
-                    }
-
-                    if (latest && viewParams
-                        && BuildWarpParams(
-                            lastRealRenderOrientation,
-                            latest->motion.pose.orientation,
-                            (*viewParams)[0].fov,
-                            (*viewParams)[1].fov,
-                            warpParams,
-                            false
-                        )) {
-                        stampTimestampNs = latest->targetTimestampNs;
-                    }
+                // Match Windows CEncoder::Run(): keep the cached baseVrSceneImg at lastRealTargetTs
+                // (no PC warp) and clone its head pose onto a strictly monotonic +1us timestamp so
+                // MediaCodec/StereoFrameGate never see duplicate microsecond PTS and headset ATW
+                // handles head rotation cleanly.
+                uint64_t const recompTs = std::max(lastSentStampTs, lastRealTargetTs) + 1000ULL;
+                if (!CloneHeadPoseForRecomposite(lastRealTargetTs, recompTs)) {
+                    lastRealTargetTs = 0;
+                    prevWasSynthetic = false;
+                    continue;
                 }
 
-                if (stampTimestampNs <= lastSentStampTs) {
-                    uint64_t const nextTs = lastSentStampTs + 1;
-                    if (!CloneHeadPoseForRecomposite(stampTimestampNs, nextTs)) {
-                        continue;
-                    }
-                    stampTimestampNs = nextTs;
-                }
-
+                balvr::render::WarpParams const noWarp {};
                 lastEncodeStart = std::chrono::steady_clock::now();
-                enc.recomposite(stampTimestampNs, lastRealTargetTs, warpParams);
-                lastSentStampTs = stampTimestampNs;
+                enc.recomposite(recompTs, recompTs, noWarp);
+                lastSentStampTs = recompTs;
                 prevWasSynthetic = true;
             } catch (std::exception const& e) {
                 Error("Encode worker (recomposite): %s\n", e.what());
@@ -398,7 +377,7 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
             }
 
             if (stampTimestampNs <= lastSentStampTs) {
-                uint64_t const nextTs = lastSentStampTs + 1;
+                uint64_t const nextTs = lastSentStampTs + 1000ULL;
                 if (CloneHeadPoseForRecomposite(stampTimestampNs, nextTs)) {
                     stampTimestampNs = nextTs;
                 }

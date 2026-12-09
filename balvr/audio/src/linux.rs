@@ -10,6 +10,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread::{self, sleep},
     time::Duration,
@@ -172,7 +173,7 @@ fn pw_main_loop(
     let context = ContextRc::new(&mainloop, None)?;
     let pw_core = context.connect_rc(None)?;
 
-    let _speaker = if let Some(info) = speaker_info {
+    let speaker = if let Some(info) = speaker_info {
         debug!("Creating pw output audio stream");
         Some(create_speaker_stream(
             &pw_core,
@@ -200,6 +201,15 @@ fn pw_main_loop(
     debug!("Running pipewire thread");
     mainloop.run();
 
+    // Drop the speaker stream & listener before joining the sender thread so batch_tx closes.
+    if let Some((stream, listener, send_thread)) = speaker {
+        drop(listener);
+        drop(stream);
+        if let Some(h) = send_thread {
+            let _ = h.join();
+        }
+    }
+
     Ok(())
 }
 
@@ -222,7 +232,8 @@ fn create_speaker_stream(
     mut sender: StreamSender<()>,
     sample_rate: u32,
     channel_count: u32,
-) -> Result<(StreamRc, StreamListener<i16>), pipewire::Error> {
+) -> Result<(StreamRc, StreamListener<f32>, Option<thread::JoinHandle<()>>), pipewire::Error> {
+    let latency_prop = format!("{}/{}", (sample_rate / 100).max(64), sample_rate);
     let stream = StreamRc::new(
         pw_core.clone(),
         "balvr-audio",
@@ -233,28 +244,74 @@ fn create_speaker_stream(
             *keys::MEDIA_CATEGORY => "Capture",
             *keys::MEDIA_CLASS => "Audio/Sink",
             *keys::MEDIA_ROLE => "Game",
+            *keys::NODE_LATENCY => latency_prop,
         },
     )?;
 
-    let listener: StreamListener<i16> = stream
+    // Decouple network sends from PipeWire's real-time audio callback (matching Windows
+    // record_audio_blocking): a busy video socket must never stall PipeWire capture.
+    const AUDIO_QUEUE_CAP: usize = 8;
+    let (batch_tx, batch_rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_CAP);
+    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_CAP + 2);
+    for _ in 0..AUDIO_QUEUE_CAP + 2 {
+        let _ = recycle_tx.try_send(Vec::with_capacity(4096));
+    }
+
+    let send_thread = thread::Builder::new()
+        .name("balvr-pw-audio-tx".into())
+        .spawn(move || {
+            while let Ok(buf) = batch_rx.recv() {
+                let _ = sender.send_header_with_payload(&(), &buf);
+                let _ = recycle_tx.try_send(buf);
+            }
+        })
+        .ok();
+
+    let listener: StreamListener<f32> = stream
         .add_local_listener()
         .process(move |stream, _| {
             if let Some(mut pw_buf) = stream.dequeue_buffer()
-                && let Some(pw_buf) = pw_buf.datas_mut().first_mut()
+                && let Some(pw_data) = pw_buf.datas_mut().first_mut()
             {
-                let size = pw_buf.chunk_mut().size() as usize;
+                let chunk = pw_data.chunk();
+                let offset = chunk.offset() as usize;
+                let size = chunk.size() as usize;
 
-                if let Some(data) = pw_buf.data() {
-                    // Data is given as s16le in the correct layout by pipewire already,
-                    // no need to do conversions
-                    sender.send_header_with_payload(&(), &data[0..size]).ok();
+                if let Some(data) = pw_data.data()
+                    && size >= 4
+                    && offset + size <= data.len()
+                {
+                    let bytes = &data[offset..offset + size];
+                    let mut out = recycle_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(size / 2));
+                    out.clear();
+                    out.reserve(bytes.len() / 2);
+                    // Convert PipeWire's native F32LE mix to S16LE with clean clamping (avoids
+                    // harsh integer wrap/peaking when float mix exceeds +/-1.0).
+                    for sample_bytes in bytes.chunks_exact(4) {
+                        let s = f32::from_le_bytes([
+                            sample_bytes[0],
+                            sample_bytes[1],
+                            sample_bytes[2],
+                            sample_bytes[3],
+                        ]);
+                        let clamped = if s.is_finite() {
+                            s.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let i = (clamped * 32767.0).round() as i16;
+                        out.extend_from_slice(&i.to_le_bytes());
+                    }
+                    if !out.is_empty() {
+                        let _ = batch_tx.try_send(out);
+                    }
                 }
             }
         })
         .register()?;
 
     let mut audio_info = AudioInfoRaw::new();
-    audio_info.set_format(AudioFormat::S16LE);
+    audio_info.set_format(AudioFormat::F32LE);
     audio_info.set_rate(sample_rate);
     audio_info.set_channels(channel_count);
 
@@ -265,7 +322,7 @@ fn create_speaker_stream(
         &mut [Pod::from_bytes(&audio_info_to_vec(audio_info)).unwrap()],
     )?;
 
-    Ok((stream, listener))
+    Ok((stream, listener, send_thread))
 }
 
 fn create_mic_stream(
@@ -275,6 +332,7 @@ fn create_mic_stream(
     channel_count: u32,
     mic_streaming: Arc<AtomicBool>,
 ) -> Result<(StreamRc, StreamListener<f32>), pipewire::Error> {
+    let latency_prop = format!("{}/{}", (sample_rate / 100).max(64), sample_rate);
     let stream = StreamRc::new(
         pw_core.clone(),
         "balvr-mic",
@@ -285,6 +343,7 @@ fn create_mic_stream(
             *keys::MEDIA_CATEGORY => "Playback",
             *keys::MEDIA_CLASS => "Audio/Source",
             *keys::MEDIA_ROLE => "Communication",
+            *keys::NODE_LATENCY => latency_prop,
         },
     )?;
 
@@ -330,31 +389,32 @@ fn fill_pw_buf(
 
         if let Some(pw_data) = pw_buf.datas_mut().first_mut()
             && let Some(slice) = pw_data.data()
-            && let Some(mut samples) = sample_queue.try_lock()
         {
-            // TODO: Would it be more correct to try to split it up over multiple datas?
-            // Or is the requested size already right for the first data chunk?
+            let target_samples = (requested * chan_count).min(slice.len() / chan_size);
+            let copied = if let Some(mut samples) = sample_queue.try_lock() {
+                let mut it = slice.chunks_exact_mut(chan_size).take(target_samples);
+                let (front, back) = samples.as_slices();
+                let copy_sample = |(chunk, sample): (&mut [u8], &f32)| {
+                    chunk.copy_from_slice(&sample.to_le_bytes());
+                };
+                it.by_ref().zip(front).for_each(copy_sample);
+                it.zip(back).for_each(copy_sample);
+                let n = target_samples.min(samples.len());
+                drop(samples.drain(..n));
+                n
+            } else {
+                0
+            };
 
-            let mut it = slice
-                .chunks_exact_mut(chan_size)
-                .take(requested * chan_count);
-            let pw_sample_count = it.len();
-
-            let (front, back) = samples.as_slices();
-            let copy_sample =
-                |(chunk, sample): (&mut [u8], &f32)| chunk.copy_from_slice(&sample.to_le_bytes());
-
-            // Split up so the compiler actually optimizes this properly
-            it.by_ref().zip(front).for_each(copy_sample);
-            it.zip(back).for_each(copy_sample);
-
-            let sample_count = pw_sample_count.min(samples.len());
-            drop(samples.drain(..sample_count));
+            // Zero-fill any underrun tail so PipeWire gets a full silent quantum instead of a glitch.
+            if copied < target_samples {
+                slice[copied * chan_size..target_samples * chan_size].fill(0);
+            }
 
             let chunk = pw_data.chunk_mut();
             *chunk.offset_mut() = 0;
             *chunk.stride_mut() = (chan_size * chan_count) as _;
-            *chunk.size_mut() = (sample_count * chan_size) as _;
+            *chunk.size_mut() = (target_samples * chan_size) as _;
         }
     }
 }
