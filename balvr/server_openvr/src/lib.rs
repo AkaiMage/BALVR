@@ -980,6 +980,16 @@ extern "C" fn send_haptics(device_id: u64, duration_s: f32, frequency: f32, ampl
     }
 }
 
+#[unsafe(export_name = "SetGameWindowPid")]
+extern "C" fn set_game_window_pid(pid: u32) {
+    balvr_server_core::game_window::set_active_game_pid((pid != 0).then_some(pid));
+}
+
+#[unsafe(export_name = "ClearGameWindowPid")]
+extern "C" fn clear_game_window_pid(pid: u32) {
+    balvr_server_core::game_window::clear_active_game_pid(pid);
+}
+
 #[unsafe(export_name = "SetVideoConfigNals")]
 extern "C" fn set_video_config_nals(buffer_ptr: *const u8, len: i32, codec: i32) {
     let codec = match codec {

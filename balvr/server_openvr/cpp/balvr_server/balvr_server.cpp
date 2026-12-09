@@ -261,11 +261,15 @@ public:
                 }
 
                 HapticsSend(id, haptics.fDurationSeconds, haptics.fFrequency, haptics.fAmplitude);
+            } else if (event.eventType == vr::VREvent_SceneApplicationChanged) {
+                SetGameWindowPid(event.data.process.pid);
+            } else if (event.eventType == vr::VREvent_ProcessQuit) {
+                ClearGameWindowPid(event.data.process.pid);
             }
 
 // remove?
 #ifdef __linux__
-            else if (event.eventType == vr::VREvent_ChaperoneUniverseHasChanged
+            if (event.eventType == vr::VREvent_ChaperoneUniverseHasChanged
                      || event.eventType == vr::VREvent_ChaperoneRoomSetupCommitted
                      || event.eventType == vr::VREvent_ChaperoneFlushCache
                      || event.eventType == vr::VREvent_ChaperoneSettingsHaveChanged

@@ -406,6 +406,8 @@ extern "C" void InsetVideoSend(
 );
 extern "C" void
 HapticsSend(unsigned long long path, float duration_s, float frequency, float amplitude);
+extern "C" void SetGameWindowPid(unsigned int pid);
+extern "C" void ClearGameWindowPid(unsigned int pid);
 extern "C" void ShutdownRuntime();
 extern "C" unsigned long long PathStringToHash(const char* path);
 extern "C" void ReportPresent(unsigned long long timestamp_ns, unsigned long long offset_ns);

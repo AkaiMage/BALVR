@@ -746,6 +746,14 @@ impl Drop for ClientImages {
     }
 }
 
+struct ActiveGamePidGuard(u32);
+
+impl Drop for ActiveGamePidGuard {
+    fn drop(&mut self) {
+        balvr_server_core::game_window::clear_active_game_pid(self.0);
+    }
+}
+
 fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()> {
     let mut payload = Vec::new();
     let mut send_buf = Vec::new();
@@ -753,6 +761,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
     let mut ffi_quads = Vec::new();
     let mut images = ClientImages::default();
     let mut client = None;
+    let mut _game_pid_guard: Option<ActiveGamePidGuard> = None;
     loop {
         let tag = protocol::read_packet(&mut file, &mut payload)?;
         if client.is_none() && tag != HELLO {
@@ -766,6 +775,16 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 let version = protocol::decode_hello(&payload)?;
                 if client.is_some() || version != protocol::PROTOCOL_VERSION {
                     return Err(io::Error::other("protocol mismatch"));
+                }
+                let mut client_pid = 0u32;
+                if unsafe {
+                    GetNamedPipeClientProcessId(HANDLE(file.as_raw_handle()), &mut client_pid)
+                }
+                .is_ok()
+                    && client_pid != 0
+                {
+                    balvr_server_core::game_window::set_active_game_pid(Some(client_pid));
+                    _game_pid_guard = Some(ActiveGamePidGuard(client_pid));
                 }
                 let ack = {
                     let _init = SESSION_INIT

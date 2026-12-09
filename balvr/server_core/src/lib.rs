@@ -2,6 +2,7 @@ mod bitrate;
 mod connection;
 mod desktop;
 mod device_status;
+pub mod game_window;
 mod hand_gestures;
 mod haptics;
 mod input_mapping;
@@ -462,6 +463,7 @@ pub(crate) fn sync_hot_settings_from(settings: &Settings) {
             .to_bits(),
         Ordering::Relaxed,
     );
+    game_window::set_mode(settings.extra.game_window_mode);
     HOT_SETTINGS
         .log_button_presses
         .store(settings.extra.logging.log_button_presses, Ordering::Relaxed);
@@ -1748,6 +1750,7 @@ impl ServerCoreContext {
 impl Drop for ServerCoreContext {
     fn drop(&mut self) {
         dbg_server_core!("Drop");
+        game_window::set_active_game_pid(None);
 
         // Invoke connection runtimes shutdown
         *self.lifecycle_state.write() = LifecycleState::ShuttingDown;

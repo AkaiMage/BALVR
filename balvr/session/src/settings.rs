@@ -2613,12 +2613,29 @@ pub struct NewVersionPopupConfig {
     pub hide_while_version: String,
 }
 
+#[repr(u8)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[schema(gui = "button_group")]
+pub enum GameWindowMode {
+    Off = 0,
+    #[schema(strings(display_name = "Shrink (320×180)"))]
+    Shrink = 1,
+    Minimize = 2,
+}
+
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct ExtraConfig {
     #[schema(strings(display_name = "SteamVR Launcher"))]
     pub steamvr_launcher: SteamvrLauncher,
     pub capture: CaptureConfig,
     pub logging: LoggingConfig,
+
+    #[schema(strings(
+        display_name = "VR game window",
+        help = "Optionally shrinks or minimizes the active VR game's desktop mirror window to save VRAM and DWM/GPU overhead. Shrink keeps the window focusable for keyboard, mouse, and HOTAS input; Minimize saves the most but may pause or mute some games. Restores the original window when set back to Off."
+    ))]
+    #[schema(flag = "real-time")]
+    pub game_window_mode: GameWindowMode,
 
     #[schema(
         strings(help = "Linear and angular velocity multiplier for debug purposes.
@@ -3394,6 +3411,9 @@ pub fn session_settings_default() -> SettingsDefault {
                     enabled: false,
                     content: RollingVideoFilesConfigDefault { duration_s: 5 },
                 },
+            },
+            game_window_mode: GameWindowModeDefault {
+                variant: GameWindowModeDefaultVariant::Off,
             },
             velocities_multiplier: 1.0,
             open_setup_wizard: balvr_common::is_stable() || balvr_common::is_nightly(),
