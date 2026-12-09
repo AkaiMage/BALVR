@@ -347,34 +347,12 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 continue;
             }
 
-            // Rotationally reproject the frame from the pose it was rendered
-            // with to the newest tracking pose, then stamp it with that pose's
-            // timestamp: after the warp the newest pose is the image's pose,
-            // and the client reprojects from whatever the stamp names. Moving
-            // one without the other is what breaks world lock. Sampled here
-            // rather than in Present so the target is as fresh as possible.
+            // Stamp real frames with their exact render pose timestamp (matching Windows), letting
+            // the headset's OpenXR ATW handle head rotation at display scanout time. Skipping
+            // PC-side rotational warp avoids both 1:1 foveal center bilinear softening and the
+            // 0ms/22ms timestamp sawtooth caused by crossing the warp deadband.
             uint64_t stampTimestampNs = job.targetTimestampNs;
-            balvr::render::WarpParams warpParams {};
-            if (enc.warpCapable()) {
-                auto latest = m_poseHistory->GetLatestPose();
-
-                std::optional<std::array<FfiViewParams, 2>> viewParams;
-                {
-                    std::lock_guard<std::mutex> vpLock(m_viewParamsMutex);
-                    viewParams = m_viewParams;
-                }
-
-                if (latest && viewParams
-                    && BuildWarpParams(
-                        job.renderOrientation,
-                        latest->motion.pose.orientation,
-                        (*viewParams)[0].fov,
-                        (*viewParams)[1].fov,
-                        warpParams
-                    )) {
-                    stampTimestampNs = latest->targetTimestampNs;
-                }
-            }
+            balvr::render::WarpParams const warpParams {};
 
             if (stampTimestampNs <= lastSentStampTs) {
                 uint64_t const nextTs = lastSentStampTs + 1000ULL;

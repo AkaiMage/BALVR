@@ -125,7 +125,32 @@ fn sleep_precise(dur: Duration) {
     {
         VSYNC_TIMER.with(|timer| timer.sleep(dur));
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        // Linux's default timer slack (50-200us) plus C-state wake latency causes nanosleep to
+        // overshoot by 0.3-1.5ms. Request 1ns timer slack once per thread, sleep until 200us
+        // before the deadline, and spin the final 200us for sub-10us vsync pacing.
+        thread_local! {
+            static SLACK_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        SLACK_SET.with(|set| {
+            if !set.get() {
+                unsafe {
+                    libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong, 0, 0, 0);
+                }
+                set.set(true);
+            }
+        });
+        let target = Instant::now() + dur;
+        const SPIN_GUARD: Duration = Duration::from_micros(200);
+        if dur > SPIN_GUARD {
+            thread::sleep(dur - SPIN_GUARD);
+        }
+        while Instant::now() < target {
+            std::hint::spin_loop();
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         thread::sleep(dur);
     }

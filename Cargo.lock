@@ -967,6 +967,7 @@ dependencies = [
  "balvr_session",
  "bindgen",
  "cc",
+ "libc",
  "pkg-config",
  "serde_json",
  "sysinfo 0.38.4",
