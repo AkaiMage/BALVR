@@ -48,6 +48,7 @@ enum GridState {
 
 static ANNOUNCER: Mutex<Option<AnnouncerHandle>> = Mutex::new(None);
 static GRID: Mutex<GridState> = Mutex::new(GridState::Idle);
+static LAST_PACED_TICK: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn frame_interval() -> Duration {
     Duration::from_nanos(FRAME_INTERVAL_NS.load(Ordering::Relaxed))
@@ -308,6 +309,21 @@ extern "C" fn pace_after_present(throttle_frames: u32) {
         sleep_precise(interval);
         return;
     };
+
+    // If a frame ran slightly past the next announce tick, last_tick has already advanced by >1
+    // interval since our previous PaceAfterPresent: release immediately rather than sleeping an
+    // entire extra frame and causing a stutter.
+    {
+        let mut prev = LAST_PACED_TICK.lock();
+        if let Some(prev_tick) = *prev
+            && throttle_frames == 0
+            && last_tick > prev_tick + interval + interval / 2
+        {
+            *prev = Some(last_tick);
+            return;
+        }
+        *prev = Some(last_tick);
+    }
 
     let until = (last_tick + interval * (1 + throttle_frames))
         .checked_sub(RUNNING_START)

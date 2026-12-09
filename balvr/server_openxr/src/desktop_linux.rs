@@ -2847,6 +2847,7 @@ pub fn run() {
     info!("Linux balvr_desktop_streamer listening for headset");
 
     let mut active_portal: Option<PortalHandle> = None;
+    let mut active_catalog: Option<Arc<Mutex<SharedCatalog>>> = None;
     let mut capture_stop: Option<Arc<AtomicBool>> = None;
     let mut capture_thread: Option<thread::JoinHandle<()>> = None;
     let active_flag = Arc::new(AtomicBool::new(true));
@@ -2993,6 +2994,7 @@ pub fn run_overlay(port: u16) {
     let active_flag = Arc::new(AtomicBool::new(false));
     let idr_flags: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
     let mut active_portal: Option<PortalHandle> = None;
+    let mut active_catalog: Option<Arc<Mutex<SharedCatalog>>> = None;
     let mut capture_stop: Option<Arc<AtomicBool>> = None;
     let mut capture_thread: Option<thread::JoinHandle<()>> = None;
 
@@ -3032,12 +3034,13 @@ pub fn run_overlay(port: u16) {
                             portal.streams.clone(),
                             params,
                             dyn_sink,
-                            catalog,
+                            Arc::clone(&catalog),
                             Arc::clone(&active_flag),
                             Arc::clone(&stop),
                             Arc::clone(&idr_flags),
                         );
                         active_portal = Some(portal);
+                        active_catalog = Some(catalog);
                         capture_stop = Some(stop);
                         capture_thread = Some(handle);
                     }
@@ -3051,6 +3054,14 @@ pub fn run_overlay(port: u16) {
                 if active {
                     for f in idr_flags.lock().iter_mut() {
                         *f = true;
+                    }
+                    // Server clears PC_COMPOSITE_TEXTURES when edit mode closes; re-publish all
+                    // existing DMA-BUF/SHM texture handles immediately when edit mode re-opens.
+                    if let Some(cat) = &active_catalog {
+                        let textures = cat.lock().pc_textures.clone();
+                        if !textures.is_empty() {
+                            sink.publish_pc_composite_textures(textures);
+                        }
                     }
                 }
             }
@@ -3076,10 +3087,18 @@ pub fn run_overlay(port: u16) {
             }
             OverlayIpcFromServer::SetPcCompositeSources(sources) => {
                 if let Some(p) = &active_portal {
-                    for src in sources {
+                    for src in &sources {
                         if let StreamSourceId::Window(_) = src {
-                            let _ = p.input_tx.send(InputCommand::FocusSource(src));
+                            let _ = p.input_tx.send(InputCommand::FocusSource(*src));
                         }
+                    }
+                }
+                if !sources.is_empty()
+                    && let Some(cat) = &active_catalog
+                {
+                    let textures = cat.lock().pc_textures.clone();
+                    if !textures.is_empty() {
+                        sink.publish_pc_composite_textures(textures);
                     }
                 }
             }

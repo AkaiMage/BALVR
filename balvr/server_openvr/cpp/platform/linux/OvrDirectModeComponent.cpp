@@ -19,6 +19,7 @@
 #include <linux/dma-buf.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 
 // Multiples of the frame interval. A job older than this when the worker picks
 // it up is from a stall, and the swap texture sets are only three deep, so the
@@ -189,6 +190,7 @@ void OvrDirectModeComponent::DrainPendingJob() {
 }
 
 void OvrDirectModeComponent::EncodeWorkerLoop() {
+    prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
     uint64_t lastRealTargetTs = 0;
     vr::HmdQuaternion_t lastRealRenderOrientation = HmdQuaternion_Init(0.0, 0.0, 0.0, 1.0);
     uint64_t lastRealGeneration = 0;
