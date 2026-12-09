@@ -300,6 +300,23 @@ pub fn build_streamer(
         sh.copy_file(firewalld, build_layout.firewalld_config())
             .unwrap();
         sh.copy_file(ufw, build_layout.ufw_config()).unwrap();
+
+        let pyrowave_lib = afs::deps_dir().join("pyrowave/install-linux/lib");
+        if pyrowave_lib.is_dir() {
+            let driver_lib_dir = build_layout.openvr_driver_lib_dir();
+            sh.create_dir(&driver_lib_dir).unwrap();
+            for lib_path in sh
+                .read_dir(&pyrowave_lib)
+                .unwrap()
+                .into_iter()
+                .filter(|path| {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    name.starts_with("libpyrowave-shared.so")
+                })
+            {
+                sh.copy_file(lib_path, &driver_lib_dir).unwrap();
+            }
+        }
     }
 
     // copy static resources

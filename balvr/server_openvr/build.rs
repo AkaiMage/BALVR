@@ -117,6 +117,26 @@ fn main() {
             assert!(x264_path.join("include").exists());
             build.include(x264_path.join("include"));
         }
+
+        let pyrowave_root = balvr_filesystem::deps_dir().join("pyrowave/install-linux");
+        let pyrowave_include = pyrowave_root.join("include");
+        let pyrowave_lib = pyrowave_root.join("lib");
+        if pyrowave_include.join("pyrowave/pyrowave.h").exists() && pyrowave_lib.is_dir() {
+            build.include(&pyrowave_include);
+            build.define("BALVR_HAS_PYROWAVE", None);
+            println!(
+                "cargo:rustc-link-search=native={}",
+                pyrowave_lib.to_string_lossy()
+            );
+            println!("cargo:rustc-link-lib=dylib=pyrowave-shared");
+            println!("cargo:rustc-cdylib-link-arg=-Wl,-rpath,$ORIGIN");
+            println!(
+                "cargo:rerun-if-changed={}",
+                pyrowave_include
+                    .join("pyrowave/pyrowave.h")
+                    .to_string_lossy()
+            );
+        }
     }
 
     #[cfg(feature = "gpl")]

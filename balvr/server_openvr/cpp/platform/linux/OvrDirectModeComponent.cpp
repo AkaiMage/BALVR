@@ -134,16 +134,10 @@ static bool BuildWarpParams(
         return false;
     }
 
-    vr::HmdMatrix34_t rot;
-    HmdMatrix_QuatToMat(qDelta.w, qDelta.x, qDelta.y, qDelta.z, &rot);
-
-    // GLSL mat4 is column-major: rotation[col * 4 + row].
-    for (int row = 0; row < 4; ++row) {
-        for (int col = 0; col < 4; ++col) {
-            params.rotation[col * 4 + row]
-                = (row < 3 && col < 3) ? rot.m[row][col] : (float)(row == col);
-        }
-    }
+    params.rotationQuat[0] = static_cast<float>(qDelta.x);
+    params.rotationQuat[1] = static_cast<float>(qDelta.y);
+    params.rotationQuat[2] = static_cast<float>(qDelta.z);
+    params.rotationQuat[3] = static_cast<float>(qDelta.w);
     memcpy(params.leftTans, leftTans, sizeof(leftTans));
     memcpy(params.rightTans, rightTans, sizeof(rightTans));
     params.enabled = 1;

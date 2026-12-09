@@ -32,6 +32,8 @@ AVPixelFormat vk_format_to_av_format(vk::Format vk_fmt) {
     case vk::Format::eB8G8R8A8Unorm:
     case vk::Format::eB8G8R8A8Srgb:
         return AV_PIX_FMT_BGRA;
+    case vk::Format::eA2R10G10B10UnormPack32:
+        return AV_PIX_FMT_X2RGB10LE;
     default:
         break;
     }

@@ -203,6 +203,11 @@ fn prepare_pyrowave_windows() {
     build_pyrowave(&source, "build-windows", "install", &[]);
 }
 
+fn prepare_pyrowave_linux() {
+    let source = checkout_pyrowave();
+    build_pyrowave(&source, "build-linux", "install-linux", &[]);
+}
+
 fn prepare_pyrowave_android() {
     let ndk = env::var("ANDROID_NDK_HOME")
         .or_else(|_| env::var("ANDROID_NDK_ROOT"))
@@ -309,6 +314,7 @@ pub fn prepare_linux_deps(enable_nvenc: bool) {
     build_x264_linux(&deps_path);
     prepare_vulkan_headers(&deps_path);
     build_ffmpeg_linux(enable_nvenc, &deps_path);
+    prepare_pyrowave_linux();
     prepare_platform_tools(&deps_path, "linux");
 }
 

@@ -74,7 +74,7 @@ private:
     }
 
 public:
-    VkContext(std::vector<u8> deviceUUID) {
+    VkContext(std::vector<u8> deviceUUID, int adapterIndex = -1) {
         std::vector<std::string_view> wantedInstExts = {
             VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
         };
@@ -106,13 +106,18 @@ public:
         if (physDevs.empty()) {
             throw std::runtime_error("No Vulkan physical devices found");
         }
-        // Prefer a discrete GPU over integrated/software devices on multi-GPU Linux systems.
-        physDev = physDevs[0];
-        for (auto dev : physDevs) {
-            auto props = dev.getProperties();
-            if (props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
-                physDev = dev;
-                break;
+        // If the user explicitly selected a non-zero adapter index, honor it; otherwise prefer a
+        // discrete GPU over integrated/software devices on multi-GPU Linux systems.
+        if (adapterIndex > 0 && static_cast<size_t>(adapterIndex) < physDevs.size()) {
+            physDev = physDevs[adapterIndex];
+        } else {
+            physDev = physDevs[0];
+            for (auto dev : physDevs) {
+                auto props = dev.getProperties();
+                if (props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+                    physDev = dev;
+                    break;
+                }
             }
         }
         //    for (auto dev : physDevs) {
@@ -187,11 +192,14 @@ public:
             .timelineSemaphore = 1,
         };
 
+        auto const availFeats = physDev.getFeatures();
         meta.feats = vk::PhysicalDeviceFeatures2 {
             .pNext = &meta.feats12,
             .features = {
                 .robustBufferAccess = true,
                 .samplerAnisotropy = true,
+                .shaderStorageImageWriteWithoutFormat
+                = availFeats.shaderStorageImageWriteWithoutFormat,
             },
         };
         vk::DeviceCreateInfo devCI {

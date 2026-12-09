@@ -66,24 +66,19 @@ struct RendererCreateInfo {
     vk::Extent2D outputExtent;
     std::array<int, ImageCount> inputImgFds;
     bool perEyeOutputs = false;
+    bool use10BitOutput = false;
+    u32 fovealInsetSize = 0;
 };
 
 // Push-constant payload for the rotational reprojection fold in the sampling
-// shaders. Field offsets must match the GLSL block (0/64/80/96). enabled == 0
-// reproduces the unwarped sampling exactly, so a zero-initialized struct is a
-// correct passthrough.
+// shaders. rotationQuat is (x, y, z, w) unit quaternion; enabled == 0
+// reproduces the unwarped sampling exactly.
 struct WarpParams {
-    float rotation[16] = {}; // column-major mat4, rotation in the upper-left 3x3
+    float rotationQuat[4] = { 0.f, 0.f, 0.f, 1.f };
     float leftTans[4] = {}; // tanLeft, tanRight, tanUp, tanDown
     float rightTans[4] = {};
     u32 enabled = 0;
-    u32 _padding[3] = {};
 };
-static_assert(sizeof(WarpParams) == 112);
-static_assert(offsetof(WarpParams, rotation) == 0);
-static_assert(offsetof(WarpParams, leftTans) == 64);
-static_assert(offsetof(WarpParams, rightTans) == 80);
-static_assert(offsetof(WarpParams, enabled) == 96);
 
 // Per-eye foveation center shifts for ffr.comp, updated every frame.
 struct FoveationCenterShifts {
@@ -92,15 +87,34 @@ struct FoveationCenterShifts {
 };
 static_assert(sizeof(FoveationCenterShifts) == 16);
 
-// The push-constant range every pass shares. The warp sits at offset 0 so
-// quad.comp can declare only that prefix; ffr.comp declares the whole block
-// (centers at 112/120). Shaders that declare neither ignore it.
+// The push-constant range shared by quad.comp and ffr.comp (112 bytes <= 128B
+// Vulkan guaranteed minimum). Field offsets must match the GLSL layout.
 struct PushConstants {
-    WarpParams warp;
-    FoveationCenterShifts centerShifts;
+    float rotationQuat[4] = { 0.f, 0.f, 0.f, 1.f }; // 0
+    float leftTans[4] = {};                         // 16
+    float rightTans[4] = {};                        // 32
+    float centerShiftLeft[2] = {};                  // 48
+    float centerShiftRight[2] = {};                 // 56
+    u32 warpEnabled = 0;                            // 64
+    u32 colorEnabled = 0;                           // 68
+    float brightness = 0.f;                         // 72
+    float contrast = 1.f;                           // 76
+    float saturation = 1.f;                         // 80
+    float invGamma = 1.f;                           // 84
+    float sharpening = 0.f;                         // 88
+    float red = 1.f;                                // 92
+    float green = 1.f;                              // 96
+    float blue = 1.f;                               // 100
+    float invEncodingGamma = 1.f;                   // 104
+    u32 _pad = 0;                                   // 108
 };
-static_assert(sizeof(PushConstants) == 128);
-static_assert(offsetof(PushConstants, centerShifts) == 112);
+static_assert(sizeof(PushConstants) == 112);
+static_assert(offsetof(PushConstants, leftTans) == 16);
+static_assert(offsetof(PushConstants, centerShiftLeft) == 48);
+static_assert(offsetof(PushConstants, warpEnabled) == 64);
+static_assert(offsetof(PushConstants, colorEnabled) == 68);
+static_assert(offsetof(PushConstants, sharpening) == 88);
+static_assert(offsetof(PushConstants, invEncodingGamma) == 104);
 
 // color.comp reads this instead of the warp block. The pipeline layout range is
 // still the shared 128 bytes; this pass is only pushed the first 32.
@@ -158,6 +172,8 @@ class Renderer {
     Image sbsOutput;
     Output output;
     Output eyeOutputs[2];
+    u32 fovealInsetSize = 0;
+    Output insetOutput;
 
     vk::QueryPool timestampPool;
     vk::CommandPool cmdPool;
@@ -191,13 +207,25 @@ public:
 
     FoveationCenterShifts foveationCenterShifts {};
 
-    // True when pipes[0] is the color-correction pass. That pass reads
-    // colorCorrection instead of the warp payload.
+    // True when pipes[0] is a standalone color.comp pass (non-foveated path).
+    // When foveated encoding is active, color correction and center-only sharpening
+    // are fused directly into ffr.comp instead.
+    bool standaloneColorPass = false;
     bool colorCorrectionEnabled = false;
     ColorCorrectionPush colorCorrection {};
+    float encodingGamma = 1.f;
+
+    struct InsetOrigin {
+        u32 x = 0;
+        u32 y = 0;
+    };
+    InsetOrigin insetOrigins[2] {};
+    bool insetOriginsValid = false;
 
     Output getOutput() { return output; }
     Output getEyeOutput(u32 eye) { return eyeOutputs[eye]; }
+    Output getInsetOutput() const { return insetOutput; }
+    u32 getFovealInsetSize() const { return fovealInsetSize; }
 
     void destroy(VkContext const& ctx);
 };

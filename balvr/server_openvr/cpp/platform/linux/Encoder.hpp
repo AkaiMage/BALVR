@@ -7,11 +7,14 @@
 #include <type_traits>
 
 #include "EncodePipeline.h"
+#include "EncodePipelinePyrowave.h"
 #include "Renderer.hpp"
 
 #include "balvr_server/IDRScheduler.h"
 #include "balvr_server/Settings.h"
 #include "balvr_server/bindings.h"
+#include <algorithm>
+#include <cmath>
 #include <unistd.h>
 
 namespace balvr {
@@ -97,6 +100,9 @@ class Encoder {
         render::Renderer renderer;
         std::unique_ptr<VkFrame> frames[2];
         std::unique_ptr<EncodePipeline> encoders[2];
+        std::unique_ptr<EncodePipelinePyrowave> insetEncoder;
+        uint16_t insetOrigins[2][2] {};
+        bool insetReadyForFrame = false;
         // Whether the pass chain ends in a shader carrying the warp fold (ffr.comp or quad.comp).
         bool warpCapableChain = false;
         bool perEyeStreams = false;
@@ -117,6 +123,7 @@ class Encoder {
         ActiveEncodeSession& operator=(ActiveEncodeSession const&) = delete;
 
         ~ActiveEncodeSession() {
+            insetEncoder.reset();
             encoders[1].reset();
             encoders[0].reset();
             frames[1].reset();
@@ -136,7 +143,9 @@ class Encoder {
 public:
     // TODO: How are we supposed to match the physical device with direct mode?
     Encoder()
-        : vkCtx(std::vector<u8> {}) { }
+        : vkCtx(
+              std::vector<u8> {}, Settings_Instance() ? Settings_Instance()->m_nAdapterIndex : -1
+          ) { }
 
     void createImages(render::RendererCreateInfo rendererCI) {
         session.reset();
@@ -150,7 +159,12 @@ public:
 
         std::vector<render::PipelineCreateInfo> pipeCIs;
 
-        if (settings->m_enableColorCorrection)
+        // When foveated encoding is enabled, color correction and center-only sharpening are
+        // fused into ffr.comp (eliminating a full 5120x2560 read/write pass and peripheral
+        // sharpening ringing). Only add standalone color.comp when foveation is disabled.
+        bool const standaloneColor
+            = settings->m_enableColorCorrection && !settings->m_enableFoveatedEncoding;
+        if (standaloneColor)
             pipeCIs.push_back(makeColorCorrection(inExtent));
 
         // NOTE: This needs to be last as it needs to render into the output image
@@ -177,8 +191,21 @@ public:
         bool const perEye
             = (settings->m_codec != BALVR_CODEC_PYROWAVE) && (outExtent.width % 2 == 0);
         rendererCI.perEyeOutputs = perEye;
+        rendererCI.use10BitOutput
+            = (settings->m_codec == BALVR_CODEC_HEVC || settings->m_codec == BALVR_CODEC_AV1)
+            && settings->m_use10bitEncoder && vkCtx.meta.vendor != Vendor::Nvidia
+            && vkCtx.meta.feats.features.shaderStorageImageWriteWithoutFormat;
+#ifdef BALVR_HAS_PYROWAVE
+        if (perEye && settings->m_enableFoveatedEncoding && settings->m_fovealInsetSize > 0
+            && !settings->m_enableHdr) {
+            rendererCI.fovealInsetSize = settings->m_fovealInsetSize;
+        }
+#endif
         session.emplace(vkCtx, rendererCI, pipeCIs, warpCapable, perEye);
+        session->renderer.standaloneColorPass = standaloneColor;
         session->renderer.colorCorrectionEnabled = settings->m_enableColorCorrection;
+        session->renderer.encodingGamma
+            = (settings->m_encodingGamma > 1e-4) ? static_cast<float>(settings->m_encodingGamma) : 1.f;
         if (settings->m_enableColorCorrection) {
             session->renderer.colorCorrection = {
                 .brightness = settings->m_brightness,
@@ -252,6 +279,28 @@ public:
                     throw std::runtime_error("no usable encoder for the current settings");
                 }
             }
+#ifdef BALVR_HAS_PYROWAVE
+            u32 const insetSize = session->renderer.getFovealInsetSize();
+            if (insetSize > 0) {
+                try {
+                    session->insetEncoder = std::make_unique<EncodePipelinePyrowave>(
+                        vkCtx,
+                        session->renderer.getInsetOutput(),
+                        insetSize * 2,
+                        insetSize,
+                        true
+                    );
+                } catch (std::exception const& e) {
+                    Error("Foveal inset disabled: PyroWave inset encoder init failed (%s)", e.what());
+                    session->insetEncoder.reset();
+                }
+            }
+#endif
+        } else if (Settings_Instance()->m_codec == BALVR_CODEC_PYROWAVE) {
+            auto out = session->renderer.getOutput();
+            session->encoders[0] = std::make_unique<EncodePipelinePyrowave>(
+                vkCtx, out, outExtent.width, outExtent.height, false
+            );
         } else {
             auto out = session->renderer.getOutput();
             session->frames[0] = std::make_unique<VkFrame>(
@@ -325,6 +374,10 @@ public:
                 session->encoders[eye]->SetParams(eyeParams);
                 session->encoders[eye]->PushFrame(targetTimestampNs, idr);
             }
+            // Overlap PyroWave GPU compute inset encode with VCN hardware encode.
+            if (session->insetEncoder && session->insetReadyForFrame) {
+                session->insetEncoder->TransmitInset(targetTimestampNs, session->insetOrigins);
+            }
             for (u32 eye = 0; eye < 2; ++eye) {
                 balvr::FramePacket framePacket {};
                 if (!session->encoders[eye]->GetEncoded(framePacket)) {
@@ -350,15 +403,22 @@ public:
                 return;
             }
 
-            ParseFrameNals(
-                session->encoders[0]->GetCodec(),
-                framePacket.data,
-                framePacket.size,
-                targetTimestampNs,
-                framePacket.isIDR,
-                true,
-                0
-            );
+            int const codec = session->encoders[0]->GetCodec();
+            if (codec == BALVR_CODEC_PYROWAVE) {
+                VideoSend(
+                    targetTimestampNs, framePacket.data, framePacket.size, true, true, 0
+                );
+            } else {
+                ParseFrameNals(
+                    codec,
+                    framePacket.data,
+                    framePacket.size,
+                    targetTimestampNs,
+                    framePacket.isIDR,
+                    true,
+                    0
+                );
+            }
         }
     }
 
@@ -414,6 +474,45 @@ private:
             if (session->encoders[eye]) {
                 session->encoders[eye]->UpdateEyeCenterRoi(centers);
             }
+        }
+
+        // Compute per-eye 1:1 foveal inset origins matching Windows CEncoder::ComputeInsetRects.
+        session->insetReadyForFrame = false;
+        session->renderer.insetOriginsValid = false;
+        u32 const insetSize = session->renderer.getFovealInsetSize();
+        if (session->insetEncoder && insetSize > 0) {
+            auto const& foveation = settings->m_foveatedEncoding;
+            long const size = static_cast<long>(insetSize);
+            for (int eye = 0; eye < 2; ++eye) {
+                long start[2];
+                for (int a = 0; a < 2; ++a) {
+                    double const resolution = foveation.encodedViewResolution[a];
+                    double const content = resolution * foveation.viewRatio[a];
+                    double const centerSize = foveation.centerSize[a];
+                    double const edgeRatio = foveation.edgeRatio[a];
+                    double const shift = centers[eye][a];
+                    double const c0 = (1.0 - centerSize) / 2.0;
+                    double const c2 = (edgeRatio - 1.0) * centerSize + 1.0;
+                    double const lo = c0 * (shift + 1.0) / c2;
+                    double const hi = c0 * (shift - 1.0) / c2 + 1.0;
+                    long const q = std::lround(lo * content + ((hi - lo) * content - size) / 2.0);
+                    start[a] = std::clamp(
+                        q, 0L, static_cast<long>(foveation.encodedViewResolution[a]) - size
+                    );
+                }
+                long const x = eye == 0
+                    ? start[0]
+                    : static_cast<long>(foveation.encodedViewResolution[0]) - start[0] - size;
+                long const y = start[1];
+                session->insetOrigins[eye][0] = static_cast<uint16_t>(x);
+                session->insetOrigins[eye][1] = static_cast<uint16_t>(y);
+                session->renderer.insetOrigins[eye] = {
+                    .x = static_cast<u32>(x),
+                    .y = static_cast<u32>(y),
+                };
+            }
+            session->insetReadyForFrame = true;
+            session->renderer.insetOriginsValid = true;
         }
 
         ReportEncoderFoveationCenters(

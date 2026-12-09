@@ -2,7 +2,7 @@
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout (binding = 0) uniform sampler2D in_img;
-layout (binding = 1, rgba8) uniform writeonly image2D out_img;
+layout (binding = 1) uniform writeonly image2D out_img;
 
 layout (constant_id = 0) const float eyeSizeRatioX = 0.;
 layout (constant_id = 1) const float eyeSizeRatioY = 0.;
@@ -15,31 +15,36 @@ const vec2 eyeSizeRatio = vec2(eyeSizeRatioX, eyeSizeRatioY);
 const vec2 centerSize = vec2(centerSizeX, centerSizeY);
 const vec2 edgeRatio = vec2(edgeRatioX, edgeRatioY);
 
-// The outermost encoded pixels cover about twice edgeRatio source texels per axis.
 const int MAX_TAPS_PER_AXIS = 16;
-// Each bilinear tap spans a bit over one texel, so a footprint up to a quarter texel past a
-// whole count keeps that tap count. This also keeps the 1:1 center at one tap despite float
-// error. Measured against an exact box filter, tighter or looser values blur or alias more.
 const float FOOTPRINT_TOLERANCE = .25;
+const float SATURATION_KNEE = .5;
 
-// Rotational reprojection from the pose the frame was rendered with to the
-// newest tracking pose, folded into this pass so the warp costs no extra
-// resample. rotation is the source-from-destination view rotation
-// (R_render^T * R_latest), applied to each output pixel's view ray.
-// Tangents are (tanLeft, tanRight, tanUp, tanDown) per eye; view space is
-// +x right, +y up, forward -z; image v grows downward so v=0 maps to tan(up).
-// enabled == 0 leaves this shader's output bit-identical to the unwarped one.
-// The per-eye foveation center shifts follow the warp in the same block, since
-// a shader can declare only one push-constant block. Offsets match
-// PushConstants in Renderer.hpp.
+// Offsets match PushConstants in Renderer.hpp (112 bytes).
 layout (push_constant) uniform PushConstants {
-    mat4 rotation;
-    vec4 leftTans;
-    vec4 rightTans;
-    uint enabled;
-    layout (offset = 112) vec2 centerShiftLeft;
-    layout (offset = 120) vec2 centerShiftRight;
+    layout (offset = 0)   vec4 rotationQuat;
+    layout (offset = 16)  vec4 leftTans;
+    layout (offset = 32)  vec4 rightTans;
+    layout (offset = 48)  vec2 centerShiftLeft;
+    layout (offset = 56)  vec2 centerShiftRight;
+    layout (offset = 64)  uint warpEnabled;
+    layout (offset = 68)  uint colorEnabled;
+    layout (offset = 72)  float brightness;
+    layout (offset = 76)  float contrast;
+    layout (offset = 80)  float saturation;
+    layout (offset = 84)  float invGamma;
+    layout (offset = 88)  float sharpening;
+    layout (offset = 92)  float red;
+    layout (offset = 96)  float green;
+    layout (offset = 100) float blue;
+    layout (offset = 104) float invEncodingGamma;
+    layout (offset = 108) uint _pad;
 } pc;
+
+vec3 RotateByQuat(vec4 q, vec3 v)
+{
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
 
 // eyeUV must be in true left-to-right orientation (not the mirrored space
 // TextureToEyeUV produces for the right eye).
@@ -47,68 +52,52 @@ vec2 WarpEyeUV(vec2 eyeUV, bool isRightEye)
 {
     vec4 tans = isRightEye ? pc.rightTans : pc.leftTans;
     vec3 ray = vec3(mix(tans.x, tans.y, eyeUV.x), mix(tans.z, tans.w, eyeUV.y), -1.);
-    vec3 src = mat3(pc.rotation) * ray;
+    vec3 src = RotateByQuat(pc.rotationQuat, ray);
     vec2 ndc = src.xy / -src.z;
     return vec2((ndc.x - tans.x) / (tans.y - tans.x), (ndc.y - tans.z) / (tans.w - tans.z));
 }
 
 vec2 TextureToEyeUV(vec2 textureUV, bool isRightEye)
 {
-    // flip distortion horizontally for right eye
-    // left: x * 2; right: (1 - x) * 2
     return vec2((textureUV.x + float(isRightEye) * (1. - 2. * textureUV.x)) * 2., textureUV.y);
 }
 
 vec2 EyeToTextureUV(vec2 eyeUV, bool isRightEye)
 {
-    // saturate is used to avoid color bleeding between the two sides of the texture or with the
-    // black border when filtering
-    // vec2 clampedUV = saturate(eyeUV);
-    // left: x / 2; right 1 - (x / 2)
-    // return vec2(clampedUV.x / 2. + float(isRightEye) * (1. - clampedUV.x), clampedUV.y);
     return vec2(eyeUV.x * .5 + float(isRightEye) * (1. - eyeUV.x), eyeUV.y);
 }
 
-float CompressAxis(float eyeUV, float centerSizeAxis, float centerShiftAxis, float edgeRatioAxis)
+// Analytical evaluation of CompressAxis(u) AND its exact derivative d(CompressAxis)/du.
+vec2 CompressAxisAndSlope(float u, float centerSizeAxis, float centerShiftAxis, float edgeRatioAxis)
 {
-    float c0 = (1. - centerSizeAxis) * .5;
-    float c1 = (edgeRatioAxis - 1.) * c0 * (centerShiftAxis + 1.) / edgeRatioAxis;
-    float c2 = (edgeRatioAxis - 1.) * centerSizeAxis + 1.;
+    float c0 = (1.0 - centerSizeAxis) * 0.5;
+    float invEdge = 1.0 / edgeRatioAxis;
+    float c2 = (edgeRatioAxis - 1.0) * centerSizeAxis + 1.0;
+    float invC2 = 1.0 / c2;
+    float loBound = c0 * (centerShiftAxis + 1.0) * invC2;
+    float hiBound = c0 * (centerShiftAxis - 1.0) * invC2 + 1.0;
+    float slopeCenter = c2 * invEdge;
+    float k = c2 - slopeCenter;
 
-    float loBound = c0 * (centerShiftAxis + 1.) / c2;
-    float hiBound = c0 * (centerShiftAxis - 1.) / c2 + 1.;
-    float center = eyeUV * c2 / edgeRatioAxis + c1;
-
-    if (eyeUV < loBound) {
-        float d2 = eyeUV * c2;
-        float g1 = eyeUV / max(loBound, 1e-6);
-        return g1 * center + (1. - g1) * d2;
+    if (u < loBound) {
+        float t = u / max(loBound, 1e-6);
+        return vec2(u * (c2 + k * (1.0 - t)), c2 + k * (1.0 - 2.0 * t));
     }
-
-    if (eyeUV > hiBound) {
-        float d3 = (eyeUV - 1.) * c2 + 1.;
-        float g2 = (1. - eyeUV) / max(1. - hiBound, 1e-6);
-        return g2 * center + (1. - g2) * d3;
+    if (u > hiBound) {
+        float v = 1.0 - u;
+        float t = v / max(1.0 - hiBound, 1e-6);
+        return vec2(1.0 - v * (c2 + k * (1.0 - t)), c2 + k * (1.0 - 2.0 * t));
     }
-
-    return center;
+    float c1 = k * loBound;
+    return vec2(u * slopeCenter + c1, slopeCenter);
 }
 
-// This eye's source UV (mirrored for the right eye) sampled for an eye-space output position,
-// including the warp.
-vec2 SourceEyeUV(vec2 eyeUV, vec2 centerShift, bool isRightEye)
+vec2 SourceEyeUVWarped(vec2 eyeUV, vec2 centerShift, bool isRightEye)
 {
     vec2 compressedUV = vec2(
-        CompressAxis(eyeUV.x, centerSize.x, centerShift.x, edgeRatio.x),
-        CompressAxis(eyeUV.y, centerSize.y, centerShift.y, edgeRatio.y)
+        CompressAxisAndSlope(eyeUV.x, centerSize.x, centerShift.x, edgeRatio.x).x,
+        CompressAxisAndSlope(eyeUV.y, centerSize.y, centerShift.y, edgeRatio.y).x
     );
-
-    if (pc.enabled == 0) {
-        return compressedUV;
-    }
-
-    // compressedUV is in the mirrored per-eye space for the right eye;
-    // the ray math needs true orientation, so unmirror, warp, remirror.
     vec2 warpUV = compressedUV;
     if (isRightEye) {
         warpUV.x = 1. - warpUV.x;
@@ -120,47 +109,137 @@ vec2 SourceEyeUV(vec2 eyeUV, vec2 centerShift, bool isRightEye)
     return warpUV;
 }
 
+vec3 SaturateWithinGamut(vec3 pixel, vec3 gains)
+{
+    vec3 boost = max(mix(vec3(dot(pixel, vec3(0.299, 0.587, 0.114))), pixel, vec3(pc.saturation)), pixel) - pixel;
+    vec3 headroom = max(1. - pixel * gains, 1e-5);
+    vec3 share = boost * gains / headroom;
+    float demand = max(share.r, max(share.g, share.b));
+    if (demand > SATURATION_KNEE) {
+        float used = SATURATION_KNEE
+            + (1. - SATURATION_KNEE) * (1. - exp((SATURATION_KNEE - demand) / (1. - SATURATION_KNEE)));
+        boost *= used / demand;
+    }
+    return (pixel + boost) * gains;
+}
+
 void main()
 {
     ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
     vec2 outSize = vec2(imageSize(out_img));
-    vec2 uv = (vec2(pos) + 0.5f) / outSize;
+    if (pos.x >= int(outSize.x) || pos.y >= int(outSize.y)) {
+        return;
+    }
+    vec2 uv = (vec2(pos) + 0.5) / outSize;
 
     bool isRightEye = uv.x > 0.5;
     vec2 eyeUV = TextureToEyeUV(uv, isRightEye) / eyeSizeRatio;
     vec2 centerShift = isRightEye ? pc.centerShiftRight : pc.centerShiftLeft;
 
     vec2 sourceEyeSize = vec2(textureSize(in_img, 0)) * vec2(.5, 1.);
+    vec2 invSrcSize = 1.0 / sourceEyeSize;
+    vec2 lo = 0.5 * invSrcSize;
+    vec2 hi = 1.0 - lo;
 
-    // Box-filter the source area this output pixel covers. A peripheral pixel spans
-    // several source texels per axis; one bilinear tap reads only 2x2 of them, which
-    // aliases and shimmers as content or the warp moves. Taps sit at most one texel
-    // apart along each edge of the pixel's source parallelogram, whose sides are the
-    // source-space spans of one output pixel step in x and in y.
-    vec2 halfPixel = .5 / (outSize * vec2(.5, 1.) * eyeSizeRatio);
-    vec2 halfX = vec2(halfPixel.x, 0.);
-    vec2 halfY = vec2(0., halfPixel.y);
-    vec2 center = SourceEyeUV(eyeUV, centerShift, isRightEye);
-    vec2 spanX = SourceEyeUV(eyeUV + halfX, centerShift, isRightEye)
-        - SourceEyeUV(eyeUV - halfX, centerShift, isRightEye);
-    vec2 spanY = SourceEyeUV(eyeUV + halfY, centerShift, isRightEye)
-        - SourceEyeUV(eyeUV - halfY, centerShift, isRightEye);
-    vec2 footprint = vec2(length(spanX * sourceEyeSize), length(spanY * sourceEyeSize));
-    ivec2 taps = clamp(ivec2(ceil(footprint - FOOTPRINT_TOLERANCE)), 1, MAX_TAPS_PER_AXIS);
+    vec2 center;
+    vec2 footPx;
+    vec3 pixel;
 
-    // Stay half a texel inside this eye. The sampler addresses eRepeat, so a tap
-    // past the edge would wrap to the opposite edge or the other eye.
-    vec2 lo = .5 / sourceEyeSize;
-    vec2 hi = 1. - lo;
+    if (pc.warpEnabled == 0u) {
+        // Unwarped fast path: exact continuous area-box filter with texel-aligned hardware
+        // bilinear pair folding (matches Windows shared/vk/shaders/ffr.comp).
+        vec2 pixelStep = 1.0 / (outSize * vec2(0.5, 1.0) * eyeSizeRatio);
+        vec2 csX = CompressAxisAndSlope(eyeUV.x, centerSize.x, centerShift.x, edgeRatio.x);
+        vec2 csY = CompressAxisAndSlope(eyeUV.y, centerSize.y, centerShift.y, edgeRatio.y);
+        center = vec2(csX.x, csY.x);
+        footPx = max(abs(vec2(csX.y, csY.y) * pixelStep) * sourceEyeSize, vec2(1.0));
 
-    vec4 sum = vec4(0.);
-    for (int y = 0; y < taps.y; y++) {
-        for (int x = 0; x < taps.x; x++) {
-            // Zero offset for a single tap, so the 1:1 center samples exactly as before.
-            vec2 offset = (vec2(x, y) + .5) / vec2(taps) - .5;
-            vec2 tapUV = clamp(center + spanX * offset.x + spanY * offset.y, lo, hi);
-            sum += textureLod(in_img, EyeToTextureUV(tapUV, isRightEye), 0.);
+        if (footPx.x <= 1.001 && footPx.y <= 1.001) {
+            pixel = textureLod(in_img, EyeToTextureUV(clamp(center, lo, hi), isRightEye), 0.).rgb;
+        } else {
+            vec2 cx = clamp(center * sourceEyeSize, vec2(0.5), sourceEyeSize - vec2(0.5));
+            vec2 halfW = min(footPx, vec2(float(MAX_TAPS_PER_AXIS))) * 0.5;
+            vec2 L = max(cx - halfW, vec2(0.0));
+            vec2 R = min(cx + halfW, sourceEyeSize);
+            ivec2 j0 = ivec2(floor(L));
+            ivec2 j1 = max(j0, ivec2(ceil(R)) - 1);
+
+            vec3 sum = vec3(0.0);
+            float wSum = 0.0;
+            for (int jy = j0.y; jy <= j1.y; jy += 2) {
+                float wy0 = min(R.y, float(jy + 1)) - max(L.y, float(jy));
+                float wy1 = (jy + 1 <= j1.y) ? (min(R.y, float(jy + 2)) - max(L.y, float(jy + 1))) : 0.0;
+                float wy = wy0 + wy1;
+                float uvY = (float(jy) + 0.5 + wy1 / max(wy, 1e-6)) * invSrcSize.y;
+                for (int jx = j0.x; jx <= j1.x; jx += 2) {
+                    float wx0 = min(R.x, float(jx + 1)) - max(L.x, float(jx));
+                    float wx1 = (jx + 1 <= j1.x) ? (min(R.x, float(jx + 2)) - max(L.x, float(jx + 1))) : 0.0;
+                    float wx = wx0 + wx1;
+                    float uvX = (float(jx) + 0.5 + wx1 / max(wx, 1e-6)) * invSrcSize.x;
+                    float w = wx * wy;
+                    sum += w * textureLod(in_img, EyeToTextureUV(vec2(uvX, uvY), isRightEye), 0.).rgb;
+                    wSum += w;
+                }
+            }
+            pixel = sum / max(wSum, 1e-6);
+        }
+    } else {
+        vec2 halfPixel = .5 / (outSize * vec2(.5, 1.) * eyeSizeRatio);
+        vec2 halfX = vec2(halfPixel.x, 0.);
+        vec2 halfY = vec2(0., halfPixel.y);
+        center = SourceEyeUVWarped(eyeUV, centerShift, isRightEye);
+        vec2 spanX = SourceEyeUVWarped(eyeUV + halfX, centerShift, isRightEye)
+            - SourceEyeUVWarped(eyeUV - halfX, centerShift, isRightEye);
+        vec2 spanY = SourceEyeUVWarped(eyeUV + halfY, centerShift, isRightEye)
+            - SourceEyeUVWarped(eyeUV - halfY, centerShift, isRightEye);
+        footPx = max(vec2(length(spanX * sourceEyeSize), length(spanY * sourceEyeSize)), vec2(1.0));
+        ivec2 taps = clamp(ivec2(ceil(footPx - FOOTPRINT_TOLERANCE)), 1, MAX_TAPS_PER_AXIS);
+
+        vec3 sum = vec3(0.);
+        for (int y = 0; y < taps.y; y++) {
+            for (int x = 0; x < taps.x; x++) {
+                vec2 offset = (vec2(x, y) + .5) / vec2(taps) - .5;
+                vec2 tapUV = clamp(center + spanX * offset.x + spanY * offset.y, lo, hi);
+                sum += textureLod(in_img, EyeToTextureUV(tapUV, isRightEye), 0.).rgb;
+            }
+        }
+        pixel = sum / float(taps.x * taps.y);
+    }
+
+    // Smoothly faded center-only unsharp-mask sharpening: 100% across the 1:1 foveal center,
+    // gliding smoothly to 0% over maxFoot in [1.0, 3.0] so the periphery never rings.
+    if (pc.colorEnabled != 0u && pc.sharpening != 0.0) {
+        float maxFoot = max(footPx.x, footPx.y);
+        float sharpEff = pc.sharpening * smoothstep(3.0, 1.0, maxFoot);
+        if (sharpEff > 1e-4) {
+            vec2 cUV = clamp(center, lo, hi);
+            vec2 dUV = footPx * invSrcSize;
+            vec3 nbSum =
+                  textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(-dUV.x, -dUV.y), lo, hi), isRightEye), 0.).rgb
+                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(   0.0, -dUV.y), lo, hi), isRightEye), 0.).rgb
+                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(+dUV.x, -dUV.y), lo, hi), isRightEye), 0.).rgb
+                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(+dUV.x,    0.0), lo, hi), isRightEye), 0.).rgb
+                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(+dUV.x, +dUV.y), lo, hi), isRightEye), 0.).rgb
+                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(   0.0, +dUV.y), lo, hi), isRightEye), 0.).rgb
+                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(-dUV.x, +dUV.y), lo, hi), isRightEye), 0.).rgb
+                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(-dUV.x,    0.0), lo, hi), isRightEye), 0.).rgb;
+            pixel += (pixel - nbSum * 0.125) * sharpEff;
         }
     }
-    imageStore(out_img, pos, sum / float(taps.x * taps.y));
+
+    if (pc.colorEnabled != 0u) {
+        pixel += pc.brightness;
+        pixel = (pixel - 0.5) * pc.contrast + 0.5;
+        pixel = SaturateWithinGamut(pixel, vec3(pc.red, pc.green, pc.blue));
+        pixel = clamp(pixel, 0., 1.);
+        if (pc.invGamma != 1.0) {
+            pixel = pow(pixel, vec3(pc.invGamma));
+        }
+    }
+
+    if (pc.invEncodingGamma != 1.0) {
+        pixel = pow(clamp(pixel, 0., 1.), vec3(pc.invEncodingGamma));
+    }
+
+    imageStore(out_img, pos, vec4(clamp(pixel, 0., 1.), 1.));
 }

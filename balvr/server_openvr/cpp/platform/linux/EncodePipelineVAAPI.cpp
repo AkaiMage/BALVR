@@ -280,9 +280,15 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     encoder_ctx->pix_fmt = AV_PIX_FMT_VAAPI;
     encoder_ctx->max_b_frames = 0;
     encoder_ctx->color_range = AVCOL_RANGE_JPEG;
-    encoder_ctx->color_primaries = AVCOL_PRI_BT709;
-    encoder_ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
-    encoder_ctx->colorspace = AVCOL_SPC_BT709;
+    if (settings->m_enableHdr) {
+        encoder_ctx->color_primaries = AVCOL_PRI_BT2020;
+        encoder_ctx->color_trc = AVCOL_TRC_SMPTE2084;
+        encoder_ctx->colorspace = AVCOL_SPC_BT2020_NCL;
+    } else {
+        encoder_ctx->color_primaries = AVCOL_PRI_BT709;
+        encoder_ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
+        encoder_ctx->colorspace = AVCOL_SPC_BT709;
+    }
 
     // The manager reports a target only once per change, so a rebuild mid
     // session has to reuse the last one. Per-eye streams each get half of the
@@ -398,7 +404,8 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     inputs->next = NULL;
 
     std::string filters = "scale_vaapi=w=" + std::to_string(width) + ":h=" + std::to_string(height)
-        + ":out_range=full:out_color_matrix=bt709:format=";
+        + ":out_range=full:out_color_matrix="
+        + (settings->m_enableHdr ? "bt2020nc" : "bt709") + ":format=";
     if ((Settings_Instance()->m_codec == BALVR_CODEC_HEVC
          || Settings_Instance()->m_codec == BALVR_CODEC_AV1)
         && Settings_Instance()->m_use10bitEncoder) {

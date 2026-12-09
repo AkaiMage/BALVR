@@ -911,9 +911,8 @@ pub struct EncoderConfig {
     )]
     pub enable_vbaq: bool,
 
-    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(help = r#"CBR: Constant BitRate mode. This is recommended.
-VBR: Variable BitRate mode. Not commended because it may throw off the adaptive bitrate algorithm. This is only supported on Windows and only with AMD/Nvidia GPUs"#))]
+VBR: Variable BitRate mode. Not recommended because it may throw off the adaptive bitrate algorithm."#))]
     #[schema(flag = "stream-restart")]
     pub rate_control_mode: RateControlMode,
 
@@ -1549,7 +1548,6 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     #[schema(gui(slider(min = 60.0, max = 240.0)), suffix = "Hz")]
     pub preferred_fps: f32,
 
-    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(
         display_name = "Graphics adapter",
         help = "GPU that encodes the stream. Pick the same card SteamVR is using. A mismatch on a PC with both an AMD and an NVIDIA card makes encoding fail. Changing this restarts SteamVR."

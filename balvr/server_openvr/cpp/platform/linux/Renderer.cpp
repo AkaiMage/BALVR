@@ -131,12 +131,18 @@ static bool filter_modifier(uint64_t modifier) {
     return true;
 }
 
+#ifndef DRM_FORMAT_XRGB2101010
+#define DRM_FORMAT_XRGB2101010 0x30335258u
+#endif
+
 static u32 to_drm_format(vk::Format format) {
     switch (format) {
     case vk::Format::eB8G8R8A8Unorm:
         return DRM_FORMAT_ARGB8888;
     case vk::Format::eR8G8B8A8Unorm:
         return DRM_FORMAT_ABGR8888;
+    case vk::Format::eA2R10G10B10UnormPack32:
+        return DRM_FORMAT_XRGB2101010;
     default:
         // assert(false);
         return DRM_FORMAT_INVALID;
@@ -505,10 +511,22 @@ Renderer::Renderer(
     // VAAPI imports through DRM-PRIME and wants a dma-buf; NvEnc imports
     // through CUDA interop and wants an opaque fd.
     perEyeOutputs = createInfo.perEyeOutputs;
+    bool can10Bit = createInfo.use10BitOutput
+        && vkCtx.meta.feats.features.shaderStorageImageWriteWithoutFormat;
+    if (can10Bit) {
+        auto const fmtProps
+            = vkCtx.physDev.getFormatProperties(vk::Format::eA2R10G10B10UnormPack32);
+        can10Bit = static_cast<bool>(
+            fmtProps.optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage
+        );
+    }
+    auto const outputFormat
+        = can10Bit ? vk::Format::eA2R10G10B10UnormPack32 : stagingImgCI.format;
     auto const outputHandleType
         = vkCtx.meta.vendor == Vendor::Nvidia ? HandleType::OpaqueFd : HandleType::DmaBuf;
     if (perEyeOutputs) {
         auto sbsImgCI = stagingImgCI;
+        sbsImgCI.format = outputFormat;
         sbsImgCI.extent.width = createInfo.outputExtent.width;
         sbsImgCI.extent.height = createInfo.outputExtent.height;
         sbsImgCI.usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc;
@@ -520,11 +538,22 @@ Renderer::Renderer(
         };
         for (u32 e = 0; e < 2; ++e) {
             eyeOutputs[e]
-                = createOutputImage(vkCtx, perEyeExtent, stagingImgCI.format, outputHandleType);
+                = createOutputImage(vkCtx, perEyeExtent, outputFormat, outputHandleType);
+        }
+
+        if (createInfo.fovealInsetSize > 0) {
+            fovealInsetSize = createInfo.fovealInsetSize;
+            vk::Extent2D const insetExtent {
+                .width = fovealInsetSize * 2,
+                .height = fovealInsetSize,
+            };
+            insetOutput = createOutputImage(
+                vkCtx, insetExtent, outputFormat, HandleType::DmaBuf
+            );
         }
     } else {
         output = createOutputImage(
-            vkCtx, createInfo.outputExtent, stagingImgCI.format, outputHandleType
+            vkCtx, createInfo.outputExtent, outputFormat, outputHandleType
         );
     }
 
@@ -750,10 +779,32 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
 
     prev = stageOut;
 
-    PushConstants const pushConstants {
-        .warp = warpParams,
-        .centerShifts = foveationCenterShifts,
-    };
+    PushConstants pushConstants {};
+    memcpy(pushConstants.rotationQuat, warpParams.rotationQuat, sizeof(pushConstants.rotationQuat));
+    memcpy(pushConstants.leftTans, warpParams.leftTans, sizeof(pushConstants.leftTans));
+    memcpy(pushConstants.rightTans, warpParams.rightTans, sizeof(pushConstants.rightTans));
+    memcpy(
+        pushConstants.centerShiftLeft,
+        foveationCenterShifts.left,
+        sizeof(pushConstants.centerShiftLeft)
+    );
+    memcpy(
+        pushConstants.centerShiftRight,
+        foveationCenterShifts.right,
+        sizeof(pushConstants.centerShiftRight)
+    );
+    pushConstants.warpEnabled = warpParams.enabled;
+    pushConstants.colorEnabled = (!standaloneColorPass && colorCorrectionEnabled) ? 1u : 0u;
+    pushConstants.brightness = colorCorrection.brightness;
+    pushConstants.contrast = colorCorrection.contrast;
+    pushConstants.saturation = colorCorrection.saturation;
+    pushConstants.invGamma
+        = (colorCorrection.gamma > 1e-4f) ? (1.f / colorCorrection.gamma) : 1.f;
+    pushConstants.sharpening = colorCorrection.sharpening;
+    pushConstants.red = colorCorrection.red;
+    pushConstants.green = colorCorrection.green;
+    pushConstants.blue = colorCorrection.blue;
+    pushConstants.invEncodingGamma = (encodingGamma > 1e-4f) ? (1.f / encodingGamma) : 1.f;
 
     for (usize pipeIdx = 0; pipeIdx < pipes.size(); ++pipeIdx) {
         Image* finalTarget = perEyeOutputs ? &sbsOutput : &output.image;
@@ -787,8 +838,8 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
             vk::PipelineStageFlagBits::eComputeShader
         );
 
-        // The color pass is always first and does not sample the warp block.
-        if (pipeIdx == 0 && colorCorrectionEnabled) {
+        // A standalone color.comp pass (only used when foveation is disabled) is always first.
+        if (pipeIdx == 0 && standaloneColorPass) {
             pipes[pipeIdx].render(
                 vkCtx,
                 cmdBuf,
@@ -820,9 +871,19 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
             vk::AccessFlagBits::eTransferRead,
             barriers
         );
+        bool const copyInset = (fovealInsetSize > 0 && insetOriginsValid);
         for (u32 e = 0; e < 2; ++e) {
             transitionImage(
                 eyeOutputs[e].image,
+                vk::ImageLayout::eTransferDstOptimal,
+                vk::AccessFlagBits::eNone,
+                vk::AccessFlagBits::eTransferWrite,
+                barriers
+            );
+        }
+        if (copyInset) {
+            transitionImage(
+                insetOutput.image,
                 vk::ImageLayout::eTransferDstOptimal,
                 vk::AccessFlagBits::eNone,
                 vk::AccessFlagBits::eTransferWrite,
@@ -865,9 +926,54 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
             cmdBuf.copyImage2KHR(copyInfo, vkCtx.dispatch);
         }
 
+        if (copyInset) {
+            vk::ImageCopy2KHR regions[2];
+            for (u32 e = 0; e < 2; ++e) {
+                regions[e] = {
+                    .srcSubresource {
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .mipLevel = 0,
+                        .baseArrayLayer = 0,
+                        .layerCount = 1,
+                    },
+                    .srcOffset {
+                        .x = static_cast<int32_t>(e * eyeOutW + insetOrigins[e].x),
+                        .y = static_cast<int32_t>(insetOrigins[e].y),
+                        .z = 0,
+                    },
+                    .dstSubresource {
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .mipLevel = 0,
+                        .baseArrayLayer = 0,
+                        .layerCount = 1,
+                    },
+                    .dstOffset { .x = static_cast<int32_t>(e * fovealInsetSize), .y = 0, .z = 0 },
+                    .extent { .width = fovealInsetSize, .height = fovealInsetSize, .depth = 1 },
+                };
+            }
+            vk::CopyImageInfo2KHR insetCopy {
+                .srcImage = sbsOutput.image,
+                .srcImageLayout = sbsOutput.layout,
+                .dstImage = insetOutput.image.image,
+                .dstImageLayout = insetOutput.image.layout,
+                .regionCount = 2,
+                .pRegions = regions,
+            };
+            cmdBuf.copyImage2KHR(insetCopy, vkCtx.dispatch);
+        }
+
         for (u32 e = 0; e < 2; ++e) {
             transitionImage(
                 eyeOutputs[e].image,
+                vk::ImageLayout::eGeneral,
+                vk::AccessFlagBits::eTransferWrite,
+                vk::AccessFlagBits::eMemoryRead,
+                barriers
+            );
+        }
+        if (copyInset) {
+            transitionImage(
+                insetOutput.image,
                 vk::ImageLayout::eGeneral,
                 vk::AccessFlagBits::eTransferWrite,
                 vk::AccessFlagBits::eMemoryRead,
@@ -933,6 +1039,9 @@ void Renderer::destroy(VkContext const& ctx) {
     ctx.dev.destroy(timestampPool);
 
     if (perEyeOutputs) {
+        if (fovealInsetSize > 0) {
+            insetOutput.destroy(ctx);
+        }
         sbsOutput.destroy(ctx);
         for (u32 e = 0; e < 2; ++e) {
             eyeOutputs[e].destroy(ctx);
