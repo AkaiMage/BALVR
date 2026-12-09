@@ -3888,5 +3888,7 @@ fn game_audio_sample_rate(audio: &AudioConfig) -> ConResult<u32> {
 
 #[cfg(not(target_os = "windows"))]
 fn game_audio_sample_rate(_: &AudioConfig) -> ConResult<u32> {
-    Ok(44100)
+    // Match PipeWire's native graph rate and Pico 4 Enterprise's 48 kHz hardware DAC to avoid
+    // fractional 48k -> 44.1k -> 48k resampling jitter (235.2 samples per 256-sample quantum).
+    Ok(48000)
 }

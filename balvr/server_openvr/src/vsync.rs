@@ -309,7 +309,9 @@ extern "C" fn pace_after_present(throttle_frames: u32) {
         return;
     };
 
-    let until = last_tick + interval * (1 + throttle_frames);
+    let until = (last_tick + interval * (1 + throttle_frames))
+        .checked_sub(RUNNING_START)
+        .unwrap_or(last_tick + interval * (1 + throttle_frames));
     let now = Instant::now();
     if until > now {
         sleep_precise(until - now);
