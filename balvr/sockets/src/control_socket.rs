@@ -158,6 +158,20 @@ impl FramedReader {
                         match socket.read(&mut buf[*filled..]) {
                             Ok(0) => con_bail!("Control socket closed by peer"),
                             Ok(count) => {
+                                #[cfg(target_os = "linux")]
+                                {
+                                    use std::os::fd::AsRawFd;
+                                    let one: libc::c_int = 1;
+                                    unsafe {
+                                        libc::setsockopt(
+                                            socket.as_raw_fd(),
+                                            libc::IPPROTO_TCP,
+                                            libc::TCP_QUICKACK,
+                                            &one as *const _ as *const libc::c_void,
+                                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                                        );
+                                    }
+                                }
                                 *filled += count;
                                 if *filled < FRAMED_PREFIX_LENGTH && Instant::now() >= deadline {
                                     return balvr_common::try_again();
@@ -184,6 +198,20 @@ impl FramedReader {
                         match socket.read(&mut self.buffer[*filled..target_len]) {
                             Ok(0) => con_bail!("Control socket closed by peer"),
                             Ok(count) => {
+                                #[cfg(target_os = "linux")]
+                                {
+                                    use std::os::fd::AsRawFd;
+                                    let one: libc::c_int = 1;
+                                    unsafe {
+                                        libc::setsockopt(
+                                            socket.as_raw_fd(),
+                                            libc::IPPROTO_TCP,
+                                            libc::TCP_QUICKACK,
+                                            &one as *const _ as *const libc::c_void,
+                                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                                        );
+                                    }
+                                }
                                 *filled += count;
                                 if *filled < target_len && Instant::now() >= deadline {
                                     return balvr_common::try_again();
