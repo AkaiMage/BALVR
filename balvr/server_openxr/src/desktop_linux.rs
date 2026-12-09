@@ -207,6 +207,11 @@ trait DesktopSessionSink: Send + Sync {
     );
     fn set_desktop_decoder_config(&self, stream: u8, codec: CodecType, config_nal: Vec<u8>);
     fn publish_desktop_streams(&self, streams: DesktopStreams);
+    fn publish_pc_composite_textures(
+        &self,
+        _textures: Vec<balvr_packets::overlay_ipc::PcCompositeTextureInfo>,
+    ) {
+    }
     fn desktop_bitrate_bps(&self) -> u64;
 }
 
@@ -296,6 +301,16 @@ impl DesktopSessionSink for OverlayIpcSink {
         );
     }
 
+    fn publish_pc_composite_textures(
+        &self,
+        textures: Vec<balvr_packets::overlay_ipc::PcCompositeTextureInfo>,
+    ) {
+        let _ = overlay_ipc::write_to_server(
+            &mut *self.writer.lock(),
+            &OverlayIpcToServer::PcCompositeTextures(textures),
+        );
+    }
+
     fn desktop_bitrate_bps(&self) -> u64 {
         self.bitrate_bps.load(Ordering::Relaxed)
     }
@@ -348,6 +363,24 @@ struct MappedWindow {
 struct SharedCatalog {
     streams: Vec<CapturedStreamMeta>,
     windows: Vec<MappedWindow>,
+    pc_textures: Vec<balvr_packets::overlay_ipc::PcCompositeTextureInfo>,
+}
+
+fn upsert_pc_texture(
+    sink: &Arc<dyn DesktopSessionSink>,
+    catalog: &Arc<Mutex<SharedCatalog>>,
+    info: balvr_packets::overlay_ipc::PcCompositeTextureInfo,
+) {
+    let textures = {
+        let mut cat = catalog.lock();
+        if let Some(existing) = cat.pc_textures.iter_mut().find(|t| t.source == info.source) {
+            *existing = info;
+        } else {
+            cat.pc_textures.push(info);
+        }
+        cat.pc_textures.clone()
+    };
+    sink.publish_pc_composite_textures(textures);
 }
 
 struct KWinCatalogReceiver {
@@ -681,12 +714,14 @@ fn query_non_kde_windows(
 
 struct WlShmEncoderState {
     stream_idx: u8,
+    source_id: StreamSourceId,
     params: EncodeParams,
     sink: Arc<dyn DesktopSessionSink>,
     catalog: Arc<Mutex<SharedCatalog>>,
     active: Arc<AtomicBool>,
     idr_flags: Arc<Mutex<Vec<bool>>>,
     encoder: *mut c_void,
+    shm_overlay: Option<ShmOverlayBuffer>,
     cb_state: Box<CallbackState>,
     enc_w: u32,
     enc_h: u32,
@@ -715,6 +750,36 @@ unsafe extern "C" fn on_wl_shm_frame(
     }
     let state = unsafe { &mut *(userdata as *mut WlShmEncoderState) };
     if !state.active.load(Ordering::Acquire) {
+        return;
+    }
+    if state.params.pc_composite_only {
+        let px_fmt = pixel_format as u32;
+        let need_new = state
+            .shm_overlay
+            .as_ref()
+            .is_none_or(|b| b.width != width || b.height != height);
+        if need_new {
+            state.shm_overlay = ShmOverlayBuffer::new(width, height, px_fmt);
+            if let Some(buf) = &state.shm_overlay {
+                upsert_pc_texture(
+                    &state.sink,
+                    &state.catalog,
+                    balvr_packets::overlay_ipc::PcCompositeTextureInfo {
+                        source: state.source_id,
+                        shared_handle: buf.handle,
+                        width,
+                        height,
+                        dxgi_format: px_fmt,
+                    },
+                );
+            }
+        }
+        if let Some(buf) = &mut state.shm_overlay {
+            let slice = unsafe {
+                std::slice::from_raw_parts(pixels, (stride as usize) * (height as usize))
+            };
+            buf.write_frame(slice, stride, px_fmt);
+        }
         return;
     }
     let (tw, th) = target_dimensions(width, height, state.params.max_long_side);
@@ -798,6 +863,123 @@ struct EncodeParams {
     refresh_rate: f32,
     max_long_side: u32,
     adapter_index: i32,
+    /// When true (`--overlay` VR mode), write raw pixels into `/dev/shm/balvr_pc_ovl_*`
+    /// for PC-side Vulkan compositing instead of VA-API video encoding.
+    pc_composite_only: bool,
+}
+
+const PC_OVL_SHM_MAGIC: u32 = 0x424F_564C; // 'BOVL'
+const PC_OVL_SHM_HEADER_BYTES: usize = 64;
+static PC_OVL_SLOT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ShmOverlayBuffer {
+    path: PathBuf,
+    handle: u64,
+    ptr: *mut u8,
+    map_len: usize,
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+    seq: u32,
+}
+
+unsafe impl Send for ShmOverlayBuffer {}
+
+impl ShmOverlayBuffer {
+    fn new(width: u32, height: u32, pixel_format: u32) -> Option<Self> {
+        let slot = PC_OVL_SLOT_SEQ.fetch_add(1, Ordering::Relaxed) as u32;
+        let pid = std::process::id();
+        let handle = ((pid as u64) << 32) | (slot as u64);
+        let path = PathBuf::from(format!("/dev/shm/balvr_pc_ovl_{pid}_{slot}"));
+        let map_len = PC_OVL_SHM_HEADER_BYTES + (width as usize) * (height as usize) * 4;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .ok()?;
+        file.set_len(map_len as u64).ok()?;
+        use std::os::fd::AsRawFd;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        let header = ptr as *mut u32;
+        unsafe {
+            std::ptr::write_bytes(ptr, 0, PC_OVL_SHM_HEADER_BYTES);
+            *header.add(0) = PC_OVL_SHM_MAGIC;
+            *header.add(1) = 0;
+            *header.add(2) = width;
+            *header.add(3) = height;
+            *header.add(4) = width * 4;
+            *header.add(5) = pixel_format;
+        }
+        Some(Self {
+            path,
+            handle,
+            ptr: ptr as *mut u8,
+            map_len,
+            width,
+            height,
+            pixel_format,
+            seq: 0,
+        })
+    }
+
+    fn write_frame(&mut self, pixels: &[u8], stride: u32, pixel_format: u32) {
+        let row_bytes = (self.width as usize) * 4;
+        let header = self.ptr as *mut std::sync::atomic::AtomicU32;
+        let seq_atomic = unsafe { &*header.add(1) };
+        self.seq = self.seq.wrapping_add(1);
+        seq_atomic.store(self.seq, Ordering::Release); // odd = writing
+        unsafe {
+            *(self.ptr as *mut u32).add(5) = pixel_format;
+            let dst_base = self.ptr.add(PC_OVL_SHM_HEADER_BYTES);
+            if stride as usize == row_bytes {
+                std::ptr::copy_nonoverlapping(
+                    pixels.as_ptr(),
+                    dst_base,
+                    row_bytes * self.height as usize,
+                );
+            } else {
+                for y in 0..self.height as usize {
+                    let src_off = y * stride as usize;
+                    if src_off + row_bytes <= pixels.len() {
+                        std::ptr::copy_nonoverlapping(
+                            pixels.as_ptr().add(src_off),
+                            dst_base.add(y * row_bytes),
+                            row_bytes,
+                        );
+                    }
+                }
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        seq_atomic.store(self.seq, Ordering::Release); // even = stable
+    }
+}
+
+impl Drop for ShmOverlayBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                libc::munmap(self.ptr as *mut c_void, self.map_len);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 enum InputCommand {
@@ -1357,12 +1539,14 @@ fn start_portal_session(
                                             };
                                             let mut enc_state = Box::new(WlShmEncoderState {
                                                 stream_idx,
+                                                source_id: win.source_id,
                                                 params: params.clone(),
                                                 sink: Arc::clone(&sink),
                                                 catalog: Arc::clone(&catalog),
                                                 active: Arc::clone(&active_flag),
                                                 idr_flags: Arc::clone(&idr_flags),
                                                 encoder: std::ptr::null_mut(),
+                                                shm_overlay: None,
                                                 cb_state: Box::new(CallbackState {
                                                     sink: Arc::clone(&sink),
                                                     stream_idx,
@@ -1600,6 +1784,7 @@ struct PipeWireStreamUserData {
     idr_flags: Arc<Mutex<Vec<bool>>>,
     video_info: VideoInfoRaw,
     encoder: *mut c_void,
+    shm_overlay: Option<ShmOverlayBuffer>,
     cb_state: Box<CallbackState>,
     enc_w: u32,
     enc_h: u32,
@@ -1853,6 +2038,7 @@ fn spawn_pipewire_capture(
                     idr_flags: Arc::clone(&idr_flags),
                     video_info: VideoInfoRaw::default(),
                     encoder: std::ptr::null_mut(),
+                    shm_overlay: None,
                     cb_state,
                     enc_w,
                     enc_h,
@@ -1918,51 +2104,74 @@ fn spawn_pipewire_capture(
                                                 m.ready = true;
                                             }
                                         }
-                                        let total_br = data.sink.desktop_bitrate_bps().max(10_000_000);
-                                        let per_stream_br = (total_br / stream_count).max(4_000_000);
-                                        data.last_bitrate = per_stream_br;
-                                        let cb_ptr =
-                                            (&*data.cb_state as *const CallbackState) as *mut c_void;
-                                        data.encoder = unsafe {
-                                            balvr_linux_desktop_encoder_create(
-                                                tw,
-                                                th,
-                                                data.params.refresh_rate.round().max(1.0) as u32,
-                                                per_stream_br,
-                                                codec_to_ffi(data.params.codec),
-                                                0,
-                                                data.params.adapter_index,
-                                                on_encoded_nal,
-                                                cb_ptr,
-                                            )
-                                        };
-                                        publish_shared_catalog(&data.sink, &data.catalog);
-                                        if data.encoder.is_null() {
-                                            dlog(&format!(
-                                                "encoder_create FAILED stream={} {}x{} -> {tw}x{th}",
-                                                data.meta.stream_idx, size.width, size.height
-                                            ));
-                                            error!(
-                                                "Linux desktop encoder creation failed for stream {} ({tw}x{th})",
-                                                data.meta.stream_idx
-                                            );
+                                        if data.params.pc_composite_only {
+                                            let px_fmt = match data.video_info.format() {
+                                                VideoFormat::RGBA | VideoFormat::RGBx => 1u32,
+                                                _ => 0u32,
+                                            };
+                                            data.shm_overlay =
+                                                ShmOverlayBuffer::new(size.width, size.height, px_fmt);
+                                            if let Some(buf) = &data.shm_overlay {
+                                                upsert_pc_texture(
+                                                    &data.sink,
+                                                    &data.catalog,
+                                                    balvr_packets::overlay_ipc::PcCompositeTextureInfo {
+                                                        source: data.meta.source_id,
+                                                        shared_handle: buf.handle,
+                                                        width: size.width,
+                                                        height: size.height,
+                                                        dxgi_format: px_fmt,
+                                                    },
+                                                );
+                                            }
+                                            publish_shared_catalog(&data.sink, &data.catalog);
                                         } else {
-                                            dlog(&format!(
-                                                "encoder_create OK stream={} {}x{} -> {tw}x{th} fmt={:?} br={:.1}Mbps",
-                                                data.meta.stream_idx,
-                                                size.width,
-                                                size.height,
-                                                data.video_info.format(),
-                                                per_stream_br as f64 / 1e6
-                                            ));
-                                            info!(
-                                                "Linux desktop VA-API encoder ready: stream {} ({}x{} -> {tw}x{th}, {:.0} fps, {:.1} Mbps)",
-                                                data.meta.stream_idx,
-                                                size.width,
-                                                size.height,
-                                                data.params.refresh_rate,
-                                                per_stream_br as f64 / 1e6
-                                            );
+                                            let total_br = data.sink.desktop_bitrate_bps().max(10_000_000);
+                                            let per_stream_br = (total_br / stream_count).max(4_000_000);
+                                            data.last_bitrate = per_stream_br;
+                                            let cb_ptr =
+                                                (&*data.cb_state as *const CallbackState) as *mut c_void;
+                                            data.encoder = unsafe {
+                                                balvr_linux_desktop_encoder_create(
+                                                    tw,
+                                                    th,
+                                                    data.params.refresh_rate.round().max(1.0) as u32,
+                                                    per_stream_br,
+                                                    codec_to_ffi(data.params.codec),
+                                                    0,
+                                                    data.params.adapter_index,
+                                                    on_encoded_nal,
+                                                    cb_ptr,
+                                                )
+                                            };
+                                            publish_shared_catalog(&data.sink, &data.catalog);
+                                            if data.encoder.is_null() {
+                                                dlog(&format!(
+                                                    "encoder_create FAILED stream={} {}x{} -> {tw}x{th}",
+                                                    data.meta.stream_idx, size.width, size.height
+                                                ));
+                                                error!(
+                                                    "Linux desktop encoder creation failed for stream {} ({tw}x{th})",
+                                                    data.meta.stream_idx
+                                                );
+                                            } else {
+                                                dlog(&format!(
+                                                    "encoder_create OK stream={} {}x{} -> {tw}x{th} fmt={:?} br={:.1}Mbps",
+                                                    data.meta.stream_idx,
+                                                    size.width,
+                                                    size.height,
+                                                    data.video_info.format(),
+                                                    per_stream_br as f64 / 1e6
+                                                ));
+                                                info!(
+                                                    "Linux desktop VA-API encoder ready: stream {} ({}x{} -> {tw}x{th}, {:.0} fps, {:.1} Mbps)",
+                                                    data.meta.stream_idx,
+                                                    size.width,
+                                                    size.height,
+                                                    data.params.refresh_rate,
+                                                    per_stream_br as f64 / 1e6
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1973,7 +2182,10 @@ fn spawn_pipewire_capture(
                         let Some(mut pw_buf) = stream.dequeue_buffer() else {
                             return;
                         };
-                        if !data.active.load(Ordering::Acquire) || data.encoder.is_null() {
+                        if !data.active.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if !data.params.pc_composite_only && data.encoder.is_null() {
                             return;
                         }
                         let min_period =
@@ -2014,6 +2226,14 @@ fn spawn_pipewire_capture(
                         }
                         let pixels = &slice[offset..offset + len];
                         if (pixels.len() as u64) < (stride as u64) * (size.height as u64) {
+                            return;
+                        }
+
+                        if data.params.pc_composite_only {
+                            if let Some(buf) = &mut data.shm_overlay {
+                                buf.write_frame(pixels, stride, pixel_format as u32);
+                                data.last_encode = Some(now);
+                            }
                             return;
                         }
 
@@ -2169,6 +2389,7 @@ pub fn run() {
                     refresh_rate: cfg.refresh_rate,
                     max_long_side,
                     adapter_index: desktop.picture.adapter_index as i32,
+                    pc_composite_only: false,
                 };
                 let sink: Arc<dyn DesktopSessionSink> =
                     Arc::clone(&ctx) as Arc<dyn DesktopSessionSink>;
@@ -2298,6 +2519,7 @@ pub fn run_overlay(port: u16) {
                     refresh_rate,
                     max_long_side: 1920,
                     adapter_index: -1,
+                    pc_composite_only: true,
                 };
                 let dyn_sink: Arc<dyn DesktopSessionSink> = Arc::clone(&sink) as _;
                 let catalog = Arc::new(Mutex::new(SharedCatalog::default()));
@@ -2357,6 +2579,15 @@ pub fn run_overlay(port: u16) {
             OverlayIpcFromServer::DesktopScroll(sc) => {
                 if let Some(p) = &active_portal {
                     let _ = p.input_tx.send(InputCommand::Scroll(sc));
+                }
+            }
+            OverlayIpcFromServer::SetPcCompositeSources(sources) => {
+                if let Some(p) = &active_portal {
+                    for src in sources {
+                        if let StreamSourceId::Window(_) = src {
+                            let _ = p.input_tx.send(InputCommand::FocusSource(src));
+                        }
+                    }
                 }
             }
             OverlayIpcFromServer::DesktopSelect(sel) => {

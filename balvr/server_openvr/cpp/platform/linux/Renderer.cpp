@@ -1,6 +1,12 @@
 #include "Renderer.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <fcntl.h>
 #include <optional>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vulkan/vulkan_structs.hpp>
 
@@ -151,6 +157,41 @@ static u32 to_drm_format(vk::Format format) {
 
 using namespace balvr;
 using namespace balvr::render;
+
+void PcOverlayTexture::destroy(VkContext const& ctx) {
+    if (shmPtr != nullptr && shmPtr != MAP_FAILED) {
+        munmap(shmPtr, shmLen);
+        shmPtr = nullptr;
+        shmLen = 0;
+    }
+    if (stagingMapped != nullptr && stagingMem) {
+        ctx.dev.unmapMemory(stagingMem);
+        stagingMapped = nullptr;
+    }
+    if (stagingBuf) {
+        ctx.dev.destroy(stagingBuf);
+        stagingBuf = VK_NULL_HANDLE;
+    }
+    if (stagingMem) {
+        ctx.dev.free(stagingMem);
+        stagingMem = VK_NULL_HANDLE;
+    }
+    if (gpuImage.image) {
+        gpuImage.destroy(ctx);
+        gpuImage = {};
+    }
+    uploadedOnce = false;
+    lastSeq = 0;
+}
+
+static void quatRotate(float const q[4], float const v[3], float out[3]) {
+    float const tx = 2.f * (q[1] * v[2] - q[2] * v[1]);
+    float const ty = 2.f * (q[2] * v[0] - q[0] * v[2]);
+    float const tz = 2.f * (q[0] * v[1] - q[1] * v[0]);
+    out[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+    out[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+    out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+}
 
 u32 memoryTypeIndex(VkContext const& ctx, vk::MemoryPropertyFlags properties, u32 typeBits) {
     auto prop = ctx.physDev.getMemoryProperties();
@@ -618,6 +659,16 @@ Renderer::Renderer(
         pipes.emplace_back(vkCtx, descLayout, pipeCI);
     }
 
+    if (OVERLAY_PANEL_SHADER_COMP_SPV_PTR && OVERLAY_PANEL_SHADER_COMP_SPV_LEN > 0) {
+        PipelineCreateInfo ovlCI {
+            .shaderData = std::vector(
+                OVERLAY_PANEL_SHADER_COMP_SPV_PTR,
+                OVERLAY_PANEL_SHADER_COMP_SPV_PTR + OVERLAY_PANEL_SHADER_COMP_SPV_LEN
+            ),
+        };
+        overlayPipe.emplace(vkCtx, descLayout, ovlCI);
+    }
+
     vk::SemaphoreTypeCreateInfo timelineCI {
         .semaphoreType = vk::SemaphoreType::eTimeline,
         .initialValue = 0,
@@ -778,6 +829,346 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
     cmdBuf.copyImage2KHR(rightCopyInfo, vkCtx.dispatch);
 
     prev = stageOut;
+
+    // Prune stale PC-composited overlay SHM textures whose handles are no longer active.
+    // Safe here because render() waits on `fence` at the end of every frame.
+    u32 const overlayCount = std::min<u32>(pcOverlayMask.count, 8u);
+    if (!pcOverlayTextures.empty()) {
+        for (auto it = pcOverlayTextures.begin(); it != pcOverlayTextures.end();) {
+            bool active = false;
+            for (u32 q = 0; q < overlayCount; ++q) {
+                if (pcOverlayMask.quads[q].sharedHandle == it->first) {
+                    active = true;
+                    break;
+                }
+            }
+            if (!active) {
+                it->second.destroy(vkCtx);
+                it = pcOverlayTextures.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // Composite PC-side VR overlay panels directly onto stageOut (before ffr.comp / inset copy)
+    // so panels automatically get foveated encoding + 512x512 4:4:4 PyroWave foveal inset.
+    if (overlayCount > 0 && overlayPipe.has_value()) {
+        struct OverlayDrawItem {
+            u32 quadIdx;
+            PcOverlayTexture* tex;
+            float distSq;
+        };
+        std::vector<OverlayDrawItem> drawList;
+        drawList.reserve(overlayCount);
+        std::vector<PcOverlayTexture*> uploadedTexs;
+        uploadedTexs.reserve(overlayCount);
+
+        float const headPos[3] = {
+            0.5f * (pcOverlayMask.eyes[0].position[0] + pcOverlayMask.eyes[1].position[0]),
+            0.5f * (pcOverlayMask.eyes[0].position[1] + pcOverlayMask.eyes[1].position[1]),
+            0.5f * (pcOverlayMask.eyes[0].position[2] + pcOverlayMask.eyes[1].position[2]),
+        };
+
+        for (u32 q = 0; q < overlayCount; ++q) {
+            auto const& quad = pcOverlayMask.quads[q];
+            if (quad.sharedHandle == 0 || quad.size[0] <= 1e-4f || quad.size[1] <= 1e-4f
+                || quad.opacity <= 0.001f) {
+                continue;
+            }
+
+            auto it = pcOverlayTextures.find(quad.sharedHandle);
+            if (it == pcOverlayTextures.end()) {
+                u32 const pid = static_cast<u32>(quad.sharedHandle >> 32);
+                u32 const slot = static_cast<u32>(quad.sharedHandle & 0xFFFFFFFFu);
+                std::string const path
+                    = "/dev/shm/balvr_pc_ovl_" + std::to_string(pid) + "_" + std::to_string(slot);
+                int const fd = open(path.c_str(), O_RDONLY);
+                if (fd < 0) {
+                    continue;
+                }
+                struct stat st {};
+                if (fstat(fd, &st) != 0 || st.st_size < 64) {
+                    close(fd);
+                    continue;
+                }
+                usize const mapLen = static_cast<usize>(st.st_size);
+                void* ptr = mmap(nullptr, mapLen, PROT_READ, MAP_SHARED, fd, 0);
+                close(fd);
+                if (ptr == MAP_FAILED) {
+                    continue;
+                }
+
+                auto const* hdr = reinterpret_cast<u32 const*>(ptr);
+                u32 const magic = hdr[0];
+                u32 const w = hdr[2];
+                u32 const h = hdr[3];
+                u32 const stride = hdr[4];
+                u32 const pxFmt = hdr[5];
+                if (magic != 0x424F564Cu || w == 0 || h == 0 || w > 8192 || h > 8192
+                    || stride < w * 4 || 64 + static_cast<usize>(h) * stride > mapLen) {
+                    munmap(ptr, mapLen);
+                    continue;
+                }
+
+                PcOverlayTexture tex {};
+                tex.handle = quad.sharedHandle;
+                tex.width = w;
+                tex.height = h;
+                tex.pixelFormat = pxFmt;
+                tex.shmPtr = ptr;
+                tex.shmLen = mapLen;
+
+                try {
+                    vk::DeviceSize const bufSize = static_cast<vk::DeviceSize>(w) * h * 4;
+                    vk::BufferCreateInfo bufCI {
+                        .size = bufSize,
+                        .usage = vk::BufferUsageFlagBits::eTransferSrc,
+                        .sharingMode = vk::SharingMode::eExclusive,
+                    };
+                    tex.stagingBuf = vkCtx.dev.createBuffer(bufCI);
+                    auto const memReqs = vkCtx.dev.getBufferMemoryRequirements(tex.stagingBuf);
+                    vk::MemoryAllocateInfo allocInfo {
+                        .allocationSize = memReqs.size,
+                        .memoryTypeIndex = memoryTypeIndex(
+                            vkCtx,
+                            vk::MemoryPropertyFlagBits::eHostVisible
+                                | vk::MemoryPropertyFlagBits::eHostCoherent,
+                            memReqs.memoryTypeBits
+                        ),
+                    };
+                    tex.stagingMem = vkCtx.dev.allocateMemory(allocInfo);
+                    vkCtx.dev.bindBufferMemory(tex.stagingBuf, tex.stagingMem, 0);
+                    tex.stagingMapped = vkCtx.dev.mapMemory(tex.stagingMem, 0, bufSize);
+
+                    vk::ImageCreateInfo imgCI {
+                        .imageType = vk::ImageType::e2D,
+                        .format = vk::Format::eR8G8B8A8Unorm,
+                        .extent = { .width = w, .height = h, .depth = 1 },
+                        .mipLevels = 1,
+                        .arrayLayers = 1,
+                        .samples = vk::SampleCountFlagBits::e1,
+                        .tiling = vk::ImageTiling::eOptimal,
+                        .usage = vk::ImageUsageFlagBits::eTransferDst
+                            | vk::ImageUsageFlagBits::eSampled,
+                        .sharingMode = vk::SharingMode::eExclusive,
+                        .initialLayout = vk::ImageLayout::eUndefined,
+                    };
+                    tex.gpuImage = createImage(vkCtx, imgCI);
+                } catch (...) {
+                    tex.destroy(vkCtx);
+                    continue;
+                }
+
+                it = pcOverlayTextures.emplace(quad.sharedHandle, std::move(tex)).first;
+            }
+
+            PcOverlayTexture& tex = it->second;
+            auto const* hdr = reinterpret_cast<u32 const*>(tex.shmPtr);
+            u32 const seq1 = __atomic_load_n(&hdr[1], __ATOMIC_ACQUIRE);
+            if (seq1 != 0 && (seq1 & 1u) == 0 && seq1 != tex.lastSeq) {
+                u32 const stride = hdr[4];
+                if (stride >= tex.width * 4
+                    && 64 + static_cast<usize>(tex.height) * stride <= tex.shmLen) {
+                    auto const* src = reinterpret_cast<u8 const*>(tex.shmPtr) + 64;
+                    auto* dst = reinterpret_cast<u8*>(tex.stagingMapped);
+                    usize const rowBytes = static_cast<usize>(tex.width) * 4;
+                    if (stride == rowBytes) {
+                        memcpy(dst, src, rowBytes * tex.height);
+                    } else {
+                        for (u32 y = 0; y < tex.height; ++y) {
+                            memcpy(dst + y * rowBytes, src + static_cast<usize>(y) * stride, rowBytes);
+                        }
+                    }
+                    u32 const seq2 = __atomic_load_n(&hdr[1], __ATOMIC_ACQUIRE);
+                    if (seq2 == seq1) {
+                        tex.pixelFormat = hdr[5];
+                        transitionImage(
+                            tex.gpuImage,
+                            vk::ImageLayout::eTransferDstOptimal,
+                            tex.uploadedOnce ? vk::AccessFlagBits::eShaderRead
+                                             : vk::AccessFlagBits::eNone,
+                            vk::AccessFlagBits::eTransferWrite,
+                            barriers
+                        );
+                        flushBarriers(
+                            barriers,
+                            tex.uploadedOnce ? vk::PipelineStageFlagBits::eComputeShader
+                                             : vk::PipelineStageFlagBits::eTopOfPipe,
+                            vk::PipelineStageFlagBits::eTransfer
+                        );
+                        vk::BufferImageCopy region {
+                            .bufferOffset = 0,
+                            .bufferRowLength = 0,
+                            .bufferImageHeight = 0,
+                            .imageSubresource = {
+                                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                                .mipLevel = 0,
+                                .baseArrayLayer = 0,
+                                .layerCount = 1,
+                            },
+                            .imageOffset = { 0, 0, 0 },
+                            .imageExtent = { tex.width, tex.height, 1 },
+                        };
+                        cmdBuf.copyBufferToImage(
+                            tex.stagingBuf,
+                            tex.gpuImage.image,
+                            vk::ImageLayout::eTransferDstOptimal,
+                            region
+                        );
+                        tex.lastSeq = seq1;
+                        tex.uploadedOnce = true;
+                        uploadedTexs.push_back(&tex);
+                    }
+                }
+            }
+
+            if (tex.uploadedOnce) {
+                float const dx = quad.position[0] - headPos[0];
+                float const dy = quad.position[1] - headPos[1];
+                float const dz = quad.position[2] - headPos[2];
+                drawList.push_back({ q, &tex, dx * dx + dy * dy + dz * dz });
+            }
+        }
+
+        if (!drawList.empty()) {
+            std::sort(
+                drawList.begin(),
+                drawList.end(),
+                [](OverlayDrawItem const& a, OverlayDrawItem const& b) {
+                    return a.distSq > b.distSq;
+                }
+            );
+
+            for (auto* tex : uploadedTexs) {
+                transitionImage(
+                    tex->gpuImage,
+                    vk::ImageLayout::eShaderReadOnlyOptimal,
+                    vk::AccessFlagBits::eTransferWrite,
+                    vk::AccessFlagBits::eShaderRead,
+                    barriers
+                );
+            }
+            // Wait for eye copies (TransferWrite) to complete before compute read/write on stageOut.
+            barriers.push_back(vk::ImageMemoryBarrier {
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask
+                = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
+                .oldLayout = stageOut->layout,
+                .newLayout = stageOut->layout,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = stageOut->image,
+                .subresourceRange {
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            });
+            flushBarriers(
+                barriers,
+                vk::PipelineStageFlagBits::eTransfer,
+                vk::PipelineStageFlagBits::eComputeShader
+            );
+
+            float const localU[3] = { 1.f, 0.f, 0.f };
+            float const localV[3] = { 0.f, 1.f, 0.f };
+            float const localN[3] = { 0.f, 0.f, 1.f };
+
+            for (usize i = 0; i < drawList.size(); ++i) {
+                if (i > 0) {
+                    vk::ImageMemoryBarrier rwBarrier {
+                        .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+                        .dstAccessMask
+                        = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
+                        .oldLayout = stageOut->layout,
+                        .newLayout = stageOut->layout,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = stageOut->image,
+                        .subresourceRange {
+                            .aspectMask = vk::ImageAspectFlagBits::eColor,
+                            .baseMipLevel = 0,
+                            .levelCount = 1,
+                            .baseArrayLayer = 0,
+                            .layerCount = 1,
+                        },
+                    };
+                    cmdBuf.pipelineBarrier(
+                        vk::PipelineStageFlagBits::eComputeShader,
+                        vk::PipelineStageFlagBits::eComputeShader,
+                        {},
+                        {},
+                        {},
+                        rwBarrier
+                    );
+                }
+
+                auto const& quad = pcOverlayMask.quads[drawList[i].quadIdx];
+                auto* tex = drawList[i].tex;
+
+                float worldU[3], worldV[3], worldN[3];
+                quatRotate(quad.orientation, localU, worldU);
+                quatRotate(quad.orientation, localV, worldV);
+                quatRotate(quad.orientation, localN, worldN);
+
+                for (u32 e = 0; e < 2; ++e) {
+                    auto const& ev = pcOverlayMask.eyes[e];
+                    float const invEyeQ[4] = {
+                        -ev.orientation[0],
+                        -ev.orientation[1],
+                        -ev.orientation[2],
+                        ev.orientation[3],
+                    };
+                    float const relCenter[3] = {
+                        quad.position[0] - ev.position[0],
+                        quad.position[1] - ev.position[1],
+                        quad.position[2] - ev.position[2],
+                    };
+                    float eyeC[3], eyeU[3], eyeV[3], eyeN[3];
+                    quatRotate(invEyeQ, relCenter, eyeC);
+                    quatRotate(invEyeQ, worldU, eyeU);
+                    quatRotate(invEyeQ, worldV, eyeV);
+                    quatRotate(invEyeQ, worldN, eyeN);
+
+                    OverlayPanelPush push {};
+                    push.eyeTans[0] = std::tan(ev.fov[0]);
+                    push.eyeTans[1] = std::tan(ev.fov[1]);
+                    push.eyeTans[2] = std::tan(ev.fov[2]);
+                    push.eyeTans[3] = std::tan(ev.fov[3]);
+                    push.quadCenter[0] = eyeC[0];
+                    push.quadCenter[1] = eyeC[1];
+                    push.quadCenter[2] = eyeC[2];
+                    push.quadCenter[3] = quad.curve;
+                    push.quadAxisU[0] = eyeU[0] / quad.size[0];
+                    push.quadAxisU[1] = eyeU[1] / quad.size[0];
+                    push.quadAxisU[2] = eyeU[2] / quad.size[0];
+                    push.quadAxisU[3] = quad.size[0];
+                    push.quadAxisV[0] = eyeV[0] / quad.size[1];
+                    push.quadAxisV[1] = eyeV[1] / quad.size[1];
+                    push.quadAxisV[2] = eyeV[2] / quad.size[1];
+                    push.quadAxisV[3] = quad.opacity;
+                    push.quadNormal[0] = eyeN[0];
+                    push.quadNormal[1] = eyeN[1];
+                    push.quadNormal[2] = eyeN[2];
+                    push.quadNormal[3] = (tex->pixelFormat == 0) ? 1.f : 0.f;
+                    push.uvRect[0] = quad.uv[e][0];
+                    push.uvRect[1] = quad.uv[e][1];
+                    push.uvRect[2] = quad.uv[e][2];
+                    push.uvRect[3] = quad.uv[e][3];
+                    push.eyeIndex = e;
+                    push.eyeWidth = eyeExtent.width;
+                    push.eyeHeight = eyeExtent.height;
+
+                    overlayPipe->render(
+                        vkCtx, cmdBuf, tex->gpuImage.view, stageOut->view, eyeExtent, &push, sizeof(push)
+                    );
+                }
+            }
+        }
+    }
 
     PushConstants pushConstants {};
     memcpy(pushConstants.rotationQuat, warpParams.rotationQuat, sizeof(pushConstants.rotationQuat));
@@ -1026,6 +1417,16 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
 
 void Renderer::destroy(VkContext const& ctx) {
     // ctx.dev.destroy(renderFinishedSem);
+
+    for (auto& [handle, tex] : pcOverlayTextures) {
+        tex.destroy(ctx);
+    }
+    pcOverlayTextures.clear();
+
+    if (overlayPipe.has_value()) {
+        overlayPipe->destroy(ctx);
+        overlayPipe.reset();
+    }
 
     for (auto& pipe : pipes) {
         pipe.destroy(ctx);

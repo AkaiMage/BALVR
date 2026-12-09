@@ -2,6 +2,8 @@
 
 #define VULKAN_HPP_NO_CONSTRUCTORS
 #include <cstddef>
+#include <optional>
+#include <unordered_map>
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan.hpp>
 #include <vulkan/vulkan_core.h>
@@ -10,6 +12,7 @@
 #include <vulkan/vulkan_structs.hpp>
 
 #include "VkContext.hpp"
+#include "balvr_server/bindings.h"
 #include "utils.hpp"
 
 #include "ffmpeg_helper.h"
@@ -135,6 +138,39 @@ static_assert(offsetof(ColorCorrectionPush, sharpening) == 16);
 static_assert(offsetof(ColorCorrectionPush, red) == 20);
 static_assert(offsetof(ColorCorrectionPush, blue) == 28);
 
+// Push constants for overlay_panel.comp (112 bytes, fits in shared PushConstants range).
+struct OverlayPanelPush {
+    float eyeTans[4] = {};    // 0:  tanLeft, tanRight, tanUp, tanDown
+    float quadCenter[4] = {}; // 16: eyeCenter.xyz, curve
+    float quadAxisU[4] = {};  // 32: eyeU / widthM, widthM
+    float quadAxisV[4] = {};  // 48: eyeV / heightM, opacity
+    float quadNormal[4] = {}; // 64: eyeNormal.xyz, isBgra (1.0 = BGRA, 0.0 = RGBA)
+    float uvRect[4] = {};     // 80: u0, v0, u1, v1
+    u32 eyeIndex = 0;         // 96
+    u32 eyeWidth = 0;         // 100
+    u32 eyeHeight = 0;        // 104
+    u32 _pad = 0;             // 108
+};
+static_assert(sizeof(OverlayPanelPush) == 112);
+static_assert(sizeof(OverlayPanelPush) <= sizeof(PushConstants));
+
+struct PcOverlayTexture {
+    u64 handle = 0;
+    u32 width = 0;
+    u32 height = 0;
+    u32 lastSeq = 0;
+    u32 pixelFormat = 0; // 0 = BGRA/BGRx, 1 = RGBA/RGBx
+    void* shmPtr = nullptr;
+    usize shmLen = 0;
+    vk::Buffer stagingBuf = VK_NULL_HANDLE;
+    vk::DeviceMemory stagingMem = VK_NULL_HANDLE;
+    void* stagingMapped = nullptr;
+    Image gpuImage;
+    bool uploadedOnce = false;
+
+    void destroy(VkContext const& ctx);
+};
+
 namespace detail {
 
     class RenderPipeline {
@@ -183,6 +219,8 @@ class Renderer {
     vk::Fence fence;
 
     std::vector<detail::RenderPipeline> pipes;
+    std::optional<detail::RenderPipeline> overlayPipe;
+    std::unordered_map<u64, PcOverlayTexture> pcOverlayTextures;
 
     // vk::Semaphore renderFinishedSem;
 
@@ -221,6 +259,8 @@ public:
     };
     InsetOrigin insetOrigins[2] {};
     bool insetOriginsValid = false;
+
+    FfiVrPcOverlayMask pcOverlayMask {};
 
     Output getOutput() { return output; }
     Output getEyeOutput(u32 eye) { return eyeOutputs[eye]; }

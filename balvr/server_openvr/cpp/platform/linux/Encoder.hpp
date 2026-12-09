@@ -337,6 +337,7 @@ public:
         u32 leftIdx,
         u32 rightIdx,
         u64 targetTimestampNs,
+        u64 renderTimestampNs,
         render::WarpParams const& warp,
         int const waitFds[2]
     ) {
@@ -358,6 +359,12 @@ public:
         ReportPresent(targetTimestampNs, 0);
         updateFoveationCenters(targetTimestampNs);
         updateColorCorrection();
+        // Overlay panels are composited onto stagingImgs[0] BEFORE ffr.comp/quad.comp applies
+        // rotational warp (renderOrientation -> targetTimestampNs), so query the panel eye views
+        // at the pre-warp renderTimestampNs to avoid double-rotating them.
+        session->renderer.pcOverlayMask = GetVrPcOverlayQuads(
+            renderTimestampNs != 0 ? renderTimestampNs : targetTimestampNs
+        );
         session->renderer.render(vkCtx, leftIdx, rightIdx, waitFds);
         ReportComposed(targetTimestampNs, 0);
 

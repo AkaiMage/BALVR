@@ -1,0 +1,113 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D panelTex;
+layout(binding = 1, rgba8) uniform image2D outImg;
+
+layout(push_constant) uniform PanelPush {
+    vec4 eyeTans;      // 0:  tanLeft, tanRight, tanUp, tanDown
+    vec4 quadCenter;   // 16: eyeCenter.xyz, curve
+    vec4 quadAxisU;    // 32: eyeU / widthM, widthM
+    vec4 quadAxisV;    // 48: eyeV / heightM, opacity
+    vec4 quadNormal;   // 64: eyeNormal.xyz, isBgra (1.0 = BGRA/BGRx, 0.0 = RGBA/RGBx)
+    vec4 uvRect;       // 80: u0, v0, u1, v1
+    uint eyeIndex;     // 96: 0 = left, 1 = right
+    uint eyeWidth;     // 100
+    uint eyeHeight;    // 104
+    uint _pad;         // 108
+} p;
+
+bool intersectPanel(vec2 uvEye, out float outU, out float outV) {
+    vec4 t = p.eyeTans;
+    vec3 ray = vec3(mix(t.x, t.y, uvEye.x), mix(t.z, t.w, uvEye.y), -1.0);
+    vec3 n = p.quadNormal.xyz;
+    vec3 center = p.quadCenter.xyz;
+    float curve = p.quadCenter.w;
+    outU = -1.0;
+    outV = -1.0;
+
+    if (curve > 1e-4) {
+        float widthM = p.quadAxisU.w;
+        float radius = widthM / (2.0 * curve);
+        vec3 uDir = normalize(p.quadAxisU.xyz);
+        vec3 axisOrigin = center + n * radius;
+        vec3 o = -axisOrigin;
+        float dx = dot(ray, uDir);
+        float dz = dot(ray, -n);
+        float ox = dot(o, uDir);
+        float oz = dot(o, -n);
+        float a = dx * dx + dz * dz;
+        float hb = ox * dx + oz * dz;
+        float c = ox * ox + oz * oz - radius * radius;
+        float disc = hb * hb - a * c;
+        if (a < 1e-8 || disc < 0.0) {
+            return false;
+        }
+        float s = sqrt(disc);
+        float roots[2] = float[2]((-hb - s) / a, (-hb + s) / a);
+        for (int r = 0; r < 2; ++r) {
+            float candT = roots[r];
+            if (candT <= 0.001) {
+                continue;
+            }
+            vec3 hitRelA = ray * candT - axisOrigin;
+            float hx = dot(hitRelA, uDir);
+            float hz = dot(hitRelA, -n);
+            float theta = atan(hx, hz);
+            float candU = 0.5 + theta / (2.0 * curve);
+            float candV = 0.5 - dot(hitRelA, p.quadAxisV.xyz);
+            if (candU >= 0.0 && candU <= 1.0 && candV >= 0.0 && candV <= 1.0) {
+                outU = candU;
+                outV = candV;
+                return true;
+            }
+        }
+        return false;
+    } else {
+        float denom = dot(ray, n);
+        if (abs(denom) < 1e-6) {
+            return false;
+        }
+        float dist = dot(center, n) / denom;
+        if (dist <= 0.001) {
+            return false;
+        }
+        vec3 hit = ray * dist - center;
+        float u = dot(hit, p.quadAxisU.xyz) + 0.5;
+        float v = 0.5 - dot(hit, p.quadAxisV.xyz);
+        if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+            return false;
+        }
+        outU = u;
+        outV = v;
+        return true;
+    }
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= p.eyeWidth || gid.y >= p.eyeHeight) {
+        return;
+    }
+
+    vec2 uvEye = (vec2(gid) + 0.5) / vec2(float(p.eyeWidth), float(p.eyeHeight));
+    // OpenVR eye texture v=0 is top (+tanUp -> tanDown).
+    float panelU, panelV;
+    if (!intersectPanel(uvEye, panelU, panelV)) {
+        return;
+    }
+
+    vec2 sampleUv = mix(p.uvRect.xy, p.uvRect.zw, vec2(panelU, panelV));
+    vec4 tex = textureLod(panelTex, sampleUv, 0.0);
+    vec3 srcRgb = (p.quadNormal.w > 0.5) ? tex.bgr : tex.rgb;
+
+    ivec2 dstPx = ivec2(int(gid.x + p.eyeIndex * p.eyeWidth), int(gid.y));
+    float alpha = clamp(p.quadAxisV.w, 0.0, 1.0);
+    if (alpha >= 0.999) {
+        imageStore(outImg, dstPx, vec4(srcRgb, 1.0));
+    } else {
+        vec4 dst = imageLoad(outImg, dstPx);
+        imageStore(outImg, dstPx, vec4(mix(dst.rgb, srcRgb, alpha), 1.0));
+    }
+}

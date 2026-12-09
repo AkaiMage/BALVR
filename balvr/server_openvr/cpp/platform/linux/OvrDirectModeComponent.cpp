@@ -307,7 +307,14 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 }
             }
 
-            enc.present(job.leftIdx, job.rightIdx, stampTimestampNs, warpParams, job.waitFds);
+            enc.present(
+                job.leftIdx,
+                job.rightIdx,
+                stampTimestampNs,
+                job.targetTimestampNs,
+                warpParams,
+                job.waitFds
+            );
         } catch (std::exception const& e) {
             // An exception escaping a thread's start function is
             // std::terminate, which takes vrserver with it. Same recovery as

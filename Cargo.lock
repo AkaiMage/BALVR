@@ -986,6 +986,7 @@ dependencies = [
  "balvr_session",
  "bindgen",
  "cc",
+ "libc",
  "pipewire",
  "pkg-config",
  "serde",

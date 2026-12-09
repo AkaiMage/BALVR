@@ -62,6 +62,7 @@ ashpd = { version = "0.13", default-features = false, features = ["tokio", "scre
 balvr_packets.workspace = true
 balvr_server_core.workspace = true
 balvr_session.workspace = true
+libc = "0.2"
 pipewire = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
