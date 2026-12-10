@@ -85,29 +85,65 @@ bool intersectPanel(vec2 uvEye, out float outU, out float outV) {
     }
 }
 
+vec3 srgbToLinear(vec3 c) {
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, greaterThan(c, vec3(0.04045)));
+}
+
+vec3 linearToSrgb(vec3 c) {
+    c = max(c, vec3(0.0));
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, greaterThan(c, vec3(0.0031308)));
+}
+
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy + uvec2(p.bboxOrigin & 0xFFFFu, p.bboxOrigin >> 16u);
     if (gid.x >= p.eyeWidth || gid.y >= p.eyeHeight) {
         return;
     }
 
-    vec2 uvEye = (vec2(gid) + 0.5) / vec2(float(p.eyeWidth), float(p.eyeHeight));
-    // OpenVR eye texture v=0 is top (+tanUp -> tanDown).
-    float panelU, panelV;
-    if (!intersectPanel(uvEye, panelU, panelV)) {
+    vec2 invEyeSize = vec2(1.0 / float(p.eyeWidth), 1.0 / float(p.eyeHeight));
+    vec2 uvEye = (vec2(gid) + 0.5) * invEyeSize;
+
+    // 4x Rotated-Grid Supersampling (RGSS) + 4x edge MSAA in linear light (matching Windows
+    // composite.comp): each bilinear tap spans 2x2 texels, so 4 RGSS taps cover a full 4x4
+    // footprint to eliminate 4K text minification shimmer and jagged panel borders.
+    const vec2 rgss[4] = vec2[4](
+        vec2(-0.125, -0.375),
+        vec2( 0.375, -0.125),
+        vec2(-0.375,  0.125),
+        vec2( 0.125,  0.375)
+    );
+
+    bool isBgra = (p.quadNormal.w > 0.5);
+    vec3 sumLin = vec3(0.0);
+    float hits = 0.0;
+    for (int s = 0; s < 4; ++s) {
+        float su, sv;
+        if (intersectPanel(uvEye + rgss[s] * invEyeSize, su, sv)) {
+            vec2 sampleUv = mix(p.uvRect.xy, p.uvRect.zw, vec2(su, sv));
+            vec4 tex = textureLod(panelTex, sampleUv, 0.0);
+            vec3 rgb = isBgra ? tex.bgr : tex.rgb;
+            sumLin += srgbToLinear(rgb);
+            hits += 1.0;
+        }
+    }
+    if (hits <= 0.0) {
         return;
     }
 
-    vec2 sampleUv = mix(p.uvRect.xy, p.uvRect.zw, vec2(panelU, panelV));
-    vec4 tex = textureLod(panelTex, sampleUv, 0.0);
-    vec3 srcRgb = (p.quadNormal.w > 0.5) ? tex.bgr : tex.rgb;
+    vec3 srcLin = sumLin / hits;
+    float coverage = hits * 0.25;
+    float effAlpha = coverage * clamp(p.quadAxisV.w, 0.0, 1.0);
 
     ivec2 dstPx = ivec2(int(gid.x + p.eyeIndex * p.eyeWidth), int(gid.y));
-    float alpha = clamp(p.quadAxisV.w, 0.0, 1.0);
-    if (alpha >= 0.999) {
-        imageStore(outImg, dstPx, vec4(srcRgb, 1.0));
+    if (effAlpha >= 0.999) {
+        imageStore(outImg, dstPx, vec4(linearToSrgb(srcLin), 1.0));
     } else {
-        vec4 dst = imageLoad(outImg, dstPx);
-        imageStore(outImg, dstPx, vec4(mix(dst.rgb, srcRgb, alpha), 1.0));
+        vec3 dstLin = srgbToLinear(imageLoad(outImg, dstPx).rgb);
+        vec3 blended = mix(dstLin, srcLin, effAlpha);
+        imageStore(outImg, dstPx, vec4(linearToSrgb(blended), 1.0));
     }
 }
