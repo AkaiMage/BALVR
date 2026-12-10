@@ -369,6 +369,8 @@ extern "C" const unsigned char* QUAD_SHADER_COMP_SPV_PTR;
 extern "C" unsigned int QUAD_SHADER_COMP_SPV_LEN;
 extern "C" const unsigned char* OVERLAY_PANEL_SHADER_COMP_SPV_PTR;
 extern "C" unsigned int OVERLAY_PANEL_SHADER_COMP_SPV_LEN;
+extern "C" const unsigned char* EYE_BLIT_SHADER_COMP_SPV_PTR;
+extern "C" unsigned int EYE_BLIT_SHADER_COMP_SPV_LEN;
 extern "C" const unsigned char* COLOR_SHADER_COMP_SPV_PTR;
 extern "C" unsigned int COLOR_SHADER_COMP_SPV_LEN;
 extern "C" const unsigned char* FFR_SHADER_COMP_SPV_PTR;

@@ -1,0 +1,1747 @@
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index 38891eb0..8365daa1 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -1094,6 +1094,13 @@ namespace dxvk {
+     }
+ 
+ 
++    void cmdSetFragmentShadingRate(
++      const VkExtent2D*                 fragmentSize,
++      const VkFragmentShadingRateCombinerOpKHR* combinerOps) {
++      m_vkd->vkCmdSetFragmentShadingRateKHR(getCmdBuffer(), fragmentSize, combinerOps);
++    }
++
++
+     void cmdSetDepthBias(
+             float                   depthBiasConstantFactor,
+             float                   depthBiasClamp,
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 66b2c539..a58b7623 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "dxvk_device.h"
+ #include "dxvk_context.h"
++#include "dxvk_gaze_dot.h"
+ 
+ namespace dxvk {
+   
+@@ -6564,7 +6565,51 @@ namespace dxvk {
+ 
+       m_cmd->beginSecondaryCommandBuffer(inheritance);
+     } else {
+-      // Begin rendering right away on regular GPUs
++      // Gaze-driven VRS: attach a shading rate image to eye passes
++      bool gazeVrsActive = false;
++
++      if (dxvkGazeVrsEnabled(m_device.ptr())) {
++        if (!m_gazeVrs)
++          m_gazeVrs = std::make_unique<DxvkGazeVrs>(m_device.ptr());
++
++        auto& gazeInfo = m_state.om.renderingInfo.gazeVrs;
++        gazeInfo = { VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR };
++
++        const auto& gazeColor = framebufferInfo.getColorTarget(0u);
++
++        gazeVrsActive = m_gazeVrs->prepare(m_cmd.ptr(),
++          VkExtent2D { fbSize.width, fbSize.height }, fbSize.layers,
++          gazeColor.view ? gazeColor.view->info().format : VK_FORMAT_UNDEFINED,
++          gazeColor.view ? gazeColor.view->image()->info().sampleCount : VK_SAMPLE_COUNT_1_BIT,
++          gazeInfo);
++
++        if (gazeVrsActive) {
++          renderingInfo.pNext = &gazeInfo;
++
++          static uint32_t gazeVpLogCount = 0u;
++
++          if (gazeVpLogCount < 20u) {
++            gazeVpLogCount++;
++
++            const auto& gvp = m_state.vp.viewports[0];
++            const auto& gsc = m_state.vp.scissorRects[0];
++
++            Logger::info(str::format("GazeVRS: pass fb ", fbSize.width, "x", fbSize.height,
++              " viewport(x=", gvp.x, " y=", gvp.y, " w=", gvp.width, " h=", gvp.height, ")",
++              " scissor(x=", gsc.offset.x, " y=", gsc.offset.y, " w=", gsc.extent.width, " h=", gsc.extent.height, ")",
++              " viewports=", m_state.vp.viewportCount));
++          }
++        }
++      }
++
++      if (m_gazeVrs) {
++        VkExtent2D fragmentSize = { 1u, 1u };
++        VkFragmentShadingRateCombinerOpKHR combiner[2] = {
++          VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
++          VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR };
++        m_cmd->cmdSetFragmentShadingRate(&fragmentSize, combiner);
++      }
++
+       m_cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderingInfo);
+     }
+ 
+@@ -6614,6 +6659,38 @@ namespace dxvk {
+       m_cmd->cmdExecuteCommands(1, &cmdBuffer);
+     }
+ 
++    if (g_gazeDot.passActive) {
++      g_gazeDot.passActive = false;
++
++      for (uint32_t i = 0u; i < g_gazeDot.count && i < 16u; i++) {
++        const auto& d = g_gazeDot.dots[i];
++
++        int32_t x0 = std::max(0, d.x - d.r);
++        int32_t y0 = std::max(0, d.y - d.r);
++        int32_t x1 = std::min(g_gazeDot.width,  d.x + d.r);
++        int32_t y1 = std::min(g_gazeDot.height, d.y + d.r);
++
++        if (x1 <= x0 || y1 <= y0)
++          continue;
++
++        VkClearAttachment dotClear = { };
++        dotClear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++        dotClear.colorAttachment = 0u;
++        dotClear.clearValue.color.float32[0] = d.rgb[0];
++        dotClear.clearValue.color.float32[1] = d.rgb[1];
++        dotClear.clearValue.color.float32[2] = d.rgb[2];
++        dotClear.clearValue.color.float32[3] = 1.0f;
++
++        VkClearRect dotRect = { };
++        dotRect.rect.offset = { x0, y0 };
++        dotRect.rect.extent = { uint32_t(x1 - x0), uint32_t(y1 - y0) };
++        dotRect.baseArrayLayer = 0u;
++        dotRect.layerCount = 1u;
++
++        m_cmd->cmdClearAttachments(DxvkCmdBuffer::ExecBuffer, 1, &dotClear, 1, &dotRect);
++      }
++    }
++
+     // End actual rendering command
+     m_cmd->cmdEndRendering(DxvkCmdBuffer::ExecBuffer);
+ 
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index 1e9780f2..05b8250c 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -6,6 +6,7 @@
+ #include "dxvk_context_state.h"
+ #include "dxvk_descriptor_heap.h"
+ #include "dxvk_descriptor_worker.h"
++#include "dxvk_gaze_vrs.h"
+ #include "dxvk_implicit_resolve.h"
+ #include "dxvk_latency.h"
+ #include "dxvk_objects.h"
+@@ -1334,6 +1335,7 @@ namespace dxvk {
+   private:
+     
+     Rc<DxvkDevice>          m_device;
++    std::unique_ptr<DxvkGazeVrs> m_gazeVrs;
+     DxvkObjects*            m_common;
+ 
+     uint64_t                m_frameCount = 0u;
+diff --git a/src/dxvk/dxvk_device_info.cpp b/src/dxvk/dxvk_device_info.cpp
+index 7e3d16a7..a33d6b43 100644
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -48,6 +48,7 @@ namespace dxvk {
+     HANDLE_EXT(khrDeviceFault);                    \
+     HANDLE_EXT(khrDynamicRenderingLocalRead);      \
+     HANDLE_EXT(khrExternalMemoryWin32);            \
++    HANDLE_EXT(khrFragmentShadingRate);            \
+     HANDLE_EXT(khrExternalSemaphoreWin32);         \
+     HANDLE_EXT(khrIncrementalPresent);             \
+     HANDLE_EXT(khrLoadStoreOpNone);                \
+@@ -93,6 +94,7 @@ namespace dxvk {
+     HANDLE_EXT(extTransformFeedback);              \
+     HANDLE_EXT(extVertexAttributeDivisor);         \
+     HANDLE_EXT(khrDeviceFault);                    \
++    HANDLE_EXT(khrFragmentShadingRate);            \
+     HANDLE_EXT(khrMaintenance5);                   \
+     HANDLE_EXT(khrMaintenance6);                   \
+     HANDLE_EXT(khrMaintenance7);                   \
+@@ -1044,6 +1046,9 @@ namespace dxvk {
+       ENABLE_EXT_FEATURE(khrDeviceFault, deviceFault, false),
+       ENABLE_EXT_FEATURE(khrDeviceFault, deviceFaultVendorBinary, false),
+ 
++      /* Gaze-driven VRS */
++      ENABLE_EXT_FEATURE(khrFragmentShadingRate, attachmentFragmentShadingRate, false),
++
+       /* Tiler stuff */
+       ENABLE_EXT_FEATURE(khrDynamicRenderingLocalRead, dynamicRenderingLocalRead, false),
+ 
+diff --git a/src/dxvk/dxvk_device_info.h b/src/dxvk/dxvk_device_info.h
+index a6af2a40..164bf851 100644
+--- a/src/dxvk/dxvk_device_info.h
++++ b/src/dxvk/dxvk_device_info.h
+@@ -38,6 +38,7 @@ namespace dxvk {
+     VkPhysicalDeviceSampleLocationsPropertiesEXT              extSampleLocations              = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT };
+     VkPhysicalDeviceTransformFeedbackPropertiesEXT            extTransformFeedback            = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT };
+     VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT       extVertexAttributeDivisor       = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT };
++    VkPhysicalDeviceFragmentShadingRatePropertiesKHR          khrFragmentShadingRate          = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR };
+     VkPhysicalDeviceFaultPropertiesKHR                        khrDeviceFault                  = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_PROPERTIES_KHR };
+     VkPhysicalDeviceMaintenance5PropertiesKHR                 khrMaintenance5                 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR };
+     VkPhysicalDeviceMaintenance6PropertiesKHR                 khrMaintenance6                 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR };
+@@ -90,6 +91,7 @@ namespace dxvk {
+     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT         extVertexAttributeDivisor       = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES };
+     VkBool32                                                  khrCalibratedTimestamps         = VK_FALSE;
+     VkPhysicalDeviceFaultFeaturesKHR                          khrDeviceFault                  = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_KHR };
++    VkPhysicalDeviceFragmentShadingRateFeaturesKHR            khrFragmentShadingRate          = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR };
+     VkPhysicalDeviceDynamicRenderingLocalReadFeatures         khrDynamicRenderingLocalRead    = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR };
+     VkBool32                                                  khrExternalMemoryWin32          = VK_FALSE;
+     VkBool32                                                  khrExternalSemaphoreWin32       = VK_FALSE;
+@@ -168,6 +170,7 @@ namespace dxvk {
+     VkExtensionProperties extVertexAttributeDivisor         = vk::makeExtension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+     VkExtensionProperties khrCalibratedTimestamps           = vk::makeExtension(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+     VkExtensionProperties khrDeviceFault                    = vk::makeExtension(VK_KHR_DEVICE_FAULT_EXTENSION_NAME);
++    VkExtensionProperties khrFragmentShadingRate            = vk::makeExtension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+     VkExtensionProperties khrDynamicRenderingLocalRead      = vk::makeExtension(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+     VkExtensionProperties khrExternalMemoryWin32            = vk::makeExtension(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+     VkExtensionProperties khrExternalSemaphoreWin32         = vk::makeExtension(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+diff --git a/src/dxvk/dxvk_framebuffer.h b/src/dxvk/dxvk_framebuffer.h
+index 76642cda..7f0e3bfd 100644
+--- a/src/dxvk/dxvk_framebuffer.h
++++ b/src/dxvk/dxvk_framebuffer.h
+@@ -70,6 +70,7 @@ namespace dxvk {
+     VkRenderingAttachmentInfo depth = { };
+     VkRenderingAttachmentInfo stencil = { };
+     VkRenderingInfo rendering = { };
++    VkRenderingFragmentShadingRateAttachmentInfoKHR gazeVrs = { };
+   };
+ 
+ 
+diff --git a/src/dxvk/dxvk_gaze_buffer.h b/src/dxvk/dxvk_gaze_buffer.h
+new file mode 100644
+index 00000000..f5407168
+--- /dev/null
++++ b/src/dxvk/dxvk_gaze_buffer.h
+@@ -0,0 +1,42 @@
++#pragma once
++
++#include <array>
++#include <cstdint>
++
++namespace dxvk
++{
++  // Non-blocking ownership of a front attachment and a back upload. Values
++  // come from GPU-completion signals, including every read of either slot.
++  struct GazeVrsBufferState
++  {
++    int32_t active = -1;
++    int32_t pending = -1;
++    std::array<uint64_t, 2> lastUse = {};
++
++    bool promote(const std::array<uint64_t, 2> &completed)
++    {
++      if (pending < 0 || completed[pending] < lastUse[pending])
++        return false;
++      active = pending;
++      pending = -1;
++      return true;
++    }
++
++    int32_t writable(const std::array<uint64_t, 2> &completed) const
++    {
++      const int32_t back = active == 0 ? 1 : 0;
++      return pending < 0 && completed[back] >= lastUse[back] ? back : -1;
++    }
++
++    uint64_t upload(int32_t slot)
++    {
++      pending = slot;
++      return ++lastUse[slot];
++    }
++
++    uint64_t read()
++    {
++      return ++lastUse[active];
++    }
++  };
++}
+diff --git a/src/dxvk/dxvk_gaze_dot.h b/src/dxvk/dxvk_gaze_dot.h
+new file mode 100644
+index 00000000..71ccea17
+--- /dev/null
++++ b/src/dxvk/dxvk_gaze_dot.h
+@@ -0,0 +1,31 @@
++#pragma once
++
++#include <cstdint>
++
++namespace dxvk
++{
++
++  struct GazeDotRect
++  {
++    int32_t x = 0, y = 0, r = 24; // center and half-size, framebuffer pixels
++    float rgb[3] = {1.0f, 0.0f, 1.0f};
++  };
++
++  // Debug overlay drawn at the end of eye passes with vkCmdClearAttachments.
++  struct GazeDotState
++  {
++    bool passActive = false;
++    int32_t width = 0;
++    int32_t height = 0;
++
++    int32_t x[2] = {0, 0};
++    int32_t y[2] = {0, 0};
++    int32_t radius = 24;
++
++    uint32_t count = 0;
++    GazeDotRect dots[16];
++  };
++
++  inline GazeDotState g_gazeDot;
++
++}
+\ No newline at end of file
+diff --git a/src/dxvk/dxvk_gaze_map.h b/src/dxvk/dxvk_gaze_map.h
+new file mode 100644
+index 00000000..92d164de
+--- /dev/null
++++ b/src/dxvk/dxvk_gaze_map.h
+@@ -0,0 +1,192 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace dxvk
++{
++  struct GazeMapRequest
++  {
++    // Width, height, layers, format, sample count.
++    std::array<uint32_t, 5> shape = {};
++    std::array<uint32_t, 2> texel = {16u, 16u};
++    std::array<float, 2> fx = {}, fy = {};
++    std::array<int32_t, 4> center = {}, dotCenter = {};
++    uint32_t flags = 0u, coarse = 5u;
++    float r1 = 0.20f, r2 = 0.40f;
++    float fullArea = -1.0f, midArea = -1.0f;
++
++    bool sameMap(const GazeMapRequest &other) const
++    {
++      // Preserve the existing tile-granularity gaze update cache.
++      return shape == other.shape && texel == other.texel
++          && center == other.center && flags == other.flags && coarse == other.coarse
++          && r1 == other.r1 && r2 == other.r2
++          && fullArea == other.fullArea && midArea == other.midArea;
++    }
++  };
++
++  struct GazeMap
++  {
++    GazeMapRequest request;
++    bool valid = true;
++    std::vector<uint8_t> data;
++  };
++
++  inline void generateGazeMap(const GazeMapRequest &request, GazeMap &result)
++  {
++    result.request = request;
++    result.valid = true;
++    const uint32_t width = request.shape[0], height = request.shape[1];
++    const uint32_t layers = request.shape[2];
++    const bool sbs = layers == 1u;
++    const uint32_t tilesX = (width + request.texel[0] - 1u) / request.texel[0];
++    const uint32_t tilesY = (height + request.texel[1] - 1u) / request.texel[1];
++    const uint32_t layerStride = (tilesX * tilesY + 3u) & ~3u;
++    result.data.resize(size_t(layerStride) * layers);
++    const float eyeW = sbs ? float(width) * 0.5f : float(width);
++    const float minDim = std::min(eyeW, float(height));
++    auto radius = [&](float area, float fallback) {
++      if (area < 0.0f)
++        return fallback;
++      const float a = std::clamp(area, 0.0f, 100.0f) * 0.01f;
++      return a >= 1.0f ? 10.0f : std::sqrt(a * eyeW * float(height) / 3.14159265f) / minDim;
++    };
++    const float r1 = radius(request.fullArea, request.r1);
++    const float r2 = radius(request.midArea, request.r2);
++    const uint32_t mid = std::min(5u, request.coarse);
++    for (uint32_t l = 0u; l < layers; l++)
++    {
++      for (uint32_t ty = 0u; ty < tilesY; ty++)
++      {
++        for (uint32_t tx = 0u; tx < tilesX; tx++)
++        {
++          const float px = (float(tx) + 0.5f) * float(request.texel[0]);
++          const float py = (float(ty) + 0.5f) * float(request.texel[1]);
++          const uint32_t eye = sbs ? (px < eyeW ? 0u : 1u) : l;
++          const float lx = sbs ? px - float(eye) * eyeW : px;
++          const float d = std::hypot(lx - request.fx[eye] * eyeW,
++              py - request.fy[eye] * float(height)) / minDim;
++          result.data[size_t(l) * layerStride + size_t(ty) * tilesX + tx]
++              = d >= r1 ? uint8_t(d >= r2 ? request.coarse : mid) : 0u;
++        }
++      }
++      std::fill(result.data.begin() + size_t(l) * layerStride + tilesX * tilesY,
++          result.data.begin() + size_t(l + 1u) * layerStride, 0u);
++    }
++  }
++
++  struct GazeMapGenerator
++  {
++    bool operator()(const GazeMapRequest &request, GazeMap &result) const
++    {
++      generateGazeMap(request, result);
++      return true;
++    }
++  };
++
++  // Thread primitives are supplied by DXVK in production and by the native
++  // test harness in tests. Only this worker allocates/fills CPU tile maps.
++  template<typename Thread = std::thread, typename Mutex = std::mutex,
++           typename Condition = std::condition_variable, typename Generator = GazeMapGenerator>
++  class GazeMapWorker
++  {
++  public:
++    explicit GazeMapWorker(std::function<void()> init = {}, Generator generate = {},
++        std::chrono::milliseconds poll = std::chrono::milliseconds(0))
++    : m_poll(poll), m_generate(std::move(generate)), m_thread([this, init = std::move(init)] {
++        try {
++          if (init) init();
++          run();
++        } catch (...) {
++          m_failed.store(true, std::memory_order_release);
++        }
++      }) { }
++
++    ~GazeMapWorker()
++    {
++      {
++        std::lock_guard<Mutex> lock(m_mutex);
++        m_stopped = true;
++      }
++      m_condition.notify_one();
++      if (m_thread.joinable()) m_thread.join();
++    }
++
++    bool failed() const { return m_failed.load(std::memory_order_acquire); }
++
++    // Never wait on the render thread, even for the mailbox mutex. Requests
++    // replace the queued request; a running job is allowed to finish so that
++    // continuous gaze motion cannot starve publication of completed maps.
++    bool exchange(const GazeMapRequest &request, bool needed, std::unique_ptr<GazeMap> &result)
++    {
++      std::unique_lock<Mutex> lock(m_mutex, std::try_to_lock);
++      if (!lock.owns_lock()) return false;
++      const bool ready = m_ready;
++      if (ready)
++      {
++        result.swap(m_result);
++        m_ready = false;
++      }
++      if (needed && (!m_requested || !request.sameMap(m_request)))
++      {
++        m_request = request;
++        m_requested = true;
++        m_hasJob = true;
++        m_condition.notify_one();
++      }
++      return ready;
++    }
++
++  private:
++    Mutex m_mutex;
++    Condition m_condition;
++    GazeMapRequest m_request;
++    bool m_requested = false, m_hasJob = false, m_stopped = false, m_ready = false;
++    std::unique_ptr<GazeMap> m_result;
++    std::atomic<bool> m_failed = {false};
++    std::chrono::milliseconds m_poll;
++    Generator m_generate;
++    Thread m_thread;
++
++    void run()
++    {
++      std::unique_ptr<GazeMap> building;
++      for (;;)
++      {
++        GazeMapRequest request;
++        {
++          std::unique_lock<Mutex> lock(m_mutex);
++          auto wake = [this] { return m_stopped || m_hasJob; };
++          if (m_requested && m_poll.count())
++            m_condition.wait_for(lock, m_poll, wake);
++          else
++            m_condition.wait(lock, wake);
++          if (m_stopped) return;
++          request = m_request;
++          m_hasJob = false;
++          // Recycle the previous CPU map returned by the render thread.
++          if (!building && !m_ready) building.swap(m_result);
++        }
++        if (!building) building = std::make_unique<GazeMap>();
++        if (!m_generate(request, *building)) continue;
++        {
++          std::lock_guard<Mutex> lock(m_mutex);
++          // Keep the last completed result even when newer gaze is queued.
++          building.swap(m_result);
++          m_ready = true;
++        }
++      }
++    }
++  };
++}
+diff --git a/src/dxvk/dxvk_gaze_shm.h b/src/dxvk/dxvk_gaze_shm.h
+new file mode 100644
+index 00000000..5154df19
+--- /dev/null
++++ b/src/dxvk/dxvk_gaze_shm.h
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++
++namespace gaze_bridge {
++// ABI v1: 64 bytes, little endian, 32-bit lock-free atomic words.
++// 0 magic, 1 version, 2 size, 3 sequence, 4 valid,
++// 5..6 left/right U, 7..8 left/right V (top = 0), 9..15 reserved.
++struct alignas(4) SharedGaze { uint32_t words[16]; };
++static_assert(sizeof(SharedGaze) == 64);
++static_assert(__atomic_always_lock_free(sizeof(uint32_t), nullptr));
++constexpr uint32_t Magic = 0x325a4147; // "GAZ2"
++constexpr uint32_t Version = 1;
++struct Sample { bool valid = false; float u[2] = {0.5f, 0.5f}; float v[2] = {0.5f, 0.5f}; };
++inline uint32_t bits(float f) { uint32_t n; std::memcpy(&n, &f, 4); return n; }
++inline float value(uint32_t n) { float f; std::memcpy(&f, &n, 4); return f; }
++inline uint32_t load(const uint32_t* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
++inline void store(uint32_t* p, uint32_t n) { __atomic_store_n(p, n, __ATOMIC_SEQ_CST); }
++// Single writer, enforced by an exclusive flock for the lifetime of its mapping.
++inline void publish(SharedGaze* memory, const Sample& sample) {
++  uint32_t seq = (load(&memory->words[3]) + 1u) | 1u;
++  store(&memory->words[3], seq);
++  store(&memory->words[0], Magic);
++  store(&memory->words[1], Version);
++  store(&memory->words[2], sizeof(SharedGaze));
++  store(&memory->words[4], sample.valid ? 1 : 0);
++  for (unsigned eye = 0; eye < 2; ++eye) {
++    store(&memory->words[5 + eye], bits(sample.u[eye]));
++    store(&memory->words[7 + eye], bits(sample.v[eye]));
++  }
++  for (unsigned i = 9; i < 16; ++i) store(&memory->words[i], 0);
++  store(&memory->words[3], seq + 1u);
++}
++// Returns a coherent packet, including invalid packets (heartbeat).
++inline bool snapshot(const SharedGaze* memory, Sample& sample, uint32_t& sequence) {
++  for (unsigned attempt = 0; attempt < 4; ++attempt) {
++    uint32_t first = load(&memory->words[3]);
++    if (first & 1u) continue;
++    uint32_t words[16];
++    for (unsigned i = 0; i < 16; ++i) words[i] = load(&memory->words[i]);
++    if (first != load(&memory->words[3])) continue;
++    if (words[0] != Magic || words[1] != Version || words[2] != sizeof(SharedGaze)) return false;
++    sequence = first;
++    sample.valid = words[4] == 1;
++    for (unsigned eye = 0; eye < 2; ++eye) {
++      sample.u[eye] = value(words[5 + eye]);
++      sample.v[eye] = value(words[7 + eye]);
++      if (!std::isfinite(sample.u[eye]) || !std::isfinite(sample.v[eye]) ||
++          sample.u[eye] < 0 || sample.u[eye] > 1 || sample.v[eye] < 0 || sample.v[eye] > 1)
++        sample.valid = false;
++    }
++    return true;
++  }
++  return false;
++}
++// Require a sequence change after mapping: an old valid file is never accepted
++// just because the reader has started. No cross-process clock comparison needed.
++class Freshness {
++public:
++  using Clock = std::chrono::steady_clock;
++  explicit Freshness(Clock::time_point now = Clock::now()) : changed(now) {}
++  bool observe(uint32_t seq, Clock::time_point now) {
++    if (!seen) { seen = true; sequence = seq; return false; }
++    if (seq != sequence) { sequence = seq; changed = now; live = true; }
++    return live && !expired(now);
++  }
++  bool expired(Clock::time_point now) const { return now - changed >= std::chrono::milliseconds(100); }
++private:
++  uint32_t sequence = 0;
++  bool seen = false, live = false;
++  Clock::time_point changed;
++};
++} // namespace gaze_bridge
+diff --git a/src/dxvk/dxvk_gaze_source.cpp b/src/dxvk/dxvk_gaze_source.cpp
+new file mode 100644
+index 00000000..f599aa23
+--- /dev/null
++++ b/src/dxvk/dxvk_gaze_source.cpp
+@@ -0,0 +1,280 @@
++#include "dxvk_gaze_source.h"
++#include "../util/log/log.h"
++#include "../util/util_env.h"
++#include "../util/util_string.h"
++#include <cstdlib>
++
++#ifdef _WIN32
++#include "../util/util_win32_compat.h"
++#endif
++
++namespace dxvk
++{
++  static float getEnvFloat(const char *name, float fallback)
++  {
++    std::string v = env::getEnvVar(name);
++    return v.empty() ? fallback : float(std::atof(v.c_str()));
++  }
++
++  // -1 = unset, 0 / 1 = forced
++  static int getEnvTri(const char *name)
++  {
++    std::string v = env::getEnvVar(name);
++    if (v.empty())
++      return -1;
++    return v == "1" ? 1 : 0;
++  }
++
++  DxvkGazeSource::DxvkGazeSource()
++  {
++    m_debug = env::getEnvVar("DXVK_GAZE_DEBUG") == "1";
++    m_flipY = env::getEnvVar("DXVK_GAZE_FLIP_Y") == "1";
++    m_swapEyes = env::getEnvVar("DXVK_GAZE_SWAP_EYES") == "1";
++    m_gainY = getEnvFloat("DXVK_GAZE_GAIN_Y", 1.0f);
++    m_path = env::getEnvVar("DXVK_GAZE_FILE");
++    if (m_path.empty()) m_path = "Z:\\dev\\shm\\vrchat_dfr_gaze";
++    std::string fake = env::getEnvVar("DXVK_GAZE_FAKE");
++    m_fake = fake == "x" ? 1 : fake == "y" ? 2 : fake == "circle" ? 3
++        : fake == "fixed" ? 4 : fake == "grid" ? 5 : 0;
++    m_fixedY = getEnvFloat("DXVK_GAZE_FIXED_Y", 0.25f);
++    m_forceFlipX[0] = getEnvTri("DXVK_GAZE_FLIPX_L");
++    m_forceFlipX[1] = getEnvTri("DXVK_GAZE_FLIPX_R");
++    m_forceFlipY[0] = getEnvTri("DXVK_GAZE_FLIPY_L");
++    m_forceFlipY[1] = getEnvTri("DXVK_GAZE_FLIPY_R");
++  }
++
++  DxvkGazeSource::~DxvkGazeSource()
++  {
++    closeSource();
++  }
++
++  void DxvkGazeSource::openSource()
++  {
++#ifdef _WIN32
++    auto now = std::chrono::steady_clock::now();
++
++    if (now < m_nextOpen)
++      return;
++
++    m_nextOpen = now + std::chrono::seconds(2);
++
++    HANDLE file = CreateFileA(m_path.c_str(), GENERIC_READ,
++                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++
++    if (file == INVALID_HANDLE_VALUE)
++      return;
++
++    if (GetFileSize(file, nullptr) < sizeof(GazeShm))
++    {
++      CloseHandle(file);
++      return;
++    }
++
++    HANDLE map = CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
++
++    if (!map)
++    {
++      CloseHandle(file);
++      return;
++    }
++
++    void *view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, sizeof(GazeShm));
++
++    if (!view)
++    {
++      CloseHandle(map);
++      CloseHandle(file);
++      return;
++    }
++
++    m_file = file;
++    m_map = map;
++    m_shm = static_cast<const GazeShm *>(view);
++    m_sourceFreshness = gaze_bridge::Freshness{};
++
++    Logger::info("GazeVRS: gaze source opened");
++#endif
++  }
++
++  void DxvkGazeSource::closeSource()
++  {
++#ifdef _WIN32
++    if (m_shm) UnmapViewOfFile(const_cast<GazeShm *>(m_shm));
++    if (m_map) CloseHandle(HANDLE(m_map));
++    if (m_file) CloseHandle(HANDLE(m_file));
++#endif
++    m_shm = nullptr;
++    m_map = nullptr;
++    m_file = nullptr;
++  }
++
++  bool DxvkGazeSource::readGaze(Gaze &g)
++  {
++    if (!m_shm)
++      openSource();
++    if (!m_shm)
++      return false;
++
++    const auto now = std::chrono::steady_clock::now();
++    gaze_bridge::Sample sample;
++    uint32_t sequence = 0;
++    if (gaze_bridge::snapshot(m_shm, sample, sequence)
++        && m_sourceFreshness.observe(sequence, now) && sample.valid)
++    {
++      for (uint32_t eye = 0; eye < 2; eye++)
++      {
++        g.cx[eye] = sample.u[eye];
++        g.cy[eye] = sample.v[eye];
++        g.flipX[eye] = 0;
++        g.flipY[eye] = 0;
++      }
++      return true;
++    }
++
++    // Includes a writer killed during an odd sequence, and replaced files.
++    // Never keep using the last valid packet after the heartbeat stops.
++    if (m_sourceFreshness.expired(now))
++      closeSource();
++    return false;
++  }
++
++  bool DxvkGazeSource::generate(const GazeMapRequest &pass, GazeMap &result)
++  {
++    const auto now = std::chrono::steady_clock::now();
++    const uint32_t width = pass.shape[0], height = pass.shape[1];
++    const uint32_t texelWidth = pass.texel[0], texelHeight = pass.texel[1];
++    const bool sbs = pass.shape[2] == 1u;
++    const uint32_t tilesX = (width + texelWidth - 1u) / texelWidth;
++    const uint32_t tilesY = (height + texelHeight - 1u) / texelHeight;
++    Gaze g = {};
++
++    if (m_fake)
++    {
++      float t = std::chrono::duration<float>(now.time_since_epoch()).count();
++      float a = 0.35f * std::sin(t * 6.2831853f / 6.0f);
++      float b = 0.35f * std::cos(t * 6.2831853f / 6.0f);
++      float x = 0.5f, y = 0.5f;
++
++      if (m_fake == 1)
++        x += a;
++      else if (m_fake == 2)
++        y += a;
++      else if (m_fake == 4)
++        y = m_fixedY; // fixed spot, no motion
++      else if (m_fake == 5)
++      {
++      } // grid: fixed center
++      else
++      {
++        x += a;
++        y += b;
++      }
++
++      for (uint32_t e = 0; e < 2u; e++)
++      {
++        g.cx[e] = x;
++        g.cy[e] = y;
++      }
++    }
++    else if (!readGaze(g))
++    {
++      if (m_debug && !m_loggedNoGaze)
++      {
++        m_loggedNoGaze = true;
++        Logger::info("GazeVRS: candidate pass but no valid gaze data");
++      }
++      if (!m_lastValid) return false;
++      m_lastValid = false;
++      result.valid = false;
++      result.request = pass;
++      return true;
++    }
++
++    for (uint32_t e = 0; e < 2u; e++)
++    {
++      m_winMin[e] = std::min(m_winMin[e], g.cy[e]);
++      m_winMax[e] = std::max(m_winMax[e], g.cy[e]);
++      m_winMinX[e] = std::min(m_winMinX[e], g.cx[e]);
++      m_winMaxX[e] = std::max(m_winMaxX[e], g.cx[e]);
++    }
++
++    if (m_gainY != 1.0f)
++    {
++      for (uint32_t e = 0; e < 2u; e++)
++        g.cy[e] = std::clamp(0.5f + (g.cy[e] - 0.5f) * m_gainY, 0.0f, 1.0f);
++    }
++
++    if (m_swapEyes)
++    {
++      std::swap(g.cx[0], g.cx[1]);
++      std::swap(g.cy[0], g.cy[1]);
++      std::swap(g.flipX[0], g.flipX[1]);
++      std::swap(g.flipY[0], g.flipY[1]);
++    }
++
++    // Fovea position per eye in framebuffer space (0..1, origin top-left of the eye image).
++    // WiVRn reports display space and tells us whether the source image is mirrored.
++    float fx[2], fy[2];
++    uint32_t flags = 0u;
++
++    for (uint32_t e = 0; e < 2u; e++)
++    {
++      bool flipX = m_forceFlipX[e] >= 0 ? m_forceFlipX[e] != 0 : g.flipX[e] != 0;
++      bool flipY = m_forceFlipY[e] >= 0 ? m_forceFlipY[e] != 0 : g.flipY[e] != 0;
++
++      if (m_flipY)
++        flipY = !flipY;
++
++      fx[e] = flipX ? 1.0f - g.cx[e] : g.cx[e];
++      fy[e] = flipY ? 1.0f - g.cy[e] : g.cy[e];
++
++      flags |= (flipX ? 1u : 0u) << (e * 2u) | (flipY ? 1u : 0u) << (e * 2u + 1u);
++    }
++
++    const float eyeW = sbs ? float(width) * 0.5f : float(width);
++
++    const std::array<int32_t, 4> center = {
++        int32_t(fx[0] * eyeW), int32_t(fy[0] * float(height)),
++        int32_t(fx[1] * eyeW), int32_t(fy[1] * float(height))};
++
++    // Quantize to ~32px steps (4 tiles at 8x8) so micro-saccades don't trigger constant
++    // VRS image uploads and graphics-queue transfer barriers.
++    const int32_t quantPxX = std::max<int32_t>(int32_t(texelWidth), 32);
++    const int32_t quantPxY = std::max<int32_t>(int32_t(texelHeight), 32);
++    const std::array<int32_t, 4> centerTiles = {
++        center[0] / quantPxX, center[1] / quantPxY,
++        center[2] / quantPxX, center[3] / quantPxY};
++
++    if (m_debug && now >= m_nextGazeLog)
++    {
++      m_nextGazeLog = now + std::chrono::seconds(1);
++      Logger::info(str::format("GazeVRS: ", sbs ? "sbs " : "array ", width, "x", height,
++                               " display L(", g.cx[0], ",", g.cy[0], ") R(", g.cx[1], ",", g.cy[1], ")",
++                               " wivrn flipX=", g.flipX[0], g.flipX[1], " flipY=", g.flipY[0], g.flipY[1],
++                               " -> fb L(", fx[0], ",", fy[0], ") R(", fx[1], ",", fy[1], ")",
++                               " tiles ", tilesX, "x", tilesY));
++      Logger::info(str::format("GazeVRS: raw range last 1s: cx L[", m_winMinX[0], ",", m_winMaxX[0],
++                               "] R[", m_winMinX[1], ",", m_winMaxX[1], "]  cy L[", m_winMin[0], ",", m_winMax[0],
++                               "] R[", m_winMin[1], ",", m_winMax[1], "]  gainY=", m_gainY));
++
++      for (uint32_t e = 0; e < 2u; e++)
++      {
++        m_winMin[e] = m_winMinX[e] = 1.0f;
++        m_winMax[e] = m_winMaxX[e] = 0.0f;
++      }
++    }
++
++    GazeMapRequest request = pass;
++    request.fx = {fx[0], fx[1]};
++    request.fy = {fy[0], fy[1]};
++    request.center = centerTiles;
++    request.dotCenter = center;
++    request.flags = flags;
++    if (m_lastValid && request.sameMap(m_lastRequest)) return false;
++    generateGazeMap(request, result);
++    m_lastRequest = request;
++    m_lastValid = true;
++    return true;
++  }
++}
+diff --git a/src/dxvk/dxvk_gaze_source.h b/src/dxvk/dxvk_gaze_source.h
+new file mode 100644
+index 00000000..8d6442da
+--- /dev/null
++++ b/src/dxvk/dxvk_gaze_source.h
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include "dxvk_gaze_map.h"
++#include "dxvk_gaze_shm.h"
++#include <chrono>
++#include <string>
++
++namespace dxvk
++{
++  // Owned by the map worker. Mapping, heartbeat checks, gaze transforms,
++  // fake gaze and map generation never touch the rendering thread.
++  class DxvkGazeSource
++  {
++  public:
++    DxvkGazeSource();
++    ~DxvkGazeSource();
++    DxvkGazeSource(const DxvkGazeSource &) = delete;
++    DxvkGazeSource &operator=(const DxvkGazeSource &) = delete;
++    bool generate(const GazeMapRequest &pass, GazeMap &result);
++
++  private:
++    using GazeShm = gaze_bridge::SharedGaze;
++    struct Gaze
++    {
++      float cx[2] = {}, cy[2] = {};
++      int32_t flipX[2] = {}, flipY[2] = {};
++    };
++    void *m_file = nullptr, *m_map = nullptr;
++    const GazeShm *m_shm = nullptr;
++    std::chrono::steady_clock::time_point m_nextOpen = {};
++    gaze_bridge::Freshness m_sourceFreshness;
++    bool m_debug = false, m_flipY = false, m_swapEyes = false;
++    int m_forceFlipX[2] = {-1, -1}, m_forceFlipY[2] = {-1, -1};
++    float m_gainY = 1.0f, m_fixedY = 0.25f;
++    int m_fake = 0;
++    std::string m_path;
++    bool m_loggedNoGaze = false, m_lastValid = false;
++    GazeMapRequest m_lastRequest;
++    float m_winMin[2] = {1.0f, 1.0f}, m_winMax[2] = {0.0f, 0.0f};
++    float m_winMinX[2] = {1.0f, 1.0f}, m_winMaxX[2] = {0.0f, 0.0f};
++    std::chrono::steady_clock::time_point m_nextGazeLog = {};
++    void openSource();
++    void closeSource();
++    bool readGaze(Gaze &g);
++  };
++}
+diff --git a/src/dxvk/dxvk_gaze_vrs.cpp b/src/dxvk/dxvk_gaze_vrs.cpp
+new file mode 100644
+index 00000000..2e7937ef
+--- /dev/null
++++ b/src/dxvk/dxvk_gaze_vrs.cpp
+@@ -0,0 +1,555 @@
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++#include "dxvk_cmdlist.h"
++#include "dxvk_device.h"
++#include "dxvk_gaze_dot.h"
++#include "dxvk_gaze_vrs.h"
++#include "dxvk_gaze_source.h"
++
++#include "../util/log/log.h"
++#include "../util/util_env.h"
++#include "../util/util_string.h"
++
++namespace dxvk
++{
++
++  // Keep worker implementation and source ownership out of the rendering
++  // header. Destruction joins the worker before closing its source mapping.
++  struct DxvkGazeVrs::Worker
++  {
++    DxvkGazeSource source;
++    struct Generator
++    {
++      DxvkGazeSource *source;
++      bool operator()(const GazeMapRequest &pass, GazeMap &result) const
++      { return source->generate(pass, result); }
++    };
++    GazeMapWorker<dxvk::thread, dxvk::mutex, dxvk::condition_variable, Generator> maps;
++    Worker()
++    : maps([] { env::setThreadName("dxvk-gaze-map"); },
++        Generator{&source}, std::chrono::milliseconds(4)) { }
++  };
++
++  static float getEnvFloat(const char *name, float fallback)
++  {
++    std::string v = env::getEnvVar(name);
++    return v.empty() ? fallback : float(std::atof(v.c_str()));
++  }
++
++  static uint32_t getFragmentRateCode(VkExtent2D size)
++  {
++    uint32_t w = 0u;
++    uint32_t h = 0u;
++
++    while (size.width > 1u)
++    {
++      size.width >>= 1;
++      w++;
++    }
++
++    while (size.height > 1u)
++    {
++      size.height >>= 1;
++      h++;
++    }
++
++    return (w << 2) | h;
++  }
++
++  bool dxvkGazeVrsEnabled(const DxvkDevice *device)
++  {
++    static const bool requested = env::getEnvVar("DXVK_GAZE_VRS") == "1";
++
++    return requested && device->features().khrFragmentShadingRate.attachmentFragmentShadingRate;
++  }
++
++  DxvkGazeVrs::DxvkGazeVrs(DxvkDevice *device)
++      : m_device(device)
++  {
++    m_r1 = getEnvFloat("DXVK_GAZE_R1", m_r1);
++    m_r2 = getEnvFloat("DXVK_GAZE_R2", m_r2);
++    m_fullArea = getEnvFloat("DXVK_GAZE_FULL_AREA", m_fullArea);
++    m_midArea = getEnvFloat("DXVK_GAZE_MID_AREA", m_midArea);
++    m_minSize = uint32_t(getEnvFloat("DXVK_GAZE_MINSIZE", float(m_minSize)));
++    m_debug = env::getEnvVar("DXVK_GAZE_DEBUG") == "1";
++    m_dot = env::getEnvVar("DXVK_GAZE_DOT") == "1";
++    m_dotRadius = int32_t(getEnvFloat("DXVK_GAZE_DOT_RADIUS", float(m_dotRadius)));
++
++    m_onlySamples = uint32_t(getEnvFloat("DXVK_GAZE_SAMPLES", 0.0f));
++    m_onlyFormat = uint32_t(getEnvFloat("DXVK_GAZE_FMT", 0.0f));
++
++    m_grid = env::getEnvVar("DXVK_GAZE_FAKE") == "grid";
++
++    // Raw shading rate code for the outer zone: (log2(w) << 2) | log2(h)
++    // 5 = 2x2, 6 = 2x4, 9 = 4x2, 10 = 4x4.
++    // "auto" uses the largest rate supported by the current pass.
++    std::string coarse = env::getEnvVar("DXVK_GAZE_COARSE");
++
++    if (coarse.empty())
++      coarse = env::getEnvVar("DXVK_GAZE_MAXRATE");
++
++    if (coarse == "auto")
++    {
++      m_autoCoarse = true;
++    }
++    else if (!coarse.empty())
++    {
++      m_coarse = uint32_t(std::atof(coarse.c_str()));
++    }
++
++    std::string forced = env::getEnvVar("DXVK_GAZE_SIZE");
++    if (!forced.empty())
++      std::sscanf(forced.c_str(), "%ux%u", &m_forceW, &m_forceH);
++
++    m_ok = createResources();
++    if (m_ok)
++      m_mapWorker = std::make_unique<Worker>();
++
++    Logger::info(str::format("GazeVRS: init ", m_ok ? "ok" : "FAILED",
++                             ", double-buffered, texel ", m_texel.width, "x", m_texel.height,
++                             ", max tiles ", m_maxTiles.width, "x", m_maxTiles.height,
++                             ", r1=", m_r1, " r2=", m_r2, ", full_area=", m_fullArea,
++                             ", mid_area=", m_midArea, ", coarse=", coarse,
++                             ", async map worker"));
++  }
++
++  DxvkGazeVrs::~DxvkGazeVrs()
++  {
++    m_mapWorker.reset();
++  }
++
++  DxvkGazeVrs::Slot::~Slot()
++  {
++    auto vk = device->vkd();
++    if (bufferMapped && bufferMem) vk->vkUnmapMemory(vk->device(), bufferMem);
++    if (view) vk->vkDestroyImageView(vk->device(), view, nullptr);
++    if (image) vk->vkDestroyImage(vk->device(), image, nullptr);
++    if (buffer) vk->vkDestroyBuffer(vk->device(), buffer, nullptr);
++    if (imageMem) vk->vkFreeMemory(vk->device(), imageMem, nullptr);
++    if (bufferMem) vk->vkFreeMemory(vk->device(), bufferMem, nullptr);
++  }
++
++  bool DxvkGazeVrs::createResources()
++  {
++    auto vk = m_device->vkd();
++    const auto &memProps = m_device->adapter()->memoryProperties();
++
++    const auto &fsrProps = m_device->properties().khrFragmentShadingRate;
++
++    if (fsrProps.minFragmentShadingRateAttachmentTexelSize.width && fsrProps.minFragmentShadingRateAttachmentTexelSize.height)
++      m_texel = fsrProps.minFragmentShadingRateAttachmentTexelSize;
++
++    // Cover up to 8192x4096 SBS (1024x512 tiles at 8x8) without over-allocating VRAM.
++    const uint32_t maxImageSize = m_device->properties().core.properties.limits.maxImageDimension2D;
++    m_maxTiles.width = std::min(maxImageSize, std::max(512u, (8192u + m_texel.width - 1u) / m_texel.width));
++    m_maxTiles.height = std::min(maxImageSize, std::max(512u, (4096u + m_texel.height - 1u) / m_texel.height));
++
++    auto findType = [&](uint32_t bits, VkMemoryPropertyFlags flags) -> int32_t
++    {
++      for (uint32_t i = 0; i < memProps.memoryTypeCount; i++)
++      {
++        if ((bits & (1u << i)) && (memProps.memoryTypes[i].propertyFlags & flags) == flags)
++          return int32_t(i);
++      }
++      return -1;
++    };
++
++    for (auto &slot : m_slots)
++    {
++      slot = new Slot(m_device);
++      VkImageCreateInfo imageInfo = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++      imageInfo.imageType = VK_IMAGE_TYPE_2D;
++      imageInfo.format = VK_FORMAT_R8_UINT;
++      imageInfo.extent = {m_maxTiles.width, m_maxTiles.height, 1u};
++      imageInfo.mipLevels = 1u;
++      imageInfo.arrayLayers = MaxLayers;
++      imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
++      imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
++      imageInfo.usage = VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++      imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++      imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++
++      if (vk->vkCreateImage(vk->device(), &imageInfo, nullptr, &slot->image))
++        return false;
++
++      VkMemoryRequirements req = {};
++      vk->vkGetImageMemoryRequirements(vk->device(), slot->image, &req);
++
++      int32_t type = findType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++      if (type < 0)
++        return false;
++
++      VkMemoryAllocateInfo allocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++      allocInfo.allocationSize = req.size;
++      allocInfo.memoryTypeIndex = uint32_t(type);
++
++      if (vk->vkAllocateMemory(vk->device(), &allocInfo, nullptr, &slot->imageMem) || vk->vkBindImageMemory(vk->device(), slot->image, slot->imageMem, 0))
++        return false;
++
++      VkImageViewCreateInfo viewInfo = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++      viewInfo.image = slot->image;
++      viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
++      viewInfo.format = VK_FORMAT_R8_UINT;
++      viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, MaxLayers};
++
++      if (vk->vkCreateImageView(vk->device(), &viewInfo, nullptr, &slot->view))
++        return false;
++
++      VkBufferCreateInfo bufferInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++      // Each layer starts at a four-byte aligned offset in the host-visible staging buffer.
++      const VkDeviceSize layerStride = (VkDeviceSize(m_maxTiles.width) * m_maxTiles.height + 3u) & ~VkDeviceSize(3u);
++      bufferInfo.size = layerStride * MaxLayers;
++      bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++      bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++
++      if (vk->vkCreateBuffer(vk->device(), &bufferInfo, nullptr, &slot->buffer))
++        return false;
++
++      vk->vkGetBufferMemoryRequirements(vk->device(), slot->buffer, &req);
++      type = findType(req.memoryTypeBits,
++                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++      if (type < 0)
++        return false;
++
++      allocInfo.allocationSize = req.size;
++      allocInfo.memoryTypeIndex = uint32_t(type);
++
++      if (vk->vkAllocateMemory(vk->device(), &allocInfo, nullptr, &slot->bufferMem)
++          || vk->vkBindBufferMemory(vk->device(), slot->buffer, slot->bufferMem, 0)
++          || vk->vkMapMemory(vk->device(), slot->bufferMem, 0, bufferInfo.size, 0, &slot->bufferMapped))
++        return false;
++      slot->bufferSize = bufferInfo.size;
++    }
++
++    return true;
++  }
++
++  bool DxvkGazeVrs::prepare(
++      DxvkCommandList *cmd,
++      VkExtent2D extent,
++      uint32_t layers,
++      VkFormat colorFormat,
++      VkSampleCountFlagBits samples,
++      VkRenderingFragmentShadingRateAttachmentInfoKHR &info)
++  {
++    // Supported eye image layouts:
++    //  - array: 2 layers, one eye per layer
++    //  - sbs:   1 layer, both eyes side by side (left half / right half)
++    bool candidate = false;
++    bool sbs = false;
++
++    if (m_ok)
++    {
++      if (m_forceW)
++      {
++        candidate = extent.width == m_forceW && extent.height == m_forceH && layers <= MaxLayers;
++        sbs = candidate && layers == 1u && extent.width * 10u >= extent.height * 18u;
++      }
++      else if (layers == MaxLayers)
++      {
++        candidate = extent.width >= m_minSize && extent.height >= m_minSize;
++      }
++      else if (layers == 1u)
++      {
++        sbs = extent.width * 10u >= extent.height * 18u && extent.height >= m_minSize;
++        candidate = sbs;
++      }
++    }
++
++    // Depth-only passes have no color target: no dots, and VRS there would desync depth from the color pass
++    if (colorFormat == VK_FORMAT_UNDEFINED)
++      candidate = false;
++
++    // Optional pass filters, to pick the scene pass out of several same-sized passes
++    if (candidate && m_onlySamples && uint32_t(samples) != m_onlySamples)
++      candidate = false;
++
++    if (candidate && m_onlyFormat && uint32_t(colorFormat) != m_onlyFormat)
++      candidate = false;
++
++    auto now = std::chrono::steady_clock::now();
++
++    if (m_debug)
++    {
++      m_shapes[{extent.width, extent.height, layers, uint32_t(colorFormat), uint32_t(samples)}]++;
++
++      if (now >= m_nextSummary)
++      {
++        if (m_nextSummary.time_since_epoch().count() != 0)
++        {
++          Logger::info("GazeVRS: --- passes in last 5s: WxH layers fmt samples count ---");
++          for (const auto &e : m_shapes)
++          {
++            if (e.second < 10u)
++              continue;
++            Logger::info(str::format("GazeVRS:   ", e.first[0], "x", e.first[1],
++                                     " layers=", e.first[2], " fmt=", e.first[3],
++                                     " samples=", e.first[4], " count=", e.second));
++          }
++        }
++        m_shapes.clear();
++        m_nextSummary = now + std::chrono::seconds(5);
++      }
++    }
++
++    if (!candidate)
++      return false;
++
++    uint32_t coarse = m_coarse;
++
++    if (m_autoCoarse && m_autoCoarseSamples != samples)
++    {
++      m_autoCoarseSamples = samples;
++      m_autoCoarseRate = 0u;
++
++      auto vki = m_device->vki();
++      VkPhysicalDevice physicalDevice = m_device->adapter()->handle();
++
++      uint32_t count = 0u;
++      VkResult result = vki->vkGetPhysicalDeviceFragmentShadingRatesKHR(
++          physicalDevice,
++          &count, nullptr);
++
++      if (result == VK_SUCCESS && count > 0u)
++      {
++        std::vector<VkPhysicalDeviceFragmentShadingRateKHR> rates(count);
++
++        for (auto &rate : rates)
++          rate.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR;
++
++        result = vki->vkGetPhysicalDeviceFragmentShadingRatesKHR(
++            physicalDevice, &count, rates.data());
++
++        Logger::info(str::format(
++            "GazeVRS: shading rate query result=", int32_t(result),
++            " count=", count));
++
++        if (result == VK_SUCCESS || result == VK_INCOMPLETE)
++        {
++          VkSampleCountFlags sampleMask = VkSampleCountFlags(samples);
++
++          for (const auto &rate : rates)
++          {
++            if (!(rate.sampleCounts & sampleMask))
++              continue;
++
++            m_autoCoarseRate = getFragmentRateCode(rate.fragmentSize);
++
++            Logger::info(str::format(
++                "GazeVRS: auto coarse=", rate.fragmentSize.width, "x", rate.fragmentSize.height,
++                " (code ", m_autoCoarseRate, "), samples=", uint32_t(samples)));
++
++            break;
++          }
++        }
++      }
++
++      if (result != VK_SUCCESS && result != VK_INCOMPLETE)
++      {
++        Logger::warn(str::format(
++            "GazeVRS: failed to query fragment shading rates, result=",
++            int32_t(result)));
++      }
++      else if (count == 0u)
++      {
++        Logger::warn(
++            "GazeVRS: no fragment shading rates reported");
++      }
++    }
++
++    if (m_autoCoarse)
++      coarse = m_autoCoarseRate;
++
++    const uint32_t tilesX = (extent.width + m_texel.width - 1u) / m_texel.width;
++    const uint32_t tilesY = (extent.height + m_texel.height - 1u) / m_texel.height;
++
++    if (tilesX > m_maxTiles.width || tilesY > m_maxTiles.height)
++      return false;
++
++    const uint32_t usedLayers = sbs ? 1u : MaxLayers;
++    const float eyeW = sbs ? float(extent.width) * 0.5f : float(extent.width);
++    const std::array<uint32_t, 5> shape = {
++        extent.width, extent.height, usedLayers, uint32_t(colorFormat), uint32_t(samples)};
++
++    // Publish only a completed upload. This barrier precedes any new upload,
++    // so rendering with the front image never depends on the back upload.
++    const std::array<uint64_t, 2> completed = {
++        m_slots[0]->completion->value(), m_slots[1]->completion->value()};
++    if (m_buffers.promote(completed))
++    {
++      VkImageMemoryBarrier2 ready = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
++      ready.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++      ready.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++      ready.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++      ready.dstAccessMask = VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR;
++      ready.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++      ready.newLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
++      ready.srcQueueFamilyIndex = ready.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      ready.image = m_slots[m_buffers.active]->image;
++      ready.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, MaxLayers};
++      VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++      dep.imageMemoryBarrierCount = 1u;
++      dep.pImageMemoryBarriers = &ready;
++      cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &dep);
++    }
++
++    GazeMapRequest request;
++    request.shape = shape;
++    request.texel = {m_texel.width, m_texel.height};
++    request.coarse = coarse;
++    request.r1 = m_r1;
++    request.r2 = m_r2;
++    request.fullArea = m_fullArea;
++    request.midArea = m_midArea;
++
++    if (m_mapWorker->maps.failed())
++    {
++      if (!m_loggedWorkerFailure)
++      {
++        Logger::err("GazeVRS: map worker failed; disabling VRS");
++        m_loggedWorkerFailure = true;
++      }
++      return false;
++    }
++    m_mapWorker->maps.exchange(request, true, m_cpuMap);
++    const int32_t back = m_buffers.writable(completed);
++    // A completed map can lag behind gaze, but must match this render target.
++    // Do not upload a map already displayed or already pending on the GPU.
++    auto matches = [&](const Rc<Slot> &slot) {
++      return slot->shape == m_cpuMap->request.shape && slot->flags == m_cpuMap->request.flags
++          && slot->coarse == m_cpuMap->request.coarse && slot->center == m_cpuMap->request.center;
++    };
++    const bool upload = back >= 0 && m_cpuMap && m_cpuMap->valid
++        && m_cpuMap->request.shape == shape && m_cpuMap->request.coarse == coarse
++        && (m_buffers.active < 0 || !matches(m_slots[m_buffers.active]));
++
++    VkImageSubresourceRange allLayers = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, MaxLayers};
++
++    if (upload)
++    {
++      auto &slot = m_slots[back];
++      const uint32_t layerStride = (tilesX * tilesY + 3u) & ~3u;
++      const auto &data = m_cpuMap->data;
++      const auto &mapRequest = m_cpuMap->request;
++
++      // Previous uses of this slot have completed on the GPU. No broad
++      // graphics-to-transfer dependency is needed for a free back slot.
++      VkImageMemoryBarrier2 imgBarrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
++      imgBarrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
++      imgBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++      imgBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++      imgBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++      imgBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++      imgBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      imgBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      imgBarrier.image = slot->image;
++      imgBarrier.subresourceRange = allLayers;
++
++      VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++      dep.imageMemoryBarrierCount = 1u;
++      dep.pImageMemoryBarriers = &imgBarrier;
++      cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &dep);
++
++      if (data.size() <= slot->bufferSize && slot->bufferMapped)
++      {
++        std::memcpy(slot->bufferMapped, data.data(), data.size());
++      }
++
++      std::array<VkBufferImageCopy2, MaxLayers> regions = {};
++
++      for (uint32_t l = 0; l < usedLayers; l++)
++      {
++        regions[l].sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
++        regions[l].bufferOffset = VkDeviceSize(l) * layerStride;
++        regions[l].bufferRowLength = 0u;
++        regions[l].bufferImageHeight = 0u;
++        regions[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, l, 1u};
++        regions[l].imageOffset = {0, 0, 0};
++        regions[l].imageExtent = {tilesX, tilesY, 1u};
++      }
++
++      VkCopyBufferToImageInfo2 copyInfo = {VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
++      copyInfo.srcBuffer = slot->buffer;
++      copyInfo.dstImage = slot->image;
++      copyInfo.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++      copyInfo.regionCount = usedLayers;
++      copyInfo.pRegions = regions.data();
++      cmd->cmdCopyBufferToImage(DxvkCmdBuffer::ExecBuffer, &copyInfo);
++
++      slot->layoutInit = true;
++      slot->shape = shape;
++      slot->flags = mapRequest.flags;
++      slot->coarse = mapRequest.coarse;
++      slot->center = mapRequest.center;
++      slot->dotCenter = mapRequest.dotCenter;
++      cmd->track(slot);
++      cmd->queueSignal(slot->completion, m_buffers.upload(back));
++    }
++
++    // During startup or a render-target change, use full-rate rendering until
++    // a compatible attachment is ready rather than waiting for an upload.
++    if (!m_cpuMap || !m_cpuMap->valid || m_buffers.active < 0
++        || m_slots[m_buffers.active]->shape != shape || m_slots[m_buffers.active]->coarse != coarse)
++      return false;
++
++    auto &front = m_slots[m_buffers.active];
++    cmd->track(front);
++    cmd->queueSignal(front->completion, m_buffers.read());
++    // Debug overlay (sbs only): colored squares drawn at the end of the pass.
++    //  - normal: magenta dots at the displayed attachment's saved gaze,
++    //    including its upload latency and tile-granularity update caching.
++    //  - FAKE=grid: 8 differently colored squares at known framebuffer positions
++    if ((m_dot || m_grid) && sbs)
++    {
++      g_gazeDot.passActive = true;
++      g_gazeDot.width = int32_t(extent.width);
++      g_gazeDot.height = int32_t(extent.height);
++      g_gazeDot.radius = m_dotRadius;
++      g_gazeDot.x[0] = front->dotCenter[0];
++      g_gazeDot.y[0] = front->dotCenter[1];
++      g_gazeDot.x[1] = int32_t(eyeW) + front->dotCenter[2];
++      g_gazeDot.y[1] = front->dotCenter[3];
++      g_gazeDot.count = 0;
++
++      auto add = [&](float px, float py, int32_t r, float cr, float cg, float cb)
++      {
++        if (g_gazeDot.count >= 16u)
++          return;
++        auto &d = g_gazeDot.dots[g_gazeDot.count++];
++        d.x = int32_t(px * float(extent.width));
++        d.y = int32_t(py * float(extent.height));
++        d.r = r;
++        d.rgb[0] = cr;
++        d.rgb[1] = cg;
++        d.rgb[2] = cb;
++      };
++
++      if (m_grid)
++      {
++        const int32_t sz = 70;
++        add(0.03f, 0.06f, sz, 1.0f, 0.0f, 0.0f); // top-left corner      red
++        add(0.97f, 0.06f, sz, 0.0f, 1.0f, 0.0f); // top-right corner     green
++        add(0.03f, 0.94f, sz, 0.0f, 0.0f, 1.0f); // bottom-left corner   blue
++        add(0.97f, 0.94f, sz, 1.0f, 1.0f, 0.0f); // bottom-right corner  yellow
++        add(0.25f, 0.50f, sz, 1.0f, 1.0f, 1.0f); // center of left half  white
++        add(0.75f, 0.50f, sz, 1.0f, 0.0f, 1.0f); // center of right half magenta
++        add(0.25f, 0.12f, sz, 0.0f, 1.0f, 1.0f); // top of left half     cyan
++        add(0.75f, 0.12f, sz, 1.0f, 0.5f, 0.0f); // top of right half    orange
++      }
++      else
++      {
++        add(float(g_gazeDot.x[0]) / float(extent.width), float(g_gazeDot.y[0]) / float(extent.height), m_dotRadius, 1.0f, 0.0f, 1.0f);
++        add(float(g_gazeDot.x[1]) / float(extent.width), float(g_gazeDot.y[1]) / float(extent.height), m_dotRadius, 1.0f, 0.0f, 1.0f);
++      }
++    }
++
++    info.imageView = front->view;
++    info.imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
++    info.shadingRateAttachmentTexelSize = m_texel;
++    return true;
++  }
++
++}
+diff --git a/src/dxvk/dxvk_gaze_vrs.h b/src/dxvk/dxvk_gaze_vrs.h
+new file mode 100644
+index 00000000..b43464d7
+--- /dev/null
++++ b/src/dxvk/dxvk_gaze_vrs.h
+@@ -0,0 +1,100 @@
++#pragma once
++
++#include "dxvk_gaze_buffer.h"
++
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <map>
++#include <vector>
++
++#include "dxvk_include.h"
++
++namespace dxvk
++{
++
++  class DxvkDevice;
++  class DxvkCommandList;
++  struct GazeMap;
++
++  bool dxvkGazeVrsEnabled(const DxvkDevice *device);
++
++  class DxvkGazeVrs
++  {
++
++  public:
++    explicit DxvkGazeVrs(DxvkDevice *device);
++    ~DxvkGazeVrs();
++
++    bool prepare(
++        DxvkCommandList *cmd,
++        VkExtent2D extent,
++        uint32_t layers,
++        VkFormat colorFormat,
++        VkSampleCountFlagBits samples,
++        VkRenderingFragmentShadingRateAttachmentInfoKHR &info);
++
++  private:
++    static constexpr uint32_t MaxLayers = 2u;
++
++    DxvkDevice *m_device = nullptr;
++
++    // Each slot owns both the attachment and its upload buffer. Completion is
++    // polled; an in-flight slot is never overwritten or waited on.
++    struct Slot : public RcObject
++    {
++      explicit Slot(DxvkDevice *device) : device(device) { }
++      ~Slot();
++      DxvkDevice *device;
++      VkImage image = VK_NULL_HANDLE;
++      VkImageView view = VK_NULL_HANDLE;
++      VkDeviceMemory imageMem = VK_NULL_HANDLE;
++      VkBuffer buffer = VK_NULL_HANDLE;
++      VkDeviceMemory bufferMem = VK_NULL_HANDLE;
++      void *bufferMapped = nullptr;
++      VkDeviceSize bufferSize = 0u;
++      Rc<sync::Fence> completion = new sync::Fence();
++      bool layoutInit = false;
++      std::array<uint32_t, 5> shape = {};
++      uint32_t flags = ~0u;
++      uint32_t coarse = ~0u;
++      std::array<int32_t, 4> center = {-1, -1, -1, -1};
++      std::array<int32_t, 4> dotCenter = {};
++    };
++    std::array<Rc<Slot>, 2> m_slots;
++    GazeVrsBufferState m_buffers;
++    bool m_ok = false;
++    struct Worker;
++    std::unique_ptr<Worker> m_mapWorker;
++    std::unique_ptr<GazeMap> m_cpuMap;
++    bool m_loggedWorkerFailure = false;
++
++    VkExtent2D m_texel = {16u, 16u};
++    VkExtent2D m_maxTiles = {512u, 512u};
++
++    // Configuration
++    float m_r1 = 0.20f;
++    float m_r2 = 0.40f;
++    float m_fullArea = -1.0f;
++    float m_midArea = -1.0f;
++    uint32_t m_coarse = 5u; // raw rate code of the outer zone, 5 = 2x2, 10 = 4x4
++    bool m_autoCoarse = false;
++    uint32_t m_autoCoarseRate = 0u;
++    VkSampleCountFlagBits m_autoCoarseSamples = VkSampleCountFlagBits(0);
++    uint32_t m_minSize = 700u;
++    bool m_debug = false;
++    bool m_dot = false;
++    bool m_grid = false;
++    int32_t m_dotRadius = 24;
++    uint32_t m_onlySamples = 0u; // 0 = any; else only passes with this color sample count
++    uint32_t m_onlyFormat = 0u;  // 0 = any; else only passes with this VkFormat value
++    uint32_t m_forceW = 0u;
++    uint32_t m_forceH = 0u;
++
++    std::map<std::array<uint32_t, 5>, uint32_t> m_shapes; // (w, h, layers, fmt, samples) -> pass count
++    std::chrono::steady_clock::time_point m_nextSummary = {};
++
++    bool createResources();
++  };
++
++}
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+index f40b6ec2..b6a2ae8e 100644
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -3,6 +3,7 @@
+ #include "../util/util_time.h"
+ 
+ #include "dxvk_device.h"
++#include "dxvk_gaze_vrs.h"
+ #include "dxvk_graphics.h"
+ #include "dxvk_pipemanager.h"
+ 
+@@ -502,6 +503,9 @@ namespace dxvk {
+     if (state.cbUseDynamicBlendConstants)
+       dynamicStates.push_back(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
+ 
++    if (dxvkGazeVrsEnabled(m_device))
++      dynamicStates.push_back(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
++
+     VkPipelineDynamicStateCreateInfo dyInfo = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+ 
+     if (!dynamicStates.empty()) {
+@@ -538,6 +542,9 @@ namespace dxvk {
+     if (m_device->canUseDescriptorBuffer())
+       flags.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
++    if (dxvkGazeVrsEnabled(m_device))
++      flags.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++
+     VkGraphicsPipelineLibraryCreateInfoEXT libInfo = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, &flags };
+     libInfo.flags             = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+ 
+@@ -821,6 +828,9 @@ namespace dxvk {
+       }
+     }
+ 
++    if (dxvkGazeVrsEnabled(device))
++      dyStates[dyInfo.dynamicStateCount++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
++
+     if (dyInfo.dynamicStateCount)
+       dyInfo.pDynamicStates = dyStates.data();
+   }
+@@ -1392,6 +1402,9 @@ namespace dxvk {
+     if (m_device->canUseDescriptorBuffer())
+       flags.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
++    if (dxvkGazeVrsEnabled(m_device))
++      flags.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++
+     VkPipelineLibraryCreateInfoKHR libInfo = { VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR };
+     libInfo.libraryCount    = libraries.size();
+     libInfo.pLibraries      = libraries.data();
+@@ -1484,6 +1497,9 @@ namespace dxvk {
+     if (m_device->canUseDescriptorBuffer())
+       flags.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
++    if (dxvkGazeVrsEnabled(m_device))
++      flags.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++
+     VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+     info.stageCount               = stageInfo.getStageCount();
+     info.pStages                  = stageInfo.getStageInfos();
+diff --git a/src/dxvk/dxvk_graphics.h b/src/dxvk/dxvk_graphics.h
+index 98eea481..c00cb29a 100644
+--- a/src/dxvk/dxvk_graphics.h
++++ b/src/dxvk/dxvk_graphics.h
+@@ -223,7 +223,7 @@ namespace dxvk {
+             DxvkGraphicsPipelineFlags       flags);
+ 
+     VkPipelineDynamicStateCreateInfo  dyInfo    = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+-    std::array<VkDynamicState, 20>    dyStates  = { };
++    std::array<VkDynamicState, 24>    dyStates  = { };
+ 
+     bool eq(const DxvkGraphicsPipelineDynamicState& other) const;
+ 
+diff --git a/src/dxvk/dxvk_shader.cpp b/src/dxvk/dxvk_shader.cpp
+index a133519d..93197fee 100644
+--- a/src/dxvk/dxvk_shader.cpp
++++ b/src/dxvk/dxvk_shader.cpp
+@@ -1,4 +1,5 @@
+ #include "dxvk_device.h"
++#include "dxvk_gaze_vrs.h"
+ #include "dxvk_pipemanager.h"
+ #include "dxvk_shader.h"
+ #include "dxvk_shader_io.h"
+@@ -375,6 +376,9 @@ namespace dxvk {
+     if (m_device->features().extExtendedDynamicState3.extendedDynamicState3DepthClipEnable)
+       dynamicStates.push_back(VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT);
+ 
++    if (dxvkGazeVrsEnabled(m_device))
++      dynamicStates.push_back(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
++
+     VkPipelineDynamicStateCreateInfo dyInfo = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+     dyInfo.dynamicStateCount  = dynamicStates.size();
+     dyInfo.pDynamicStates     = dynamicStates.data();
+@@ -418,6 +422,9 @@ namespace dxvk {
+     if (m_device->canUseDescriptorBuffer())
+       flagsInfo.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
++    if (dxvkGazeVrsEnabled(m_device))
++      flagsInfo.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++
+     VkGraphicsPipelineLibraryCreateInfoEXT libInfo = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, &flagsInfo };
+     libInfo.flags             = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+ 
+@@ -487,6 +494,9 @@ namespace dxvk {
+       dynamicStates.push_back(VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT);
+     }
+ 
++    if (dxvkGazeVrsEnabled(m_device))
++      dynamicStates.push_back(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
++
+     VkPipelineDynamicStateCreateInfo dyInfo = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+     dyInfo.dynamicStateCount  = dynamicStates.size();
+     dyInfo.pDynamicStates     = dynamicStates.data();
+@@ -521,6 +531,9 @@ namespace dxvk {
+     if (m_device->canUseDescriptorBuffer())
+       flagsInfo.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
++    if (dxvkGazeVrsEnabled(m_device))
++      flagsInfo.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++
+     VkGraphicsPipelineLibraryCreateInfoEXT libInfo = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, &flagsInfo };
+     libInfo.flags             = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+ 
+diff --git a/src/dxvk/meson.build b/src/dxvk/meson.build
+index 6b12f95c..27f9bc5a 100644
+--- a/src/dxvk/meson.build
++++ b/src/dxvk/meson.build
+@@ -50,6 +50,8 @@ dxvk_src = [
+   'dxvk_gpu_event.cpp',
+   'dxvk_gpu_query.cpp',
+   'dxvk_graphics.cpp',
++  'dxvk_gaze_vrs.cpp',
++  'dxvk_gaze_source.cpp',
+   'dxvk_hang.cpp',
+   'dxvk_image.cpp',
+   'dxvk_implicit_resolve.cpp',
+diff --git a/src/vulkan/vulkan_loader.h b/src/vulkan/vulkan_loader.h
+index c24698c5..1793d87a 100644
+--- a/src/vulkan/vulkan_loader.h
++++ b/src/vulkan/vulkan_loader.h
+@@ -179,6 +179,10 @@ namespace dxvk::vk {
+     #ifdef VK_EXT_sample_locations
+     VULKAN_FN(vkGetPhysicalDeviceMultisamplePropertiesEXT);
+     #endif
++
++    #ifdef VK_KHR_fragment_shading_rate
++    VULKAN_FN(vkGetPhysicalDeviceFragmentShadingRatesKHR);
++    #endif
+   };
+   
+   
+@@ -458,6 +462,10 @@ namespace dxvk::vk {
+     VULKAN_FN(vkCmdSetSampleLocationsEXT);
+     #endif
+ 
++    #ifdef VK_KHR_fragment_shading_rate
++    VULKAN_FN(vkCmdSetFragmentShadingRateKHR);
++    #endif
++
+     #ifdef VK_EXT_shader_module_identifier
+     VULKAN_FN(vkGetShaderModuleCreateInfoIdentifierEXT);
+     VULKAN_FN(vkGetShaderModuleIdentifierEXT);

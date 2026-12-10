@@ -2961,6 +2961,7 @@ fn connection_pipeline(
                         ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
                     }
                     ClientControlPacket::LocalViewParams(params) => {
+                        *ctx.latest_local_view_params.write() = Some(params);
                         if matches!(mode, ControlSessionMode::Vr { .. }) {
                             ctx.events_sender
                                 .send(ServerCoreEvent::LocalViewParams(params))

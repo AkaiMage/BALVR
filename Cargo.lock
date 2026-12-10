@@ -930,6 +930,7 @@ dependencies = [
  "chrono",
  "fern",
  "flume 0.11.1",
+ "libc",
  "mdns-sd",
  "rfd",
  "rosc",

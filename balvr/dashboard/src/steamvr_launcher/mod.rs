@@ -222,6 +222,19 @@ impl Launcher {
                 error!("Could not remove a leftover vrcompositor wrapper: {e}");
             }
             linux_steamvr::linux_hardware_checks();
+
+            let dfr_enabled = data_sources::get_read_only_local_session()
+                .settings()
+                .headset
+                .eye_tracking
+                .linux_dfr_vrs;
+            if dfr_enabled {
+                if let Err(e) = crate::dfr_dxvk_linux::apply_all() {
+                    warn!("Failed to apply Linux DFR DXVK patch: {e:#}");
+                }
+            } else if let Err(e) = crate::dfr_dxvk_linux::restore_all() {
+                warn!("Failed to restore stock Proton DXVK DLLs: {e:#}");
+            }
         }
 
         let balvr_driver_dir = crate::get_filesystem_layout().openvr_driver_root_dir;
@@ -308,6 +321,11 @@ impl Launcher {
         }
 
         maybe_kill_steamvr();
+
+        #[cfg(target_os = "linux")]
+        if let Err(e) = crate::dfr_dxvk_linux::restore_all() {
+            warn!("Failed to restore stock Proton DXVK DLLs on SteamVR shutdown: {e:#}");
+        }
     }
 
     pub fn restart_steamvr(&self) {

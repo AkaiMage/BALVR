@@ -401,6 +401,7 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 job.targetTimestampNs,
                 warpParams,
                 job.waitFds,
+                job.bounds,
                 [&slotGuard] { slotGuard.release(); }
             );
             // Measure idle gap for entering synthetic mode from the END of real encode so a
@@ -807,6 +808,10 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     job.renderOrientation = m_framePoseRotation;
     job.generation = m_encGeneration;
     job.enqueueTime = std::chrono::steady_clock::now();
+    for (int e = 0; e < 2; ++e) {
+        auto const& b = m_submitLayers[0][e].bounds;
+        job.bounds[e] = { b.uMin, b.vMin, b.uMax, b.vMax };
+    }
 
     // Export each eye's write fences so the render submission starts exactly
     // when the writer finishes. Both eyes or neither: a single armed eye

@@ -131,6 +131,7 @@ private:
         // discards the job if the generation moved (rebuild, shutdown, set
         // switch) between enqueue and processing.
         uint64_t generation = 0;
+        balvr::render::EyeBounds bounds[2] {};
         // sync_file fds exported from the eye textures' write fences in
         // Present. Owned by the job: moved-from jobs reset waitFds to {-1, -1}
         // so fds can never be double-closed.
@@ -146,6 +147,7 @@ private:
             , targetTimestampNs(other.targetTimestampNs)
             , renderOrientation(other.renderOrientation)
             , generation(other.generation)
+            , bounds{ other.bounds[0], other.bounds[1] }
             , waitFds{ other.waitFds[0], other.waitFds[1] }
             , enqueueTime(other.enqueueTime) {
             other.waitFds[0] = -1;
@@ -158,6 +160,8 @@ private:
                 targetTimestampNs = other.targetTimestampNs;
                 renderOrientation = other.renderOrientation;
                 generation = other.generation;
+                bounds[0] = other.bounds[0];
+                bounds[1] = other.bounds[1];
                 waitFds[0] = other.waitFds[0];
                 waitFds[1] = other.waitFds[1];
                 enqueueTime = other.enqueueTime;

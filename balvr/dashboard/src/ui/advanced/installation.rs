@@ -133,6 +133,84 @@ impl Render for InstallationTab {
             widgets::audio_driver_card("install-audio-driver", self.models.session.clone(), cx)
         });
 
+        #[cfg(target_os = "linux")]
+        let dfr_dxvk_card = Some({
+            let status = crate::dfr_dxvk_linux::probe();
+            let status_text = if status.proton_count == 0 {
+                "No Proton installations found under Steam.".to_string()
+            } else if status.patched_count > 0 {
+                let tag = status
+                    .cached_tag
+                    .as_deref()
+                    .map(|t| format!(" ({t})"))
+                    .unwrap_or_default();
+                format!(
+                    "Patched on {}/{} Proton installs{tag}. Originals are backed up and automatically \
+                     restored when SteamVR/BALVR exits.",
+                    status.patched_count, status.proton_count
+                )
+            } else {
+                format!(
+                    "Stock DXVK ({} Proton installs detected). Enable Headset → Eye tracking → \
+                     Dynamic Foveated Rendering (DXVK VRS) to auto-apply when SteamVR starts and \
+                     auto-restore on exit.",
+                    status.proton_count
+                )
+            };
+            widgets::card(cx)
+                .flex_none()
+                .child(widgets::section_title(
+                    "Dynamic Foveated Rendering (Linux Proton DXVK)",
+                ))
+                .child(widgets::caption(status_text, cx))
+                .child(widgets::caption(
+                    "Automatically configures DXVK_GAZE_VRS via Proton's user_settings.py — no \
+                     Steam launch options needed (any Steam launch options override defaults).",
+                    cx,
+                ))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("apply-linux-dfr-dxvk")
+                                .label(if status.patched_count > 0 {
+                                    "Reapply DXVK patch"
+                                } else {
+                                    "Apply DXVK patch now"
+                                })
+                                .icon(IconName::Play)
+                                .when(status.patched_count == 0, |b| b.primary())
+                                .when(status.patched_count > 0, |b| b.outline())
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    if let Err(e) = crate::dfr_dxvk_linux::apply_all() {
+                                        balvr_common::error!(
+                                            "Failed to apply Linux DFR DXVK patch: {e:#}"
+                                        );
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .when(status.patched_count > 0, |row| {
+                            row.child(
+                                Button::new("restore-linux-dfr-dxvk")
+                                    .label("Restore stock DXVK")
+                                    .icon(IconName::Undo)
+                                    .outline()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        if let Err(e) = crate::dfr_dxvk_linux::restore_all() {
+                                            balvr_common::error!(
+                                                "Failed to restore stock Proton DXVK: {e:#}"
+                                            );
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+        });
+        #[cfg(not(target_os = "linux"))]
+        let dfr_dxvk_card: Option<gpui::Div> = None;
+
         let autostart_card =
             (cfg!(windows) || cfg!(target_os = "linux")).then(|| {
                 let enabled = crate::autostart::is_enabled();
@@ -293,6 +371,7 @@ impl Render for InstallationTab {
             .child(setup)
             .when_some(autostart_card, |this, card| this.child(card))
             .when_some(audio_driver, |this, card| this.child(card))
+            .when_some(dfr_dxvk_card, |this, card| this.child(card))
             .child(firewall)
             .child(drivers)
             .overflow_y_scrollbar()

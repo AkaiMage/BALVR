@@ -1,0 +1,26 @@
+#version 450
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout (binding = 0) uniform sampler2D in_img;
+layout (binding = 1) uniform writeonly image2D out_img;
+
+layout (push_constant) uniform EyeBlitPush {
+    vec4 bounds;     // uMin, vMin, uMax, vMax
+    ivec2 dstOffset; // (eye * eyeWidth, 0)
+    ivec2 eyeSize;   // (eyeWidth, eyeHeight)
+} pc;
+
+void main()
+{
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    if (pos.x >= pc.eyeSize.x || pos.y >= pc.eyeSize.y) {
+        return;
+    }
+    vec2 uv = (vec2(pos) + 0.5) / vec2(pc.eyeSize);
+    vec2 srcUV = vec2(
+        mix(pc.bounds.x, pc.bounds.z, uv.x),
+        mix(pc.bounds.y, pc.bounds.w, uv.y)
+    );
+    vec4 col = textureLod(in_img, srcUV, 0.0);
+    imageStore(out_img, pc.dstOffset + pos, col);
+}

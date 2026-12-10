@@ -1,6 +1,8 @@
 mod body;
 mod eye_gaze;
 mod face;
+#[cfg(target_os = "linux")]
+mod gaze_dfr_linux;
 mod vmc;
 
 pub use body::*;
@@ -740,6 +742,14 @@ pub fn tracking_loop(
         .into_option()
         .and_then(|config| VMCSink::new(config).ok());
 
+    #[cfg(target_os = "linux")]
+    let mut dfr_gaze_publisher: Option<gaze_dfr_linux::LinuxDfrGazePublisher> = initial_settings
+        .headset
+        .eye_tracking
+        .linux_dfr_vrs
+        .then(gaze_dfr_linux::LinuxDfrGazePublisher::start)
+        .flatten();
+
     let mut presence_debouncer = PresenceDebouncer::new();
     let mut trace_recorder = TrackingTraceRecorder::default();
 
@@ -849,6 +859,25 @@ pub fn tracking_loop(
         let current_gen = crate::settings_generation();
         if cached_settings.generation != current_gen {
             cached_settings = snapshot_tracking_settings(current_gen);
+            #[cfg(target_os = "linux")]
+            {
+                let want_dfr = cached_settings.headset.eye_tracking.linux_dfr_vrs;
+                if want_dfr && dfr_gaze_publisher.is_none() {
+                    dfr_gaze_publisher = gaze_dfr_linux::LinuxDfrGazePublisher::start();
+                } else if !want_dfr && dfr_gaze_publisher.is_some() {
+                    dfr_gaze_publisher = None;
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(publisher) = &dfr_gaze_publisher {
+            let views = *ctx.latest_local_view_params.read();
+            publisher.publish(
+                tracking.face.eyes_combined,
+                views.as_ref(),
+                tracking.face.fixation_distance,
+            );
         }
 
         let record_trace = cached_settings.record_trace;

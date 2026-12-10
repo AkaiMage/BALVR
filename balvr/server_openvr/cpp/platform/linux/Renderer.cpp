@@ -845,6 +845,15 @@ Renderer::Renderer(
         };
         overlayPipe.emplace(vkCtx, descLayout, ovlCI);
     }
+    if (EYE_BLIT_SHADER_COMP_SPV_PTR && EYE_BLIT_SHADER_COMP_SPV_LEN > 0) {
+        PipelineCreateInfo blitCI {
+            .shaderData = std::vector(
+                EYE_BLIT_SHADER_COMP_SPV_PTR,
+                EYE_BLIT_SHADER_COMP_SPV_PTR + EYE_BLIT_SHADER_COMP_SPV_LEN
+            ),
+        };
+        eyeBlitPipe.emplace(vkCtx, descLayout, blitCI);
+    }
 
     vk::SemaphoreTypeCreateInfo timelineCI {
         .semaphoreType = vk::SemaphoreType::eTimeline,
@@ -1000,68 +1009,101 @@ void Renderer::renderInternal(
         };
         cmdBuf.copyImage2KHR(baseCopyInfo, vkCtx.dispatch);
     } else {
+        auto isUnitBounds = [](EyeBounds const& b) {
+            return std::abs(b.uMin) < 1e-4f && std::abs(b.vMin) < 1e-4f
+                && std::abs(b.uMax - 1.f) < 1e-4f && std::abs(b.vMax - 1.f) < 1e-4f;
+        };
+        auto isValidNonUnitBounds = [&](EyeBounds const& b) {
+            return !isUnitBounds(b) && std::abs(b.uMax - b.uMin) > 1e-4f
+                && std::abs(b.vMax - b.vMin) > 1e-4f;
+        };
+        bool const needComputeBlit = eyeBlitPipe.has_value()
+            && (isValidNonUnitBounds(eyeBounds[0]) || isValidNonUnitBounds(eyeBounds[1]));
+
         transitionImage(
             inputImages[leftIdx],
             vk::ImageLayout::eGeneral,
             vk::AccessFlagBits::eNone,
-            vk::AccessFlagBits::eTransferRead,
+            needComputeBlit ? (vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eShaderRead)
+                            : vk::AccessFlagBits::eTransferRead,
             barriers
         );
         transitionImage(
             inputImages[rightIdx],
             vk::ImageLayout::eGeneral,
             vk::AccessFlagBits::eNone,
-            vk::AccessFlagBits::eTransferRead,
+            needComputeBlit ? (vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eShaderRead)
+                            : vk::AccessFlagBits::eTransferRead,
             barriers
         );
         transitionImage(
             *stageOut,
             vk::ImageLayout::eGeneral,
             vk::AccessFlagBits::eNone,
-            vk::AccessFlagBits::eTransferWrite,
+            needComputeBlit
+                ? (vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eShaderWrite)
+                : vk::AccessFlagBits::eTransferWrite,
             barriers
         );
 
         flushBarriers(
-            barriers, vk::PipelineStageFlagBits::eBottomOfPipe, vk::PipelineStageFlagBits::eTransfer
+            barriers,
+            vk::PipelineStageFlagBits::eBottomOfPipe,
+            needComputeBlit
+                ? (vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader)
+                : vk::PipelineStageFlagBits::eTransfer
         );
 
-        vk::ImageCopy2KHR leftCopy {
-            .srcSubresource = subresLayout,
-            .srcOffset = {},
-            .dstSubresource = subresLayout,
-            .dstOffset = {},
-            .extent = {
-                .width = eyeExtent.width,
-                .height = eyeExtent.height,
-                .depth = 1,
-            },
+        struct EyeBlitPush {
+            float bounds[4];
+            int32_t dstOffset[2];
+            int32_t eyeSize[2];
         };
-        vk::CopyImageInfo2KHR leftCopyInfo {
-            .srcImage = inputImages[leftIdx].image,
-            .srcImageLayout = inputImages[leftIdx].layout,
-            .dstImage = stageOut->image,
-            .dstImageLayout = stageOut->layout,
-            .regionCount = 1,
-            .pRegions = &leftCopy,
-        };
-        cmdBuf.copyImage2KHR(leftCopyInfo, vkCtx.dispatch);
 
-        auto rightCopy = leftCopy;
-        rightCopy.dstOffset = vk::Offset3D {
-            .x = static_cast<int32_t>(eyeExtent.width),
-            .y = 0,
-            .z = 0,
-        };
-        vk::CopyImageInfo2KHR rightCopyInfo {
-            .srcImage = inputImages[rightIdx].image,
-            .srcImageLayout = inputImages[rightIdx].layout,
-            .dstImage = stageOut->image,
-            .dstImageLayout = stageOut->layout,
-            .regionCount = 1,
-            .pRegions = &rightCopy,
-        };
-        cmdBuf.copyImage2KHR(rightCopyInfo, vkCtx.dispatch);
+        u32 const eyeSlots[2] = { leftIdx, rightIdx };
+        for (u32 e = 0; e < 2; ++e) {
+            auto const& b = eyeBounds[e];
+            if (eyeBlitPipe.has_value() && isValidNonUnitBounds(b)) {
+                EyeBlitPush push {
+                    .bounds = { b.uMin, b.vMin, b.uMax, b.vMax },
+                    .dstOffset = { static_cast<int32_t>(e * eyeExtent.width), 0 },
+                    .eyeSize = {
+                        static_cast<int32_t>(eyeExtent.width),
+                        static_cast<int32_t>(eyeExtent.height),
+                    },
+                };
+                eyeBlitPipe->render(
+                    vkCtx,
+                    cmdBuf,
+                    inputImages[eyeSlots[e]].view,
+                    stageOut->view,
+                    eyeExtent,
+                    &push,
+                    sizeof(push)
+                );
+            } else {
+                vk::ImageCopy2KHR copyRegion {
+                    .srcSubresource = subresLayout,
+                    .srcOffset = {},
+                    .dstSubresource = subresLayout,
+                    .dstOffset = { .x = static_cast<int32_t>(e * eyeExtent.width), .y = 0, .z = 0 },
+                    .extent = {
+                        .width = eyeExtent.width,
+                        .height = eyeExtent.height,
+                        .depth = 1,
+                    },
+                };
+                vk::CopyImageInfo2KHR copyInfo {
+                    .srcImage = inputImages[eyeSlots[e]].image,
+                    .srcImageLayout = inputImages[eyeSlots[e]].layout,
+                    .dstImage = stageOut->image,
+                    .dstImageLayout = stageOut->layout,
+                    .regionCount = 1,
+                    .pRegions = &copyRegion,
+                };
+                cmdBuf.copyImage2KHR(copyInfo, vkCtx.dispatch);
+            }
+        }
 
         // Snapshot the clean pre-panel VR scene so EncodeWorker can re-composite fresh 90 Hz
         // PC overlay panel poses + captures when the VR game drops below display refresh rate.
@@ -1087,7 +1129,8 @@ void Renderer::renderInternal(
                 baseVrSceneImg = createImage(vkCtx, baseCI);
             }
             barriers.push_back(vk::ImageMemoryBarrier {
-                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .srcAccessMask
+                = vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eShaderWrite,
                 .dstAccessMask = vk::AccessFlagBits::eTransferRead,
                 .oldLayout = stageOut->layout,
                 .newLayout = stageOut->layout,
@@ -1111,7 +1154,7 @@ void Renderer::renderInternal(
             );
             flushBarriers(
                 barriers,
-                vk::PipelineStageFlagBits::eTransfer,
+                vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader,
                 vk::PipelineStageFlagBits::eTransfer
             );
             vk::ImageCopy2KHR snapCopy {
@@ -2013,6 +2056,10 @@ void Renderer::destroy(VkContext const& ctx) {
     if (overlayPipe.has_value()) {
         overlayPipe->destroy(ctx);
         overlayPipe.reset();
+    }
+    if (eyeBlitPipe.has_value()) {
+        eyeBlitPipe->destroy(ctx);
+        eyeBlitPipe.reset();
     }
 
     for (auto& pipe : pipes) {

@@ -1892,6 +1892,12 @@ pub struct EyeTrackingConfig {
     ))]
     #[schema(flag = "steamvr-restart")]
     pub game_eye_gaze: bool,
+    #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "Dynamic Foveated Rendering (DXVK VRS)",
+        help = "Linux only. Publishes live per-eye gaze to /dev/shm/vrchat_dfr_gaze (GAZ2 v1) and automatically applies/restores the dxvk-gaze-vrs patch on Proton installs when SteamVR launches and exits. Requires game launch options (e.g. DXVK_GAZE_VRS=1 DXVK_GAZE_FMT=97 DXVK_GAZE_FLIP_Y=1 ... %command%)."
+    ))]
+    pub linux_dfr_vrs: bool,
     #[schema(strings(
         display_name = "Gaze pitch offset",
         help = "Vertical trim applied to the reported eye gaze in degrees (positive shifts gaze upward). Use this if eye-tracked foveation or the foveal inset sits slightly above or below where you look even after headset calibration. Takes effect immediately."
@@ -3117,6 +3123,7 @@ pub fn session_settings_default() -> SettingsDefault {
                 gui_collapsed: false,
                 foveated_encoding: true,
                 game_eye_gaze: true,
+                linux_dfr_vrs: false,
                 gaze_pitch_offset_deg: 0.0,
                 gaze_yaw_offset_deg: 0.0,
                 osc_override: SwitchDefault {

@@ -327,6 +327,8 @@ const unsigned char* QUAD_SHADER_COMP_SPV_PTR;
 unsigned int QUAD_SHADER_COMP_SPV_LEN;
 const unsigned char* OVERLAY_PANEL_SHADER_COMP_SPV_PTR;
 unsigned int OVERLAY_PANEL_SHADER_COMP_SPV_LEN;
+const unsigned char* EYE_BLIT_SHADER_COMP_SPV_PTR;
+unsigned int EYE_BLIT_SHADER_COMP_SPV_LEN;
 const unsigned char* COLOR_SHADER_COMP_SPV_PTR;
 unsigned int COLOR_SHADER_COMP_SPV_LEN;
 const unsigned char* FFR_SHADER_COMP_SPV_PTR;

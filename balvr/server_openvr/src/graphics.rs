@@ -14,6 +14,8 @@ static RGB_TO_NV12_CSO: &[u8] = include_bytes!("../cpp/platform/win32/RgbToNv12P
 static QUAD_SHADER_COMP_SPV: &[u8] = include_bytes!("../cpp/platform/linux/shader/quad.comp.spv");
 static OVERLAY_PANEL_SHADER_COMP_SPV: &[u8] =
     include_bytes!("../cpp/platform/linux/shader/overlay_panel.comp.spv");
+static EYE_BLIT_SHADER_COMP_SPV: &[u8] =
+    include_bytes!("../cpp/platform/linux/shader/eye_blit.comp.spv");
 static COLOR_SHADER_COMP_SPV: &[u8] = include_bytes!("../cpp/platform/linux/shader/color.comp.spv");
 static FFR_SHADER_COMP_SPV: &[u8] = include_bytes!("../cpp/platform/linux/shader/ffr.comp.spv");
 static RGBTOYUV420_SHADER_COMP_SPV: &[u8] =
@@ -45,6 +47,8 @@ pub fn initialize_shaders() {
         crate::QUAD_SHADER_COMP_SPV_LEN = QUAD_SHADER_COMP_SPV.len() as _;
         crate::OVERLAY_PANEL_SHADER_COMP_SPV_PTR = OVERLAY_PANEL_SHADER_COMP_SPV.as_ptr();
         crate::OVERLAY_PANEL_SHADER_COMP_SPV_LEN = OVERLAY_PANEL_SHADER_COMP_SPV.len() as _;
+        crate::EYE_BLIT_SHADER_COMP_SPV_PTR = EYE_BLIT_SHADER_COMP_SPV.as_ptr();
+        crate::EYE_BLIT_SHADER_COMP_SPV_LEN = EYE_BLIT_SHADER_COMP_SPV.len() as _;
         crate::COLOR_SHADER_COMP_SPV_PTR = COLOR_SHADER_COMP_SPV.as_ptr();
         crate::COLOR_SHADER_COMP_SPV_LEN = COLOR_SHADER_COMP_SPV.len() as _;
         crate::FFR_SHADER_COMP_SPV_PTR = FFR_SHADER_COMP_SPV.as_ptr();

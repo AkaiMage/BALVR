@@ -227,6 +227,8 @@ pub struct ConnectionContext {
     /// Hot/cold mirror of `TrackingManager::recentering_origin()` so `video_send_thread` does not
     /// contend with the 270 Hz `tracking_manager.write()` lock on every video NAL.
     recentering_origin: RwLock<Pose>,
+    /// Latest per-eye local view poses + FOVs from the headset (used by Linux DFR gaze projection).
+    pub(crate) latest_local_view_params: RwLock<Option<[ViewParams; 2]>>,
     /// Lock-free mirrors of `StatisticsManager`'s MTP average and tracker pose offset (nanos).
     cached_mtp_latency_ns: AtomicU64,
     cached_tracker_pose_offset_ns: AtomicU64,
@@ -1063,6 +1065,7 @@ impl ServerCoreContext {
                 initial_settings.connection.statistics_history_size,
             )),
             recentering_origin: RwLock::new(Pose::IDENTITY),
+            latest_local_view_params: RwLock::new(None),
             cached_mtp_latency_ns: AtomicU64::new(initial_mtp_ns),
             cached_tracker_pose_offset_ns: AtomicU64::new(initial_tracker_offset_ns),
             decoder_config: Mutex::new(None),

@@ -73,6 +73,13 @@ struct RendererCreateInfo {
     u32 fovealInsetSize = 0;
 };
 
+struct EyeBounds {
+    float uMin = 0.f;
+    float vMin = 0.f;
+    float uMax = 1.f;
+    float vMax = 1.f;
+};
+
 // Push-constant payload for the rotational reprojection fold in the sampling
 // shaders. rotationQuat is (x, y, z, w) unit quaternion; enabled == 0
 // reproduces the unwarped sampling exactly.
@@ -229,6 +236,7 @@ class Renderer {
 
     std::vector<detail::RenderPipeline> pipes;
     std::optional<detail::RenderPipeline> overlayPipe;
+    std::optional<detail::RenderPipeline> eyeBlitPipe;
     std::unordered_map<u64, PcOverlayTexture> pcOverlayTextures;
     std::vector<vk::ImageMemoryBarrier> scratchBarriers;
 
@@ -258,6 +266,7 @@ public:
     bool hasBaseVrSceneReady() const { return hasBaseVrScene; }
 
     WarpParams warpParams {};
+    EyeBounds eyeBounds[2] {};
 
     FoveationCenterShifts foveationCenterShifts {};
 

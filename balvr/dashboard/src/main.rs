@@ -6,6 +6,8 @@ mod autostart;
 mod data_sources;
 mod desktop;
 #[cfg(target_os = "linux")]
+mod dfr_dxvk_linux;
+#[cfg(target_os = "linux")]
 mod linux_checks;
 mod logging_backend;
 mod openxr_runtime;
@@ -99,10 +101,26 @@ fn main() {
         } else {
             #[cfg(windows)]
             openxr_runtime::ensure_system_runtime(&get_filesystem_layout());
+            #[cfg(target_os = "linux")]
+            {
+                let dfr_enabled = data_sources::get_read_only_local_session()
+                    .settings()
+                    .headset
+                    .eye_tracking
+                    .linux_dfr_vrs;
+                if !dfr_enabled {
+                    let _ = dfr_dxvk_linux::restore_all();
+                }
+            }
         }
     });
 
     ui::run(server_events_sender, server_events_receiver);
+
+    #[cfg(target_os = "linux")]
+    if !steamvr_launcher::is_steamvr_running() {
+        let _ = dfr_dxvk_linux::restore_all();
+    }
 
     // Release port 9945 before handing off back to the background tray agent if auto-start is on.
     drop(remote_launcher_handle);

@@ -317,6 +317,16 @@ pub fn build_streamer(
             .unwrap();
         sh.copy_file(ufw, build_layout.ufw_config()).unwrap();
 
+        let dfr_dxvk_dir = afs::deps_dir().join("linux/dfr-dxvk");
+        if dfr_dxvk_dir.join("d3d11.dll").is_file() && dfr_dxvk_dir.join("dxgi.dll").is_file() {
+            let out_dfr_dir = build_layout.firewall_script_dir.join("dfr-dxvk");
+            sh.create_dir(&out_dfr_dir).unwrap();
+            sh.copy_file(dfr_dxvk_dir.join("d3d11.dll"), out_dfr_dir.join("d3d11.dll"))
+                .unwrap();
+            sh.copy_file(dfr_dxvk_dir.join("dxgi.dll"), out_dfr_dir.join("dxgi.dll"))
+                .unwrap();
+        }
+
         let pyrowave_lib = afs::deps_dir().join("pyrowave/install-linux/lib");
         if pyrowave_lib.is_dir() {
             let driver_lib_dir = build_layout.openvr_driver_lib_dir();

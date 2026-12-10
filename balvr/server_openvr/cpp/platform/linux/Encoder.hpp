@@ -424,6 +424,7 @@ public:
         u64 renderTimestampNs,
         render::WarpParams const& warp,
         int const waitFds[2],
+        render::EyeBounds const bounds[2] = nullptr,
         std::function<void()> onInputsReleased = {}
     ) {
         if (!session || !session->encoders[0]
@@ -444,6 +445,13 @@ public:
             return;
         }
         session->renderer.warpParams = warp;
+        if (bounds != nullptr) {
+            session->renderer.eyeBounds[0] = bounds[0];
+            session->renderer.eyeBounds[1] = bounds[1];
+        } else {
+            session->renderer.eyeBounds[0] = {};
+            session->renderer.eyeBounds[1] = {};
+        }
         ReportPresent(targetTimestampNs, 0);
         updateFoveationCenters(targetTimestampNs);
         updateColorCorrection();
