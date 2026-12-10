@@ -272,6 +272,7 @@ struct Settings {
     float m_saturation;
     float m_gamma;
     float m_sharpening;
+    float m_gazeAaStrength;
     float m_red;
     float m_green;
     float m_blue;

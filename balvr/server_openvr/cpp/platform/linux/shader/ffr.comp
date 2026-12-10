@@ -37,7 +37,7 @@ layout (push_constant) uniform PushConstants {
     layout (offset = 96)  float green;
     layout (offset = 100) float blue;
     layout (offset = 104) float invEncodingGamma;
-    layout (offset = 108) uint _pad;
+    layout (offset = 108) float gazeAaStrength;
 } pc;
 
 vec3 RotateByQuat(vec4 q, vec3 v)
@@ -107,6 +107,11 @@ vec2 SourceEyeUVWarped(vec2 eyeUV, vec2 centerShift, bool isRightEye)
         warpUV.x = 1. - warpUV.x;
     }
     return warpUV;
+}
+
+float Luma(vec3 c)
+{
+    return dot(c, vec3(0.299, 0.587, 0.114));
 }
 
 vec3 SaturateWithinGamut(vec3 pixel, vec3 gains)
@@ -206,24 +211,118 @@ void main()
         pixel = sum / float(taps.x * taps.y);
     }
 
-    // Smoothly faded center-only unsharp-mask sharpening: 100% across the 1:1 foveal center,
-    // gliding smoothly to 0% over maxFoot in [1.0, 3.0] so the periphery never rings.
-    if (pc.colorEnabled != 0u && pc.sharpening != 0.0) {
-        float maxFoot = max(footPx.x, footPx.y);
-        float sharpEff = pc.sharpening * smoothstep(3.0, 1.0, maxFoot);
+    // Gaze-only edge-directed subpixel AA (FXAA 3.11 style) + center-only unsharp-mask
+    // sharpening. Both share the same 8-neighbor fetch and smoothly fade out outside the
+    // 1:1 foveal center where the analytical box filter already antialiases.
+    float maxFoot = max(footPx.x, footPx.y);
+    float aaEff = pc.gazeAaStrength * smoothstep(2.0, 1.0, maxFoot);
+    float sharpEff = (pc.colorEnabled != 0u && pc.sharpening != 0.0)
+        ? pc.sharpening * smoothstep(3.0, 1.0, maxFoot)
+        : 0.0;
+
+    if (aaEff > 1e-4 || sharpEff > 1e-4) {
+        vec2 cUV = clamp(center, lo, hi);
+        vec2 dUV = footPx * invSrcSize;
+        vec3 nw = textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(-dUV.x, -dUV.y), lo, hi), isRightEye), 0.).rgb;
+        vec3 n  = textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(   0.0, -dUV.y), lo, hi), isRightEye), 0.).rgb;
+        vec3 ne = textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(+dUV.x, -dUV.y), lo, hi), isRightEye), 0.).rgb;
+        vec3 e  = textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(+dUV.x,    0.0), lo, hi), isRightEye), 0.).rgb;
+        vec3 se = textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(+dUV.x, +dUV.y), lo, hi), isRightEye), 0.).rgb;
+        vec3 s  = textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(   0.0, +dUV.y), lo, hi), isRightEye), 0.).rgb;
+        vec3 sw = textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(-dUV.x, +dUV.y), lo, hi), isRightEye), 0.).rgb;
+        vec3 w  = textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(-dUV.x,    0.0), lo, hi), isRightEye), 0.).rgb;
+
+        float aaApplied = 0.0;
+        if (aaEff > 1e-4) {
+            float lM = Luma(pixel);
+            float lN = Luma(n);
+            float lS = Luma(s);
+            float lE = Luma(e);
+            float lW = Luma(w);
+            float lMin = min(lM, min(min(lN, lS), min(lE, lW)));
+            float lMax = max(lM, max(max(lN, lS), max(lE, lW)));
+            float lRange = lMax - lMin;
+
+            if (lRange >= max(0.0625, lMax * 0.125)) {
+                float lNW = Luma(nw);
+                float lNE = Luma(ne);
+                float lSW = Luma(sw);
+                float lSE = Luma(se);
+
+                float edgeH = abs(lNW + lNE - 2.0 * lN)
+                            + 2.0 * abs(lW + lE - 2.0 * lM)
+                            + abs(lSW + lSE - 2.0 * lS);
+                float edgeV = abs(lNW + lSW - 2.0 * lW)
+                            + 2.0 * abs(lN + lS - 2.0 * lM)
+                            + abs(lNE + lSE - 2.0 * lE);
+                bool isHoriz = edgeH >= edgeV;
+
+                float lPos = isHoriz ? lS : lE;
+                float lNeg = isHoriz ? lN : lW;
+                float gradPos = abs(lPos - lM);
+                float gradNeg = abs(lNeg - lM);
+                bool steepPos = gradPos >= gradNeg;
+                float stepLen = steepPos ? (isHoriz ? dUV.y : dUV.x) : -(isHoriz ? dUV.y : dUV.x);
+                float lEdge = 0.5 * ((steepPos ? lPos : lNeg) + lM);
+                float gradScaled = 0.25 * max(gradPos, gradNeg);
+
+                vec2 edgeUV = cUV + (isHoriz ? vec2(0.0, stepLen * 0.5) : vec2(stepLen * 0.5, 0.0));
+                vec2 tangStep = isHoriz ? vec2(dUV.x, 0.0) : vec2(0.0, dUV.y);
+
+                vec2 uvP = edgeUV + tangStep;
+                vec2 uvN = edgeUV - tangStep;
+                float lEndP = 0.0;
+                float lEndN = 0.0;
+                bool doneP = false;
+                bool doneN = false;
+                const float STEP_MUL[4] = float[4](1.0, 1.5, 2.0, 4.0);
+                for (int i = 0; i < 4; ++i) {
+                    if (!doneP) {
+                        lEndP = Luma(textureLod(in_img, EyeToTextureUV(clamp(uvP, lo, hi), isRightEye), 0.).rgb) - lEdge;
+                        doneP = abs(lEndP) >= gradScaled;
+                    }
+                    if (!doneN) {
+                        lEndN = Luma(textureLod(in_img, EyeToTextureUV(clamp(uvN, lo, hi), isRightEye), 0.).rgb) - lEdge;
+                        doneN = abs(lEndN) >= gradScaled;
+                    }
+                    if (doneP && doneN) {
+                        break;
+                    }
+                    if (!doneP) {
+                        uvP += tangStep * STEP_MUL[i];
+                    }
+                    if (!doneN) {
+                        uvN -= tangStep * STEP_MUL[i];
+                    }
+                }
+
+                float distP = isHoriz ? (uvP.x - cUV.x) : (uvP.y - cUV.y);
+                float distN = isHoriz ? (cUV.x - uvN.x) : (cUV.y - uvN.y);
+                bool closerP = distP < distN;
+                float distNearest = min(distP, distN);
+                float span = max(distP + distN, 1e-6);
+                bool goodSpan = ((closerP ? lEndP : lEndN) < 0.0) != (lM < lEdge);
+                float edgeBlend = goodSpan ? max(0.5 - distNearest / span, 0.0) : 0.0;
+
+                float lAvg = (2.0 * (lN + lS + lE + lW) + (lNW + lNE + lSW + lSE)) * (1.0 / 12.0);
+                float subpix = clamp(abs(lAvg - lM) / lRange, 0.0, 1.0);
+                subpix = (-2.0 * subpix + 3.0) * subpix * subpix;
+                subpix = subpix * subpix * 0.5;
+
+                float finalBlend = max(edgeBlend, subpix) * aaEff;
+                if (finalBlend > 1e-4) {
+                    vec2 sampleUV = cUV + (isHoriz
+                        ? vec2(0.0, stepLen * finalBlend)
+                        : vec2(stepLen * finalBlend, 0.0));
+                    pixel = textureLod(in_img, EyeToTextureUV(clamp(sampleUV, lo, hi), isRightEye), 0.).rgb;
+                    aaApplied = finalBlend;
+                }
+            }
+        }
+
         if (sharpEff > 1e-4) {
-            vec2 cUV = clamp(center, lo, hi);
-            vec2 dUV = footPx * invSrcSize;
-            vec3 nbSum =
-                  textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(-dUV.x, -dUV.y), lo, hi), isRightEye), 0.).rgb
-                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(   0.0, -dUV.y), lo, hi), isRightEye), 0.).rgb
-                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(+dUV.x, -dUV.y), lo, hi), isRightEye), 0.).rgb
-                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(+dUV.x,    0.0), lo, hi), isRightEye), 0.).rgb
-                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(+dUV.x, +dUV.y), lo, hi), isRightEye), 0.).rgb
-                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(   0.0, +dUV.y), lo, hi), isRightEye), 0.).rgb
-                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(-dUV.x, +dUV.y), lo, hi), isRightEye), 0.).rgb
-                + textureLod(in_img, EyeToTextureUV(clamp(cUV + vec2(-dUV.x,    0.0), lo, hi), isRightEye), 0.).rgb;
-            pixel += (pixel - nbSum * 0.125) * sharpEff;
+            vec3 nbSum = nw + n + ne + e + se + s + sw + w;
+            pixel += (pixel - nbSum * 0.125) * sharpEff * (1.0 - aaApplied);
         }
     }
 

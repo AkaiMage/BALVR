@@ -392,6 +392,12 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_saturation: saturation,
         m_gamma: gamma,
         m_sharpening: sharpening,
+        m_gazeAaStrength: if cfg!(target_os = "linux") && settings.headset.eye_tracking.linux_dfr_vrs
+        {
+            settings.headset.eye_tracking.linux_gaze_aa.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
         m_red: red,
         m_green: green,
         m_blue: blue,

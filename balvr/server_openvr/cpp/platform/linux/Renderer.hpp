@@ -116,7 +116,7 @@ struct PushConstants {
     float green = 1.f;                              // 96
     float blue = 1.f;                               // 100
     float invEncodingGamma = 1.f;                   // 104
-    u32 _pad = 0;                                   // 108
+    float gazeAaStrength = 0.f;                     // 108
 };
 static_assert(sizeof(PushConstants) == 112);
 static_assert(offsetof(PushConstants, leftTans) == 16);
@@ -277,6 +277,7 @@ public:
     bool colorCorrectionEnabled = false;
     ColorCorrectionPush colorCorrection {};
     float encodingGamma = 1.f;
+    float gazeAaStrength = 0.f;
 
     struct InsetOrigin {
         u32 x = 0;

@@ -17,7 +17,7 @@ index 38891eb0..8365daa1 100644
              float                   depthBiasConstantFactor,
              float                   depthBiasClamp,
 diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
-index 66b2c539..a58b7623 100644
+index 66b2c539..ca9acfdc 100644
 --- a/src/dxvk/dxvk_context.cpp
 +++ b/src/dxvk/dxvk_context.cpp
 @@ -7,6 +7,7 @@
@@ -28,7 +28,7 @@ index 66b2c539..a58b7623 100644
  
  namespace dxvk {
    
-@@ -6564,7 +6565,51 @@ namespace dxvk {
+@@ -6564,7 +6565,65 @@ namespace dxvk {
  
        m_cmd->beginSecondaryCommandBuffer(inheritance);
      } else {
@@ -71,17 +71,31 @@ index 66b2c539..a58b7623 100644
 +      }
 +
 +      if (m_gazeVrs) {
-+        VkExtent2D fragmentSize = { 1u, 1u };
-+        VkFragmentShadingRateCombinerOpKHR combiner[2] = {
-+          VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-+          VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR };
-+        m_cmd->cmdSetFragmentShadingRate(&fragmentSize, combiner);
++        if (m_gazeVrsCmdId != m_trackingId) {
++          m_gazeVrsCmdId = m_trackingId;
++          m_gazeVrsRateSet = false;
++        }
++        if (gazeVrsActive && !m_gazeVrsRateSet) {
++          VkExtent2D fragmentSize = { 1u, 1u };
++          VkFragmentShadingRateCombinerOpKHR combiner[2] = {
++            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
++            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR };
++          m_cmd->cmdSetFragmentShadingRate(&fragmentSize, combiner);
++          m_gazeVrsRateSet = true;
++        } else if (!gazeVrsActive && m_gazeVrsRateSet) {
++          VkExtent2D fragmentSize = { 1u, 1u };
++          VkFragmentShadingRateCombinerOpKHR combiner[2] = {
++            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
++            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR };
++          m_cmd->cmdSetFragmentShadingRate(&fragmentSize, combiner);
++          m_gazeVrsRateSet = false;
++        }
 +      }
 +
        m_cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderingInfo);
      }
  
-@@ -6614,6 +6659,38 @@ namespace dxvk {
+@@ -6614,6 +6673,38 @@ namespace dxvk {
        m_cmd->cmdExecuteCommands(1, &cmdBuffer);
      }
  
@@ -121,7 +135,7 @@ index 66b2c539..a58b7623 100644
      m_cmd->cmdEndRendering(DxvkCmdBuffer::ExecBuffer);
  
 diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
-index 1e9780f2..05b8250c 100644
+index 1e9780f2..9f0d3cc1 100644
 --- a/src/dxvk/dxvk_context.h
 +++ b/src/dxvk/dxvk_context.h
 @@ -6,6 +6,7 @@
@@ -132,11 +146,13 @@ index 1e9780f2..05b8250c 100644
  #include "dxvk_implicit_resolve.h"
  #include "dxvk_latency.h"
  #include "dxvk_objects.h"
-@@ -1334,6 +1335,7 @@ namespace dxvk {
+@@ -1334,6 +1335,9 @@ namespace dxvk {
    private:
      
      Rc<DxvkDevice>          m_device;
 +    std::unique_ptr<DxvkGazeVrs> m_gazeVrs;
++    uint64_t                m_gazeVrsCmdId = 0u;
++    bool                    m_gazeVrsRateSet = false;
      DxvkObjects*            m_common;
  
      uint64_t                m_frameCount = 0u;
@@ -298,10 +314,10 @@ index 00000000..71ccea17
 \ No newline at end of file
 diff --git a/src/dxvk/dxvk_gaze_map.h b/src/dxvk/dxvk_gaze_map.h
 new file mode 100644
-index 00000000..92d164de
+index 00000000..0b4ce6ad
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_map.h
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,231 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -368,21 +384,60 @@ index 00000000..92d164de
 +    };
 +    const float r1 = radius(request.fullArea, request.r1);
 +    const float r2 = radius(request.midArea, request.r2);
-+    const uint32_t mid = std::min(5u, request.coarse);
++    const float r1Sq = (r1 * minDim) * (r1 * minDim);
++    const float r2Sq = (r2 * minDim) * (r2 * minDim);
++    const uint8_t midRate = uint8_t(std::min(5u, request.coarse));
++    const uint8_t coarseRate = uint8_t(request.coarse);
++    const float texelX = float(request.texel[0]);
++    const float texelY = float(request.texel[1]);
++    const float heightF = float(height);
++    const float cx0 = request.fx[0] * eyeW;
++    const float cy0 = request.fy[0] * heightF;
++    const float cx1 = request.fx[1] * eyeW;
++    const float cy1 = request.fy[1] * heightF;
++    const float sbsCx1 = eyeW + cx1;
++    uint32_t splitX = 0u;
++    if (sbs)
++    {
++      while (splitX < tilesX && (float(splitX) + 0.5f) * texelX < eyeW)
++        splitX++;
++    }
 +    for (uint32_t l = 0u; l < layers; l++)
 +    {
 +      for (uint32_t ty = 0u; ty < tilesY; ty++)
 +      {
-+        for (uint32_t tx = 0u; tx < tilesX; tx++)
++        const float py = (float(ty) + 0.5f) * texelY;
++        uint8_t* row = result.data.data() + size_t(l) * layerStride + size_t(ty) * tilesX;
++        if (sbs)
 +        {
-+          const float px = (float(tx) + 0.5f) * float(request.texel[0]);
-+          const float py = (float(ty) + 0.5f) * float(request.texel[1]);
-+          const uint32_t eye = sbs ? (px < eyeW ? 0u : 1u) : l;
-+          const float lx = sbs ? px - float(eye) * eyeW : px;
-+          const float d = std::hypot(lx - request.fx[eye] * eyeW,
-+              py - request.fy[eye] * float(height)) / minDim;
-+          result.data[size_t(l) * layerStride + size_t(ty) * tilesX + tx]
-+              = d >= r1 ? uint8_t(d >= r2 ? request.coarse : mid) : 0u;
++          const float dy0 = py - cy0;
++          const float dy0Sq = dy0 * dy0;
++          for (uint32_t tx = 0u; tx < splitX; tx++)
++          {
++            const float dx = (float(tx) + 0.5f) * texelX - cx0;
++            const float dSq = dx * dx + dy0Sq;
++            row[tx] = dSq >= r1Sq ? (dSq >= r2Sq ? coarseRate : midRate) : 0u;
++          }
++          const float dy1 = py - cy1;
++          const float dy1Sq = dy1 * dy1;
++          for (uint32_t tx = splitX; tx < tilesX; tx++)
++          {
++            const float dx = (float(tx) + 0.5f) * texelX - sbsCx1;
++            const float dSq = dx * dx + dy1Sq;
++            row[tx] = dSq >= r1Sq ? (dSq >= r2Sq ? coarseRate : midRate) : 0u;
++          }
++        }
++        else
++        {
++          const float cx = (l == 0u) ? cx0 : cx1;
++          const float dy = py - ((l == 0u) ? cy0 : cy1);
++          const float dySq = dy * dy;
++          for (uint32_t tx = 0u; tx < tilesX; tx++)
++          {
++            const float dx = (float(tx) + 0.5f) * texelX - cx;
++            const float dSq = dx * dx + dySq;
++            row[tx] = dSq >= r1Sq ? (dSq >= r2Sq ? coarseRate : midRate) : 0u;
++          }
 +        }
 +      }
 +      std::fill(result.data.begin() + size_t(l) * layerStride + tilesX * tilesY,

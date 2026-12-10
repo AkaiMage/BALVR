@@ -1826,6 +1826,7 @@ void Renderer::renderInternal(
     pushConstants.green = colorCorrection.green;
     pushConstants.blue = colorCorrection.blue;
     pushConstants.invEncodingGamma = (encodingGamma > 1e-4f) ? (1.f / encodingGamma) : 1.f;
+    pushConstants.gazeAaStrength = gazeAaStrength;
 
     for (usize pipeIdx = 0; pipeIdx < pipes.size(); ++pipeIdx) {
         Image* finalTarget = perEyeOutputs ? &sbsOutput : &output.image;

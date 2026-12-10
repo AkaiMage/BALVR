@@ -288,6 +288,7 @@ public:
         session->renderer.colorCorrectionEnabled = settings->m_enableColorCorrection;
         session->renderer.encodingGamma
             = (settings->m_encodingGamma > 1e-4) ? static_cast<float>(settings->m_encodingGamma) : 1.f;
+        session->renderer.gazeAaStrength = settings->m_gazeAaStrength;
         if (settings->m_enableColorCorrection) {
             session->renderer.colorCorrection = {
                 .brightness = settings->m_brightness,
