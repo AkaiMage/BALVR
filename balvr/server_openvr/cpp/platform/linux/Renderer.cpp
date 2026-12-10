@@ -718,8 +718,12 @@ Renderer::Renderer(
     stagingImgCI.usage = inputImgCI.usage | vk::ImageUsageFlagBits::eTransferDst
         | vk::ImageUsageFlagBits::eStorage;
 
-    for (auto& img : stagingImgs) {
-        img = createImage(vkCtx, stagingImgCI);
+    // Only allocate stagingImgs[1] when there are multiple compute passes (non-foveated color
+    // correction + quad/ffr); with foveation enabled, color is fused into ffr.comp so skipping
+    // stagingImgs[1] saves ~52 MB of VRAM on 8 GB GPUs.
+    usize const neededStaging = (pipeCIs.size() > 1) ? StagingImgCount : 1;
+    for (usize i = 0; i < neededStaging; ++i) {
+        stagingImgs[i] = createImage(vkCtx, stagingImgCI);
     }
 
     // VAAPI imports through DRM-PRIME and wants a dma-buf; NvEnc imports
@@ -1131,6 +1135,14 @@ void Renderer::renderInternal(
             };
             cmdBuf.copyImage2KHR(snapCopyInfo, vkCtx.dispatch);
             hasBaseVrScene = true;
+            noOverlayFrames = 0;
+        } else if (baseVrSceneImg.image && ++noOverlayFrames >= 90) {
+            // Free the ~52 MB base scene snapshot once overlays have been hidden for ~1s so
+            // VRAM-constrained VR games (e.g. VRChat on 8 GB GPUs) reclaim it immediately.
+            baseVrSceneImg.destroy(vkCtx);
+            baseVrSceneImg = {};
+            hasBaseVrScene = false;
+            noOverlayFrames = 0;
         }
     }
 
@@ -2033,7 +2045,10 @@ void Renderer::destroy(VkContext const& ctx) {
     hasBaseVrScene = false;
 
     for (auto& img : stagingImgs) {
-        img.destroy(ctx);
+        if (img.image) {
+            img.destroy(ctx);
+            img = {};
+        }
     }
 
     for (auto& img : inputImages) {

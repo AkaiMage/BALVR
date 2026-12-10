@@ -175,12 +175,15 @@ private:
     struct MailboxEmpty {};
     struct MailboxExiting {};
     using Mailbox = std::variant<MailboxEmpty, FrameJob, MailboxExiting>;
-    enum class FenceWaitMode { Armed, Disarmed };
 
     std::thread m_encodeWorker;
     std::mutex m_jobMutex;
     std::condition_variable m_jobCv;
     Mailbox m_mailbox{ MailboxEmpty{} };
+    // Swapchain slot (0..2) per eye currently being read by EncodeWorkerLoop (from popping
+    // a FrameJob until Renderer::render() completes). GetNextSwapTextureSetIndex skips these
+    // slots so vrcompositor can never overwrite an eye texture while we are reading it.
+    std::atomic<uint32_t> m_inFlightSwapIdx[2] { UINT32_MAX, UINT32_MAX };
     // Serializes encoder access: the worker's per-frame enc.present against
     // the compositor thread's rebuild and shutdown paths. Never held together
     // with m_jobMutex.
@@ -194,11 +197,7 @@ private:
     // writer's fences at Present. Replaced wholesale on every texture-set
     // switch, so stale sets never accumulate.
     int m_syncFds[6] = { -1, -1, -1, -1, -1, -1 };
-    // Consecutive writer-fence poll timeouts; at the threshold the GPU wait
-    // disarms for the session so a wedged writer degrades the stream once
-    // instead of taxing every frame.
-    uint32_t m_gpuWaitConsecTimeouts = 0;
-    FenceWaitMode m_gpuWaitMode = FenceWaitMode::Armed;
+    uint32_t m_gpuWaitDropCount = 0;
 
     // Written by the event loop thread in SetViewParams, read by the worker.
     // Invalid until the client's projection arrives, and the reprojection

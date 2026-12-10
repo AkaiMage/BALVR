@@ -189,7 +189,7 @@ public:
 
         f32 queuePrio = 1.f;
         vk::DeviceQueueGlobalPriorityCreateInfoKHR globalPrioCI {
-            .globalPriority = vk::QueueGlobalPriorityKHR::eHigh,
+            .globalPriority = vk::QueueGlobalPriorityKHR::eRealtime,
         };
         vk::DeviceQueueCreateInfo queueCI {
             .pNext = hasGlobalPriority ? &globalPrioCI : nullptr,
@@ -219,10 +219,19 @@ public:
             .enabledExtensionCount = static_cast<u32>(acquiredExts.size()),
             .ppEnabledExtensionNames = acquiredExts.data(),
         };
-        try {
-            dev = physDev.createDevice(devCI);
-        } catch (...) {
-            // Fall back to default queue priority if CAP_SYS_NICE / high priority is denied.
+        bool created = false;
+        if (hasGlobalPriority) {
+            for (auto prio : { vk::QueueGlobalPriorityKHR::eRealtime,
+                               vk::QueueGlobalPriorityKHR::eHigh }) {
+                try {
+                    globalPrioCI.globalPriority = prio;
+                    dev = physDev.createDevice(devCI);
+                    created = true;
+                    break;
+                } catch (...) { }
+            }
+        }
+        if (!created) {
             queueCI.pNext = nullptr;
             dev = physDev.createDevice(devCI);
         }

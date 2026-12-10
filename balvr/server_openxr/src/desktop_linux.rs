@@ -1217,6 +1217,7 @@ enum InputCommand {
     Scroll(DesktopScroll),
     Key(DesktopKey),
     FocusSource(StreamSourceId),
+    SyncPcSources(Vec<StreamSourceId>),
     Shutdown,
 }
 
@@ -1354,14 +1355,24 @@ fn codec_to_ffi(codec: CodecType) -> i32 {
 
 enum ActiveWindowCapture {
     KdePipeWire {
+        source_id: StreamSourceId,
         _kde_stream: KdeWindowStreamHandle,
         stop: Arc<AtomicBool>,
         thread: Option<thread::JoinHandle<()>>,
     },
     WaylandShm {
+        source_id: StreamSourceId,
         stream: Option<WlWindowStreamHandle>,
         _encoder_state: Box<WlShmEncoderState>,
     },
+}
+
+impl ActiveWindowCapture {
+    fn source_id(&self) -> StreamSourceId {
+        match self {
+            Self::KdePipeWire { source_id, .. } | Self::WaylandShm { source_id, .. } => *source_id,
+        }
+    }
 }
 
 impl Drop for ActiveWindowCapture {
@@ -1716,6 +1727,7 @@ fn start_portal_session(
                                                         Arc::clone(&idr_flags),
                                                     );
                                                     window_captures.push(ActiveWindowCapture::KdePipeWire {
+                                                        source_id: win.source_id,
                                                         _kde_stream: KdeWindowStreamHandle(raw_stream),
                                                         stop,
                                                         thread: Some(handle),
@@ -1805,11 +1817,29 @@ fn start_portal_session(
                                                     win.title
                                                 ));
                                                 window_captures.push(ActiveWindowCapture::WaylandShm {
+                                                    source_id: win.source_id,
                                                     stream: Some(WlWindowStreamHandle(raw_stream)),
                                                     _encoder_state: enc_state,
                                                 });
                                             }
                                         }
+                                    }
+                                }
+                                Ok(InputCommand::SyncPcSources(wanted)) => {
+                                    // Stop any window capture streams no longer in use so KWin
+                                    // immediately frees their 4K DMA-BUF VRAM pools for VR games.
+                                    let mut removed = Vec::new();
+                                    window_captures.retain(|cap| {
+                                        let keep = wanted.contains(&cap.source_id());
+                                        if !keep {
+                                            removed.push(cap.source_id());
+                                        }
+                                        keep
+                                    });
+                                    if !removed.is_empty() {
+                                        let mut cat = catalog.lock();
+                                        cat.streams.retain(|s| !removed.contains(&s.source_id));
+                                        cat.pc_textures.retain(|t| !removed.contains(&t.source));
                                     }
                                 }
                                 Ok(InputCommand::Key(k)) => {
@@ -3087,6 +3117,7 @@ pub fn run_overlay(port: u16) {
             }
             OverlayIpcFromServer::SetPcCompositeSources(sources) => {
                 if let Some(p) = &active_portal {
+                    let _ = p.input_tx.send(InputCommand::SyncPcSources(sources.clone()));
                     for src in &sources {
                         if let StreamSourceId::Window(_) = src {
                             let _ = p.input_tx.send(InputCommand::FocusSource(*src));

@@ -415,13 +415,16 @@ public:
 
     // waitFds are sync_file fds the render submission must wait on before
     // sampling the eye textures; ownership transfers here on every path.
+    // onInputsReleased, if provided, is called as soon as the GPU finishes reading
+    // the input swapchain eye textures (before VA-API encoding starts).
     void present(
         u32 leftIdx,
         u32 rightIdx,
         u64 targetTimestampNs,
         u64 renderTimestampNs,
         render::WarpParams const& warp,
-        int const waitFds[2]
+        int const waitFds[2],
+        std::function<void()> onInputsReleased = {}
     ) {
         if (!session || !session->encoders[0]
             || (session->perEyeStreams && !session->encoders[1])) {
@@ -429,6 +432,9 @@ public:
                 if (waitFds[e] >= 0) {
                     close(waitFds[e]);
                 }
+            }
+            if (onInputsReleased) {
+                onInputsReleased();
             }
             // Say it once instead of at frame rate.
             if (!encoderMissingLogged) {
@@ -448,6 +454,9 @@ public:
             renderTimestampNs != 0 ? renderTimestampNs : targetTimestampNs
         );
         session->renderer.render(vkCtx, leftIdx, rightIdx, waitFds);
+        if (onInputsReleased) {
+            onInputsReleased();
+        }
         ReportComposed(targetTimestampNs, 0);
         encodeAndTransmit(targetTimestampNs);
     }
@@ -498,11 +507,14 @@ private:
                 session->encoders[1]->PushFrame(targetTimestampNs, idr);
                 balvr::FramePacket framePacket {};
                 if (session->encoders[1]->GetEncoded(framePacket)) {
+                    uint64_t const pktTs = framePacket.pts > 0
+                        ? static_cast<uint64_t>(framePacket.pts)
+                        : targetTimestampNs;
                     ParseFrameNals(
                         session->encoders[1]->GetCodec(),
                         framePacket.data,
                         framePacket.size,
-                        targetTimestampNs,
+                        pktTs,
                         framePacket.isIDR,
                         true,
                         1
@@ -522,11 +534,14 @@ private:
                 session->encoders[0]->PushFrame(targetTimestampNs, idr);
                 balvr::FramePacket framePacket {};
                 if (session->encoders[0]->GetEncoded(framePacket)) {
+                    uint64_t const pktTs = framePacket.pts > 0
+                        ? static_cast<uint64_t>(framePacket.pts)
+                        : targetTimestampNs;
                     ParseFrameNals(
                         session->encoders[0]->GetCodec(),
                         framePacket.data,
                         framePacket.size,
-                        targetTimestampNs,
+                        pktTs,
                         framePacket.isIDR,
                         true,
                         0

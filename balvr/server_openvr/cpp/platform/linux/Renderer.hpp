@@ -212,6 +212,7 @@ class Renderer {
     vk::Format stagingFormat = vk::Format::eR8G8B8A8Unorm;
     Image baseVrSceneImg;
     bool hasBaseVrScene = false;
+    u32 noOverlayFrames = 0;
     bool perEyeOutputs = false;
     Image sbsOutput;
     Output output;
