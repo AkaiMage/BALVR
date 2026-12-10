@@ -184,24 +184,31 @@ impl SetupWizard {
                 widgets::audio_driver_card("wizard-audio-driver", self.session.clone(), cx)
                     .into_any_element()
             }),
-            Page::Choose => cfg!(windows).then(|| {
+            Page::Choose => (cfg!(windows) || cfg!(target_os = "linux")).then(|| {
                 let enabled = crate::autostart::is_enabled();
+                let os_label = if cfg!(windows) { "Windows" } else { "Login" };
                 widgets::card(cx)
                     .flex_none()
                     .child(widgets::section_title("Launch from inside your headset"))
                     .child(widgets::caption(
-                        "Start a lightweight tray agent when you sign into Windows so you can \
-                         launch VR or Desktop directly from the headset lobby—even on a freshly \
-                         booted PC without opening the dashboard.",
+                        if cfg!(windows) {
+                            "Start a lightweight tray agent when you sign into Windows so you can \
+                             launch VR or Desktop directly from the headset lobby—even on a freshly \
+                             booted PC without opening the dashboard."
+                        } else {
+                            "Start a lightweight background agent when you sign in (via XDG autostart) \
+                             so you can launch VR or Desktop directly from the headset lobby—even on a \
+                             freshly booted PC without opening the dashboard."
+                        },
                         cx,
                     ))
                     .child(
                         h_flex().gap_2().child(
                             Button::new("wizard-toggle-autostart")
                                 .label(if enabled {
-                                    "Start with Windows: Enabled"
+                                    format!("Start with {os_label}: Enabled")
                                 } else {
-                                    "Enable Start with Windows"
+                                    format!("Enable Start with {os_label}")
                                 })
                                 .icon(if enabled {
                                     IconName::Check
@@ -213,7 +220,7 @@ impl SetupWizard {
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     if let Err(e) = crate::autostart::set_enabled(!enabled) {
                                         balvr_common::error!(
-                                            "Failed to update Windows startup setting: {e:#}"
+                                            "Failed to update startup setting: {e:#}"
                                         );
                                     }
                                     cx.notify();

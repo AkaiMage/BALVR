@@ -25,13 +25,33 @@ const HKLM_KEY: &str = r"HKLM\SOFTWARE\Khronos\OpenXR\1";
 const ACTIVE_RUNTIME_VALUE: &str = "ActiveRuntime";
 
 fn active_runtime_path() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    Some(
-        PathBuf::from(local)
-            .join("openxr")
-            .join("1")
-            .join("active_runtime.json"),
-    )
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")?;
+        Some(
+            PathBuf::from(local)
+                .join("openxr")
+                .join("1")
+                .join("active_runtime.json"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })?;
+        Some(
+            config_dir
+                .join("openxr")
+                .join("1")
+                .join("active_runtime.json"),
+        )
+    }
 }
 
 fn runtime_dll(layout: &afs::Layout) -> PathBuf {
@@ -67,7 +87,7 @@ fn is_balvr_manifest(text: &str) -> bool {
 /// Writes the per-user active runtime, keeping the previous file so SteamVR can be restored.
 pub fn install_user_runtime(layout: &afs::Layout) -> bool {
     let Some(active) = active_runtime_path() else {
-        error!("LOCALAPPDATA is unset; the OpenXR runtime was not registered");
+        error!("OpenXR config directory is unset; the OpenXR runtime was not registered");
         return false;
     };
     if let Some(parent) = active.parent()
@@ -188,8 +208,18 @@ pub fn launch_compositor(layout: &afs::Layout) {
 pub fn launch_openxr(layout: &afs::Layout) {
     #[cfg(not(windows))]
     {
-        let _ = layout;
-        error!("The BALVR OpenXR runtime is implemented for Windows.");
+        let compositor = layout
+            .executables_dir
+            .join(afs::exec_fname("balvr_xr_compositor"));
+        if !compositor.exists() {
+            error!(
+                "BALVR OpenXR compositor ({}) is not present in this Linux build.",
+                compositor.display()
+            );
+            return;
+        }
+        ensure_system_runtime(layout);
+        launch_compositor(layout);
     }
     #[cfg(windows)]
     {
@@ -397,7 +427,11 @@ static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn ensure_system_runtime(layout: &afs::Layout) {
     #[cfg(not(windows))]
     {
-        let _ = layout;
+        let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dll = runtime_dll(layout);
+        if dll.exists() {
+            install_user_runtime(layout);
+        }
     }
     #[cfg(windows)]
     {

@@ -1515,9 +1515,8 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     #[schema(gui(slider(min = 0.50, max = 0.99, step = 0.01)))]
     pub buffering_history_weight: f32,
 
-    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(
-        help = r"This works only on Windows. It shouldn't be disabled except in certain circumstances when you know the VR game will not meet the target framerate."
+        help = r"Enforces server-side frame pacing to match the headset's refresh rate. It shouldn't be disabled except in certain circumstances when you know the VR game will not meet the target framerate."
     ))]
     #[schema(flag = "real-time")]
     pub enforce_server_frame_pacing: bool,

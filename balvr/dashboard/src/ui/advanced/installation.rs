@@ -134,23 +134,29 @@ impl Render for InstallationTab {
         });
 
         let autostart_card =
-            cfg!(windows).then(|| {
+            (cfg!(windows) || cfg!(target_os = "linux")).then(|| {
                 let enabled = crate::autostart::is_enabled();
+                let os_label = if cfg!(windows) { "Windows" } else { "Login" };
                 widgets::card(cx)
                 .flex_none()
-                .child(widgets::section_title("Background agent (Start with Windows)"))
+                .child(widgets::section_title(format!("Background agent (Start with {os_label})")))
                 .child(widgets::caption(
-                    "Starts a lightweight tray agent when you sign into Windows so you can launch \
-                     VR or Desktop directly from inside the headset without opening the dashboard.",
+                    if cfg!(windows) {
+                        "Starts a lightweight tray agent when you sign into Windows so you can launch \
+                         VR or Desktop directly from inside the headset without opening the dashboard."
+                    } else {
+                        "Starts a lightweight background agent when you sign in (via XDG autostart) so \
+                         you can launch VR or Desktop directly from inside the headset without opening the dashboard."
+                    },
                     cx,
                 ))
                 .child(
                     h_flex().gap_2().child(
                         Button::new("toggle-autostart-agent")
                             .label(if enabled {
-                                "Enabled — Click to disable"
+                                "Enabled — Click to disable".to_string()
                             } else {
-                                "Enable Start with Windows"
+                                format!("Enable Start with {os_label}")
                             })
                             .icon(if enabled {
                                 IconName::Check
@@ -162,7 +168,7 @@ impl Render for InstallationTab {
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 if let Err(e) = crate::autostart::set_enabled(!enabled) {
                                     balvr_common::error!(
-                                        "Failed to update Windows startup setting: {e:#}"
+                                        "Failed to update startup setting: {e:#}"
                                     );
                                 }
                                 cx.notify();

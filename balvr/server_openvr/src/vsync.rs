@@ -302,6 +302,11 @@ extern "C" fn stop_vsync_announcer() {
 /// compositor free-runs at encode speed and floods the client's decoder.
 #[unsafe(export_name = "PaceAfterPresent")]
 extern "C" fn pace_after_present(throttle_frames: u32) {
+    if !balvr_server_core::cached_enforce_server_frame_pacing() && throttle_frames == 0 {
+        thread::yield_now();
+        return;
+    }
+
     let interval = frame_interval();
 
     let GridState::Running { last_tick, .. } = *GRID.lock() else {

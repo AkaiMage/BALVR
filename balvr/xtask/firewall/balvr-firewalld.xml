@@ -2,6 +2,6 @@
 <service>
   <short>Stream VR games from your PC to your headset via Wi-Fi</short>
   <description>BALVR streams VR from a PC to a standalone headset.</description>
-  <port protocol="tcp" port="9943-9944"/>
-  <port protocol="udp" port="9943-9944"/>
+  <port protocol="tcp" port="9943-9945"/>
+  <port protocol="udp" port="9943-9945"/>
 </service>

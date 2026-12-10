@@ -159,7 +159,7 @@ impl LauncherController {
 static ACTIVE_LAUNCHER: LazyLock<Mutex<Option<Arc<LauncherController>>>> =
     LazyLock::new(|| Mutex::new(None));
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 enum UsbWatcherState {
     Starting,
     Running(isize),
@@ -169,7 +169,7 @@ enum UsbWatcherState {
 pub struct RemoteLauncherHandle {
     shutdown: Arc<AtomicBool>,
     controller: Arc<LauncherController>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     usb_watcher: Arc<Mutex<UsbWatcherState>>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -210,6 +210,21 @@ impl Drop for RemoteLauncherHandle {
                         WM_QUIT,
                         WPARAM(0),
                         LPARAM(0),
+                    );
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let prev = std::mem::replace(&mut *self.usb_watcher.lock(), UsbWatcherState::Stopped);
+            if let UsbWatcherState::Running(efd) = prev {
+                let val: u64 = 1;
+                unsafe {
+                    let _ = libc::write(
+                        efd as libc::c_int,
+                        (&val as *const u64).cast::<libc::c_void>(),
+                        std::mem::size_of::<u64>(),
                     );
                 }
             }
@@ -583,12 +598,136 @@ fn spawn_usb_device_watcher(watcher: Arc<Mutex<UsbWatcherState>>) -> JoinHandle<
     })
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_usb_device_watcher(watcher: Arc<Mutex<UsbWatcherState>>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let nl_fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                libc::NETLINK_KOBJECT_UEVENT,
+            )
+        };
+        if nl_fd < 0 {
+            warn!(
+                "Linux USB hotplug watcher: failed to open netlink socket: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        addr.nl_pid = 0;
+        addr.nl_groups = 1; // Kernel uevents multicast group.
+        let bind_rc = unsafe {
+            libc::bind(
+                nl_fd,
+                (&addr as *const libc::sockaddr_nl).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if bind_rc < 0 {
+            warn!(
+                "Linux USB hotplug watcher: failed to bind netlink socket: {}",
+                std::io::Error::last_os_error()
+            );
+            unsafe { libc::close(nl_fd) };
+            return;
+        }
+
+        let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if efd < 0 {
+            unsafe { libc::close(nl_fd) };
+            return;
+        }
+
+        {
+            let mut state = watcher.lock();
+            if matches!(*state, UsbWatcherState::Stopped) {
+                unsafe {
+                    libc::close(efd);
+                    libc::close(nl_fd);
+                }
+                return;
+            }
+            *state = UsbWatcherState::Running(efd as isize);
+        }
+
+        let mut buf = [0u8; 4096];
+        let mut pfds = [
+            libc::pollfd {
+                fd: nl_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: efd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        loop {
+            pfds[0].revents = 0;
+            pfds[1].revents = 0;
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if (pfds[1].revents & libc::POLLIN) != 0 {
+                break;
+            }
+            if (pfds[0].revents & libc::POLLIN) != 0 {
+                let n = unsafe {
+                    libc::recv(
+                        nl_fd,
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n > 0 {
+                    let mut is_usb = false;
+                    let mut is_hotplug_action = false;
+                    for field in buf[..n as usize].split(|&b| b == 0) {
+                        if field == b"SUBSYSTEM=usb" {
+                            is_usb = true;
+                        } else if field == b"ACTION=add"
+                            || field == b"ACTION=remove"
+                            || field == b"ACTION=bind"
+                            || field == b"ACTION=unbind"
+                        {
+                            is_hotplug_action = true;
+                        }
+                    }
+                    if is_usb && is_hotplug_action {
+                        notify_usb_change();
+                    }
+                }
+            }
+        }
+
+        {
+            let mut state = watcher.lock();
+            *state = UsbWatcherState::Stopped;
+        }
+        unsafe {
+            libc::close(efd);
+            libc::close(nl_fd);
+        }
+    })
+}
+
 pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandle {
     let shutdown = Arc::new(AtomicBool::new(false));
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<(u64, LauncherCommand)>();
     let controller = Arc::new(LauncherController::new(cmd_tx));
     *ACTIVE_LAUNCHER.lock() = Some(Arc::clone(&controller));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let usb_watcher = Arc::new(Mutex::new(UsbWatcherState::Starting));
     let mut threads = Vec::with_capacity(5);
 
@@ -604,11 +743,11 @@ pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandl
         }
     }));
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if watch_usb_events {
         threads.push(spawn_usb_device_watcher(Arc::clone(&usb_watcher)));
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = watch_usb_events;
 
     // 1. Blocking TCP control listener (`0.0.0.0:9945`) — zero idle wakeups.
@@ -748,7 +887,7 @@ pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandl
     RemoteLauncherHandle {
         shutdown,
         controller,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         usb_watcher,
         threads,
     }

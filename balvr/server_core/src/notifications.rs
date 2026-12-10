@@ -24,7 +24,12 @@ pub struct NotificationWatcher {
     com_initialized: bool,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub struct NotificationWatcher {
+    rx: flume::Receiver<VrNotification>,
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct NotificationWatcher;
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -180,7 +185,128 @@ impl Drop for NotificationWatcher {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn strip_simple_markup(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+#[cfg(target_os = "linux")]
+impl NotificationWatcher {
+    pub fn new() -> Self {
+        let (tx, rx) = flume::bounded(32);
+
+        let _ = std::thread::Builder::new()
+            .name("balvr-dbus-notif".to_string())
+            .spawn(move || {
+                use std::collections::HashMap;
+                use zbus::{
+                    blocking::{Connection, MessageIterator},
+                    message::Type as MessageType,
+                    zvariant::OwnedValue,
+                };
+
+                let conn = match Connection::session() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        balvr_common::info!(
+                            "Linux D-Bus session bus unavailable ({e}); VR notifications disabled"
+                        );
+                        return;
+                    }
+                };
+
+                let rules =
+                    ["type='method_call',interface='org.freedesktop.Notifications',member='Notify'"];
+                if let Err(e) = conn.call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus.Monitoring"),
+                    "BecomeMonitor",
+                    &(&rules[..], 0u32),
+                ) {
+                    balvr_common::info!(
+                        "Linux D-Bus notification monitor unavailable ({e}); VR notifications disabled"
+                    );
+                    return;
+                }
+
+                balvr_common::info!(
+                    "Linux D-Bus org.freedesktop.Notifications monitor active for VR banner"
+                );
+
+                for msg_res in MessageIterator::from(&conn) {
+                    let Ok(msg) = msg_res else {
+                        break;
+                    };
+                    if msg.message_type() != MessageType::MethodCall {
+                        continue;
+                    }
+                    let header = msg.header();
+                    if header.interface().map(|i| i.as_str())
+                        != Some("org.freedesktop.Notifications")
+                        || header.member().map(|m| m.as_str()) != Some("Notify")
+                    {
+                        continue;
+                    }
+                    let Ok((app_name, _replaces_id, _app_icon, summary, body, _actions, _hints, _timeout)) =
+                        msg.body().deserialize::<(
+                            String,
+                            u32,
+                            String,
+                            String,
+                            String,
+                            Vec<String>,
+                            HashMap<String, OwnedValue>,
+                            i32,
+                        )>()
+                    else {
+                        continue;
+                    };
+
+                    let app = {
+                        let clean = truncate_chars(&app_name, 28);
+                        if clean.is_empty() {
+                            "Notification".to_string()
+                        } else {
+                            clean
+                        }
+                    };
+                    let title = truncate_chars(&strip_simple_markup(&summary), 42);
+                    let body = truncate_chars(&strip_simple_markup(&body), 56);
+                    if title.is_empty() && body.is_empty() {
+                        continue;
+                    }
+
+                    match tx.try_send(VrNotification { app, title, body }) {
+                        Ok(()) | Err(flume::TrySendError::Full(_)) => {}
+                        Err(flume::TrySendError::Disconnected(_)) => break,
+                    }
+                }
+            });
+
+        Self { rx }
+    }
+
+    pub fn poll_new(&mut self) -> Vec<VrNotification> {
+        self.rx.try_iter().collect()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 impl NotificationWatcher {
     pub fn new() -> Self {
         Self

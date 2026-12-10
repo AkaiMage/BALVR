@@ -9,6 +9,20 @@
 # 126 - pkexec failed - Request dismissed
 
 firewalld_cfg() {
+    local script_dir
+    script_dir="$(dirname "$(realpath "${0}")")"
+    if [ "${1}" == 'add' ]; then
+        if [ -f "${script_dir}/balvr-firewalld.xml" ]; then
+            mkdir -p /etc/firewalld/services
+            cp "${script_dir}/balvr-firewalld.xml" /etc/firewalld/services/balvr.xml
+            firewall-cmd --reload >/dev/null 2>&1 || true
+        elif [ -f '/usr/share/balvr/balvr-firewalld.xml' ]; then
+            mkdir -p /etc/firewalld/services
+            cp '/usr/share/balvr/balvr-firewalld.xml' /etc/firewalld/services/balvr.xml
+            firewall-cmd --reload >/dev/null 2>&1 || true
+        fi
+    fi
+
     # Iterate around each active zone
     for zone in $(firewall-cmd --get-active-zones | grep -P --only-matching '^[\w/-]+'); do
         if [ "${1}" == 'add' ]; then
@@ -58,32 +72,29 @@ ufw_cfg() {
 iptables_cfg() {
     first_port_match_count=$(iptables -S | grep -c '9943')
     second_port_match_count=$(iptables -S | grep -c '9944')
+    third_port_match_count=$(iptables -S | grep -c '9945')
     if [ "${1}" == 'add' ]; then
-        if [ "$first_port_match_count" == "0" ] || [ "$second_port_match_count" == "0" ]; then
+        if [ "$first_port_match_count" == "0" ] || [ "$second_port_match_count" == "0" ] || [ "$third_port_match_count" == "0" ]; then
             if [ ! -d '/etc/iptables' ]; then
                 mkdir '/etc/iptables'
             fi
 
-            iptables -I OUTPUT -p tcp --sport 9943 -j ACCEPT
-            iptables -I INPUT -p tcp --dport 9943 -j ACCEPT
-            iptables -I OUTPUT -p udp --sport 9943 -j ACCEPT
-            iptables -I INPUT -p udp --dport 9943 -j ACCEPT
-            iptables -I OUTPUT -p tcp --sport 9944 -j ACCEPT
-            iptables -I INPUT -p tcp --dport 9944 -j ACCEPT
-            iptables -I OUTPUT -p udp --sport 9944 -j ACCEPT
-            iptables -I INPUT -p udp --dport 9944 -j ACCEPT
+            for port in 9943 9944 9945; do
+                iptables -C OUTPUT -p tcp --sport "$port" -j ACCEPT 2>/dev/null || iptables -I OUTPUT -p tcp --sport "$port" -j ACCEPT
+                iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$port" -j ACCEPT
+                iptables -C OUTPUT -p udp --sport "$port" -j ACCEPT 2>/dev/null || iptables -I OUTPUT -p udp --sport "$port" -j ACCEPT
+                iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport "$port" -j ACCEPT
+            done
             iptables-save >/etc/iptables/rules.v4
         fi
     elif [ "${1}" == 'remove' ]; then
-        if [ "$first_port_match_count" == "4" ] || [ "$second_port_match_count" == "4" ]; then
-            iptables -D OUTPUT -p tcp --sport 9943 -j ACCEPT
-            iptables -D INPUT -p tcp --dport 9943 -j ACCEPT
-            iptables -D OUTPUT -p udp --sport 9943 -j ACCEPT
-            iptables -D INPUT -p udp --dport 9943 -j ACCEPT
-            iptables -D OUTPUT -p tcp --sport 9944 -j ACCEPT
-            iptables -D INPUT -p tcp --dport 9944 -j ACCEPT
-            iptables -D OUTPUT -p udp --sport 9944 -j ACCEPT
-            iptables -D INPUT -p udp --dport 9944 -j ACCEPT
+        if [ "$first_port_match_count" != "0" ] || [ "$second_port_match_count" != "0" ] || [ "$third_port_match_count" != "0" ]; then
+            for port in 9943 9944 9945; do
+                iptables -D OUTPUT -p tcp --sport "$port" -j ACCEPT 2>/dev/null || true
+                iptables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+                iptables -D OUTPUT -p udp --sport "$port" -j ACCEPT 2>/dev/null || true
+                iptables -D INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || true
+            done
             iptables-save >/etc/iptables/rules.v4
         fi
     else

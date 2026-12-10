@@ -650,6 +650,7 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
 /** Submits queued layers for display. */
 void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     std::lock_guard<std::mutex> presentLock(m_presentMutex);
+    int const layerCount = m_submitLayer;
     m_submitLayer = 0;
 
     switch (m_encoderState.load()) {
@@ -683,6 +684,17 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         return;
     case EncoderState::Streaming:
         break;
+    }
+
+    if (layerCount <= 0) {
+        return;
+    }
+    if (layerCount > 1) {
+        static bool multiLayerLogged = false;
+        if (!multiLayerLogged) {
+            Warn("DirectMode Present received %d layers; compositing layer 0 only\n", layerCount);
+            multiLayerLogged = true;
+        }
     }
 
     std::optional<u32> leftIdx;
