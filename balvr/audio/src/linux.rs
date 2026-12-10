@@ -63,7 +63,7 @@ fn probe_pipewire() -> Result<(), pipewire::Error> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AudioInfo {
     pub sample_rate: u32,
     pub channel_count: u32,
@@ -71,35 +71,69 @@ pub struct AudioInfo {
 
 struct Terminate;
 
-// fixme: Opening pavucontrol while audio is actively streaming
-//  will cause audio cut out for short time,
-//  possibly related to fast state changes caused by pavucontrol
-pub fn audio_loop(
-    is_running: impl Fn() -> bool,
-    sender: StreamSender<()>,
+struct ActiveSpeakerTx {
+    batch_tx: mpsc::SyncSender<Vec<u8>>,
+    recycle_rx: mpsc::Receiver<Vec<u8>>,
+}
+
+struct PersistentPwHost {
     speaker_info: Option<AudioInfo>,
-    receiver: &mut StreamReceiver<()>,
-    mic_info: Option<(AudioInfo, AudioBufferingConfig)>,
+    mic_info: Option<AudioInfo>,
+    active_speaker_tx: Arc<Mutex<Option<ActiveSpeakerTx>>>,
+    sample_queue: Arc<Mutex<VecDeque<f32>>>,
+    mic_streaming: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    pw_sender: pipewire::channel::Sender<Terminate>,
+    pw_thread: Option<thread::JoinHandle<()>>,
+}
+
+static PW_HOST: Mutex<Option<PersistentPwHost>> = Mutex::new(None);
+
+fn acquire_pw_host(
+    speaker_info: Option<AudioInfo>,
+    mic_info: Option<AudioInfo>,
+) -> (
+    Arc<Mutex<Option<ActiveSpeakerTx>>>,
+    Arc<Mutex<VecDeque<f32>>>,
+    Arc<AtomicBool>,
 ) {
-    let sample_queue = Arc::new(Mutex::new(VecDeque::new()));
-    let mic_streaming = Arc::new(AtomicBool::new(false));
-
-    let (pw_sender, pw_receiver) = pipewire::channel::channel();
-
-    // Stall pipewire startup until we're actually streaming to not cause latency by packet buildup
-    if !is_running() {
-        return;
+    let mut host_guard = PW_HOST.lock();
+    if let Some(host) = host_guard.as_ref()
+        && host.alive.load(Ordering::Acquire)
+        && host.speaker_info == speaker_info
+        && host.mic_info == mic_info
+    {
+        return (
+            Arc::clone(&host.active_speaker_tx),
+            Arc::clone(&host.sample_queue),
+            Arc::clone(&host.mic_streaming),
+        );
     }
 
+    if let Some(mut old) = host_guard.take() {
+        *old.active_speaker_tx.lock() = None;
+        let _ = old.pw_sender.send(Terminate);
+        if let Some(h) = old.pw_thread.take() {
+            let _ = h.join();
+        }
+    }
+
+    let active_speaker_tx: Arc<Mutex<Option<ActiveSpeakerTx>>> = Arc::new(Mutex::new(None));
+    let sample_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let mic_streaming = Arc::new(AtomicBool::new(false));
+    let alive = Arc::new(AtomicBool::new(true));
+    let (pw_sender, pw_receiver) = pipewire::channel::channel();
+
     let pw_thread = thread::spawn({
-        let sample_queue = sample_queue.clone();
+        let active_speaker_tx = Arc::clone(&active_speaker_tx);
+        let sample_queue = Arc::clone(&sample_queue);
         let mic_streaming = Arc::clone(&mic_streaming);
-        let mic_info = mic_info.as_ref().map(|(info, _)| *info);
+        let alive = Arc::clone(&alive);
 
         move || {
             if let Err(e) = pw_main_loop(
                 pw_receiver,
-                sender,
+                active_speaker_tx,
                 speaker_info,
                 sample_queue,
                 mic_info,
@@ -107,9 +141,74 @@ pub fn audio_loop(
             ) {
                 error!("Unhandled pipewire audio device error, please report it on GitHub: {e}");
             }
+            alive.store(false, Ordering::Release);
             debug!("Pipewire audio loop exiting");
         }
     });
+
+    *host_guard = Some(PersistentPwHost {
+        speaker_info,
+        mic_info,
+        active_speaker_tx: Arc::clone(&active_speaker_tx),
+        sample_queue: Arc::clone(&sample_queue),
+        mic_streaming: Arc::clone(&mic_streaming),
+        alive,
+        pw_sender,
+        pw_thread: Some(pw_thread),
+    });
+
+    (active_speaker_tx, sample_queue, mic_streaming)
+}
+
+// Persistent PipeWire virtual devices stay registered across wireless<->wired switches and
+// reconnects so WirePlumber and Wine/Proton games never lose routing to BALVR Audio / Mic.
+pub fn audio_loop(
+    is_running: impl Fn() -> bool,
+    mut sender: StreamSender<()>,
+    speaker_info: Option<AudioInfo>,
+    receiver: &mut StreamReceiver<()>,
+    mic_info: Option<(AudioInfo, AudioBufferingConfig)>,
+) {
+    // Stall pipewire startup until we're actually streaming to not cause latency by packet buildup
+    if !is_running() {
+        return;
+    }
+
+    let mic_audio_info = mic_info.as_ref().map(|(info, _)| *info);
+    let (active_speaker_tx, sample_queue, mic_streaming) =
+        acquire_pw_host(speaker_info, mic_audio_info);
+
+    sample_queue.lock().clear();
+
+    // Decouple network sends from PipeWire's real-time audio callback (matching Windows
+    // record_audio_blocking): a busy video socket must never stall PipeWire capture.
+    let send_thread = if speaker_info.is_some() {
+        const AUDIO_QUEUE_CAP: usize = 8;
+        let (batch_tx, batch_rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_CAP);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_CAP + 2);
+        for _ in 0..AUDIO_QUEUE_CAP + 2 {
+            let _ = recycle_tx.try_send(Vec::with_capacity(4096));
+        }
+
+        let handle = thread::Builder::new()
+            .name("balvr-pw-audio-tx".into())
+            .spawn(move || {
+                while let Ok(buf) = batch_rx.recv() {
+                    let _ = sender.send_header_with_payload(&(), &buf);
+                    let _ = recycle_tx.try_send(buf);
+                }
+            })
+            .ok();
+
+        *active_speaker_tx.lock() = Some(ActiveSpeakerTx {
+            batch_tx,
+            recycle_rx,
+        });
+        handle
+    } else {
+        *active_speaker_tx.lock() = None;
+        None
+    };
 
     while is_running() {
         if let Some((mic_info, buffering)) = &mic_info {
@@ -142,21 +241,18 @@ pub fn audio_loop(
         }
     }
 
-    if pw_sender.send(Terminate).is_err() {
-        error!(
-            "Couldn't send pipewire termination signal, deinitializing forcefully.
-                Restart the VR app to reinitialize the audio device."
-        );
-
-        unsafe { pipewire::deinit() };
+    // Detach this session's socket sender and silence the mic queue while keeping the
+    // PipeWire virtual devices alive for seamless wireless<->wired reconnects.
+    *active_speaker_tx.lock() = None;
+    if let Some(h) = send_thread {
+        let _ = h.join();
     }
-
-    pw_thread.join().ok();
+    sample_queue.lock().clear();
 }
 
 fn pw_main_loop(
     pw_receiver: Receiver<Terminate>,
-    audio_sender: StreamSender<()>,
+    active_speaker_tx: Arc<Mutex<Option<ActiveSpeakerTx>>>,
     speaker_info: Option<AudioInfo>,
     sample_queue: Arc<Mutex<VecDeque<f32>>>,
     mic_info: Option<AudioInfo>,
@@ -173,11 +269,11 @@ fn pw_main_loop(
     let context = ContextRc::new(&mainloop, None)?;
     let pw_core = context.connect_rc(None)?;
 
-    let speaker = if let Some(info) = speaker_info {
+    let _speaker = if let Some(info) = speaker_info {
         debug!("Creating pw output audio stream");
         Some(create_speaker_stream(
             &pw_core,
-            audio_sender,
+            active_speaker_tx,
             info.sample_rate,
             info.channel_count,
         )?)
@@ -201,15 +297,6 @@ fn pw_main_loop(
     debug!("Running pipewire thread");
     mainloop.run();
 
-    // Drop the speaker stream & listener before joining the sender thread so batch_tx closes.
-    if let Some((stream, listener, send_thread)) = speaker {
-        drop(listener);
-        drop(stream);
-        if let Some(h) = send_thread {
-            let _ = h.join();
-        }
-    }
-
     Ok(())
 }
 
@@ -229,16 +316,17 @@ fn audio_info_to_vec(audio_info: AudioInfoRaw) -> Vec<u8> {
 
 fn create_speaker_stream(
     pw_core: &CoreRc,
-    mut sender: StreamSender<()>,
+    active_speaker_tx: Arc<Mutex<Option<ActiveSpeakerTx>>>,
     sample_rate: u32,
     channel_count: u32,
-) -> Result<(StreamRc, StreamListener<f32>, Option<thread::JoinHandle<()>>), pipewire::Error> {
+) -> Result<(StreamRc, StreamListener<f32>), pipewire::Error> {
     let latency_prop = format!("{}/{}", (sample_rate / 100).max(64), sample_rate);
     let stream = StreamRc::new(
         pw_core.clone(),
         "balvr-audio",
         properties::properties! {
             *keys::NODE_NAME => "BALVR Audio",
+            *keys::NODE_DESCRIPTION => "BALVR Audio",
             *keys::MEDIA_NAME => "balvr-audio",
             *keys::MEDIA_TYPE => "Audio",
             *keys::MEDIA_CATEGORY => "Capture",
@@ -248,30 +336,13 @@ fn create_speaker_stream(
         },
     )?;
 
-    // Decouple network sends from PipeWire's real-time audio callback (matching Windows
-    // record_audio_blocking): a busy video socket must never stall PipeWire capture.
-    const AUDIO_QUEUE_CAP: usize = 8;
-    let (batch_tx, batch_rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_CAP);
-    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_CAP + 2);
-    for _ in 0..AUDIO_QUEUE_CAP + 2 {
-        let _ = recycle_tx.try_send(Vec::with_capacity(4096));
-    }
-
-    let send_thread = thread::Builder::new()
-        .name("balvr-pw-audio-tx".into())
-        .spawn(move || {
-            while let Ok(buf) = batch_rx.recv() {
-                let _ = sender.send_header_with_payload(&(), &buf);
-                let _ = recycle_tx.try_send(buf);
-            }
-        })
-        .ok();
-
     let listener: StreamListener<f32> = stream
         .add_local_listener()
         .process(move |stream, _| {
             if let Some(mut pw_buf) = stream.dequeue_buffer()
                 && let Some(pw_data) = pw_buf.datas_mut().first_mut()
+                && let Some(guard) = active_speaker_tx.try_lock()
+                && let Some(active) = guard.as_ref()
             {
                 let chunk = pw_data.chunk();
                 let offset = chunk.offset() as usize;
@@ -282,7 +353,10 @@ fn create_speaker_stream(
                     && offset + size <= data.len()
                 {
                     let bytes = &data[offset..offset + size];
-                    let mut out = recycle_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(size / 2));
+                    let mut out = active
+                        .recycle_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(size / 2));
                     out.clear();
                     out.reserve(bytes.len() / 2);
                     // Convert PipeWire's native F32LE mix to S16LE with clean clamping (avoids
@@ -303,7 +377,7 @@ fn create_speaker_stream(
                         out.extend_from_slice(&i.to_le_bytes());
                     }
                     if !out.is_empty() {
-                        let _ = batch_tx.try_send(out);
+                        let _ = active.batch_tx.try_send(out);
                     }
                 }
             }
@@ -322,7 +396,7 @@ fn create_speaker_stream(
         &mut [Pod::from_bytes(&audio_info_to_vec(audio_info)).unwrap()],
     )?;
 
-    Ok((stream, listener, send_thread))
+    Ok((stream, listener))
 }
 
 fn create_mic_stream(
@@ -338,6 +412,7 @@ fn create_mic_stream(
         "balvr-mic",
         properties::properties! {
             *keys::NODE_NAME => "BALVR Microphone",
+            *keys::NODE_DESCRIPTION => "BALVR Microphone",
             *keys::MEDIA_NAME => "balvr-mic",
             *keys::MEDIA_TYPE => "Audio",
             *keys::MEDIA_CATEGORY => "Playback",
