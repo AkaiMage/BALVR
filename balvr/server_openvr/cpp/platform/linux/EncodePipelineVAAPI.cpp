@@ -220,7 +220,8 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
         throw std::runtime_error("failed to allocate VAAPI encoder");
     }
 
-    encoder_ctx->gop_size = INT_MAX;
+    const auto& amf = settings->m_amf;
+    encoder_ctx->gop_size = (amf.gopSize > 0) ? static_cast<int>(amf.gopSize) : INT_MAX;
 
     switch (codec_id) {
     case BALVR_CODEC_H264:
@@ -250,8 +251,11 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     case BALVR_CODEC_HEVC:
         encoder_ctx->profile = Settings_Instance()->m_use10bitEncoder ? AV_PROFILE_HEVC_MAIN_10
                                                                       : AV_PROFILE_HEVC_MAIN;
-        encoder_ctx->gop_size = INT16_MAX;
-        if (settings->m_decoderMaxLevel == 0 || settings->m_decoderHighTier) {
+        encoder_ctx->gop_size = (amf.gopSize > 0) ? static_cast<int>(amf.gopSize) : INT16_MAX;
+        if (amf.hevcTier == 0) {
+            av_opt_set(encoder_ctx->priv_data, "tier", "main", 0);
+        } else if (amf.hevcTier == 1 || settings->m_decoderMaxLevel == 0
+                   || settings->m_decoderHighTier) {
             av_opt_set(encoder_ctx->priv_data, "tier", "high", 0);
         }
         break;
@@ -262,14 +266,61 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
         break;
     }
 
-    switch (settings->m_rateControlMode) {
-    case BALVR_VBR:
-        av_opt_set(encoder_ctx->priv_data, "rc_mode", "VBR", 0);
+    if (amf.profileLevel >= 0) {
+        encoder_ctx->level = static_cast<int>(amf.profileLevel);
+    }
+    if (amf.hevcGopsPerIdr >= 0) {
+        av_opt_set_int(encoder_ctx->priv_data, "idr_interval", amf.hevcGopsPerIdr, 0);
+    }
+    if (amf.maxAuSize > 0) {
+        av_opt_set_int(encoder_ctx->priv_data, "max_frame_size", std::max<int64_t>(1, amf.maxAuSize / 8), 0);
+    }
+    if (amf.slicesPerFrame > 1) {
+        encoder_ctx->slices = static_cast<int>(amf.slicesPerFrame);
+    }
+
+    // Rate control: honor AMF override when non-default, otherwise use shared CBR/VBR setting.
+    const char* rcModeStr = "CBR";
+    switch (amf.rateControlMethod) {
+    case 1: // ConstantQp
+        rcModeStr = "CQP";
         break;
-    case BALVR_CBR:
+    case 2: // Cbr
+    case 7: // HighQualityCbr
+        rcModeStr = "CBR";
+        break;
+    case 3: // PeakConstrainedVbr
+    case 4: // LatencyConstrainedVbr
+    case 6: // HighQualityVbr
+        rcModeStr = "VBR";
+        break;
+    case 5: // QualityVbr
+        rcModeStr = "QVBR";
+        break;
+    case 0: // Default
     default:
-        av_opt_set(encoder_ctx->priv_data, "rc_mode", "CBR", 0);
+        rcModeStr = (settings->m_rateControlMode == BALVR_VBR) ? "VBR" : "CBR";
         break;
+    }
+    av_opt_set(encoder_ctx->priv_data, "rc_mode", rcModeStr, 0);
+
+    if (amf.rateControlMethod == 1) {
+        int64_t const qp = (amf.qpP >= 0) ? amf.qpP : amf.qpI;
+        if (qp >= 0 && qp <= 52) {
+            av_opt_set_int(encoder_ctx->priv_data, "qp", qp, 0);
+        }
+    } else if (amf.rateControlMethod == 5 && amf.qvbrQualityLevel >= 1
+               && amf.qvbrQualityLevel <= 51) {
+        encoder_ctx->global_quality = static_cast<int>(amf.qvbrQualityLevel);
+    }
+
+    int64_t const minQp = (amf.minQpP >= 0) ? amf.minQpP : amf.minQp;
+    int64_t const maxQp = (amf.maxQpP >= 0) ? amf.maxQpP : amf.maxQp;
+    if (minQp >= 0 && minQp <= 51) {
+        encoder_ctx->qmin = static_cast<int>(minQp);
+    }
+    if (maxQp >= 0 && maxQp <= 51) {
+        encoder_ctx->qmax = static_cast<int>(maxQp);
     }
 
     av_opt_set_int(encoder_ctx->priv_data, "filler_data", settings->m_fillerData, 0);
@@ -279,7 +330,7 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     encoder_ctx->time_base = { 1, (int)1e9 };
     encoder_ctx->sample_aspect_ratio = AVRational { 1, 1 };
     encoder_ctx->pix_fmt = AV_PIX_FMT_VAAPI;
-    encoder_ctx->max_b_frames = 0;
+    encoder_ctx->max_b_frames = (amf.bPicPattern >= 0) ? static_cast<int>(amf.bPicPattern) : 0;
     encoder_ctx->color_range = AVCOL_RANGE_JPEG;
     if (settings->m_enableHdr) {
         encoder_ctx->color_primaries = AVCOL_PRI_BT2020;
@@ -308,16 +359,31 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
 
     vlVaQualityBits quality = {};
     quality.valid_setting = 1;
-    quality.vbaq_mode
-        = Settings_Instance()
-              ->m_enableVbaq; // No noticable performance difference and should improve subjective
-                              // quality by allocating more bits to smooth areas
-    switch (settings->m_encoderQualityPreset) {
+    quality.vbaq_mode = settings->m_enableVbaq ? 1 : 0;
+    if (codec_id == BALVR_CODEC_AV1 && amf.av1AqMode >= 0) {
+        quality.vbaq_mode = amf.av1AqMode > 0 ? 1 : 0;
+    }
+    if (amf.preencode == 1 || (amf.preencode == -1 && settings->m_enableAmfPreAnalysis)) {
+        quality.pre_encode_mode = 1;
+    }
+    int effectivePreset = settings->m_encoderQualityPreset;
+    if (amf.qualityPreset == 1) {
+        effectivePreset = BALVR_BALANCED;
+    } else if (amf.qualityPreset == 2) {
+        effectivePreset = BALVR_SPEED;
+    } else if (amf.qualityPreset == 3) {
+        effectivePreset = BALVR_QUALITY;
+    } else if (amf.qualityPreset == 4) {
+        effectivePreset = BALVR_QUALITY;
+        if (amf.preencode != 0) {
+            quality.pre_encode_mode = 1;
+        }
+    }
+    switch (effectivePreset) {
     case BALVR_QUALITY:
         if (vendor == Vendor::Amd) {
             quality.preset_mode = PRESET_MODE_QUALITY;
-            encoder_ctx->compression_level
-                = quality.quality; // (QUALITY preset, no pre-encoding, vbaq)
+            encoder_ctx->compression_level = quality.quality;
         } else if (vendor == Vendor::Intel) {
             encoder_ctx->compression_level = 1;
         }
@@ -325,8 +391,7 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     case BALVR_BALANCED:
         if (vendor == Vendor::Amd) {
             quality.preset_mode = PRESET_MODE_BALANCE;
-            encoder_ctx->compression_level
-                = quality.quality; // (BALANCE preset, no pre-encoding, vbaq)
+            encoder_ctx->compression_level = quality.quality;
         } else if (vendor == Vendor::Intel) {
             encoder_ctx->compression_level = 4;
         }
@@ -335,8 +400,7 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     default:
         if (vendor == Vendor::Amd) {
             quality.preset_mode = PRESET_MODE_SPEED;
-            encoder_ctx->compression_level
-                = quality.quality; // (speed preset, no pre-encoding, vbaq)
+            encoder_ctx->compression_level = quality.quality;
         } else if (vendor == Vendor::Intel) {
             encoder_ctx->compression_level = 7;
         }
@@ -585,13 +649,22 @@ void balvr::EncodePipelineVAAPI::SetParams(FfiDynamicEncoderParams params) {
     }
     // Survives encoder rebuilds; see the note on the variable.
     last_known_bitrate_bps.store(params.bitrate_bps, std::memory_order_relaxed);
+    const auto& amf = Settings_Instance()->m_amf;
     encoder_ctx->bit_rate = params.bitrate_bps;
     encoder_ctx->framerate = AVRational { int(params.framerate * 1000), 1000 };
-    // 1.1x single-frame VBV (matches Windows AMF AmfVbvBufferSize) to avoid CBR QP spikes.
+    // Default 1.1x single-frame VBV (matches Windows AMF AmfVbvBufferSize), or AMF override.
+    double const vbvFrames = (amf.vbvBufferHundredths > 0)
+        ? (static_cast<double>(amf.vbvBufferHundredths) / 100.0)
+        : 1.1;
     encoder_ctx->rc_buffer_size
-        = static_cast<int64_t>(encoder_ctx->bit_rate / params.framerate * 1.1);
-    encoder_ctx->rc_max_rate = encoder_ctx->bit_rate;
-    encoder_ctx->rc_initial_buffer_occupancy = encoder_ctx->rc_buffer_size;
+        = static_cast<int64_t>(encoder_ctx->bit_rate / params.framerate * vbvFrames);
+    encoder_ctx->rc_max_rate = (amf.peakBitratePercent > 0)
+        ? static_cast<int64_t>(encoder_ctx->bit_rate * (amf.peakBitratePercent / 100.0))
+        : encoder_ctx->bit_rate;
+    int64_t const fullness = (amf.initialVbvFullness >= 0 && amf.initialVbvFullness <= 64)
+        ? amf.initialVbvFullness
+        : 64;
+    encoder_ctx->rc_initial_buffer_occupancy = encoder_ctx->rc_buffer_size * fullness / 64;
 
     if (Settings_Instance()->m_amdBitrateCorruptionFix) {
         RequestIDR();

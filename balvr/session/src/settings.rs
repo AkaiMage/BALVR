@@ -956,7 +956,6 @@ CABAC produces better compression but it's significantly slower and may lead to 
     #[schema(flag = "stream-restart")]
     pub nvenc: NvencConfig,
 
-    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(display_name = "AMF"))]
     #[schema(flag = "stream-restart")]
     pub amf: AmfConfig,
