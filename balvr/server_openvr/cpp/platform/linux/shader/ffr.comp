@@ -243,47 +243,80 @@ void main()
             float lMax = max(lM, max(max(lN, lS), max(lE, lW)));
             float lRange = lMax - lMin;
 
-            if (lRange >= max(0.0625, lMax * 0.125)) {
-                float lNW = Luma(nw);
-                float lNE = Luma(ne);
-                float lSW = Luma(sw);
-                float lSE = Luma(se);
+            vec3 cMin = min(pixel, min(min(n, s), min(e, w)));
+            vec3 cMax = max(pixel, max(max(n, s), max(e, w)));
+            vec3 cDiff = cMax - cMin;
+            float chromaRange = max(cDiff.r, max(cDiff.g, cDiff.b));
+            float edgeMetric = max(lRange, chromaRange * 0.5);
 
-                float edgeH = abs(lNW + lNE - 2.0 * lN)
-                            + 2.0 * abs(lW + lE - 2.0 * lM)
-                            + abs(lSW + lSE - 2.0 * lS);
-                float edgeV = abs(lNW + lSW - 2.0 * lW)
-                            + 2.0 * abs(lN + lS - 2.0 * lM)
-                            + abs(lNE + lSE - 2.0 * lE);
+            if (edgeMetric >= max(0.0312, lMax * 0.10)) {
+                // Use Rec.709 luma normally; fall back to the dominant chroma channel on
+                // isoluminant color edges (e.g. saturated anime hair / neon lighting).
+                vec3 metricW = vec3(0.299, 0.587, 0.114);
+                float mM = lM;
+                float mN = lN;
+                float mS = lS;
+                float mE = lE;
+                float mW = lW;
+                float mRange = lRange;
+                if (lRange < chromaRange * 0.45) {
+                    if (cDiff.r >= cDiff.g && cDiff.r >= cDiff.b) {
+                        metricW = vec3(1.0, 0.0, 0.0);
+                    } else if (cDiff.b >= cDiff.g) {
+                        metricW = vec3(0.0, 0.0, 1.0);
+                    } else {
+                        metricW = vec3(0.0, 1.0, 0.0);
+                    }
+                    mM = dot(pixel, metricW);
+                    mN = dot(n, metricW);
+                    mS = dot(s, metricW);
+                    mE = dot(e, metricW);
+                    mW = dot(w, metricW);
+                    mRange = chromaRange;
+                }
+
+                float mNW = dot(nw, metricW);
+                float mNE = dot(ne, metricW);
+                float mSW = dot(sw, metricW);
+                float mSE = dot(se, metricW);
+
+                float edgeH = abs(mNW + mNE - 2.0 * mN)
+                            + 2.0 * abs(mW + mE - 2.0 * mM)
+                            + abs(mSW + mSE - 2.0 * mS);
+                float edgeV = abs(mNW + mSW - 2.0 * mW)
+                            + 2.0 * abs(mN + mS - 2.0 * mM)
+                            + abs(mNE + mSE - 2.0 * mE);
                 bool isHoriz = edgeH >= edgeV;
 
-                float lPos = isHoriz ? lS : lE;
-                float lNeg = isHoriz ? lN : lW;
-                float gradPos = abs(lPos - lM);
-                float gradNeg = abs(lNeg - lM);
+                float mPos = isHoriz ? mS : mE;
+                float mNeg = isHoriz ? mN : mW;
+                float gradPos = abs(mPos - mM);
+                float gradNeg = abs(mNeg - mM);
                 bool steepPos = gradPos >= gradNeg;
                 float stepLen = steepPos ? (isHoriz ? dUV.y : dUV.x) : -(isHoriz ? dUV.y : dUV.x);
-                float lEdge = 0.5 * ((steepPos ? lPos : lNeg) + lM);
+                float mEdge = 0.5 * ((steepPos ? mPos : mNeg) + mM);
                 float gradScaled = 0.25 * max(gradPos, gradNeg);
 
                 vec2 edgeUV = cUV + (isHoriz ? vec2(0.0, stepLen * 0.5) : vec2(stepLen * 0.5, 0.0));
                 vec2 tangStep = isHoriz ? vec2(dUV.x, 0.0) : vec2(0.0, dUV.y);
 
+                // 8-step FXAA 3.11 Quality-29 search (~25 px each way = 50 px span) for
+                // smooth shallow-angle VR geometry (railings, mirror frames, walls).
                 vec2 uvP = edgeUV + tangStep;
                 vec2 uvN = edgeUV - tangStep;
-                float lEndP = 0.0;
-                float lEndN = 0.0;
+                float mEndP = 0.0;
+                float mEndN = 0.0;
                 bool doneP = false;
                 bool doneN = false;
-                const float STEP_MUL[4] = float[4](1.0, 1.5, 2.0, 4.0);
-                for (int i = 0; i < 4; ++i) {
+                const float STEP_MUL[8] = float[8](1.0, 1.0, 1.5, 2.0, 2.0, 4.0, 4.0, 8.0);
+                for (int i = 0; i < 8; ++i) {
                     if (!doneP) {
-                        lEndP = Luma(textureLod(in_img, EyeToTextureUV(clamp(uvP, lo, hi), isRightEye), 0.).rgb) - lEdge;
-                        doneP = abs(lEndP) >= gradScaled;
+                        mEndP = dot(textureLod(in_img, EyeToTextureUV(clamp(uvP, lo, hi), isRightEye), 0.).rgb, metricW) - mEdge;
+                        doneP = abs(mEndP) >= gradScaled;
                     }
                     if (!doneN) {
-                        lEndN = Luma(textureLod(in_img, EyeToTextureUV(clamp(uvN, lo, hi), isRightEye), 0.).rgb) - lEdge;
-                        doneN = abs(lEndN) >= gradScaled;
+                        mEndN = dot(textureLod(in_img, EyeToTextureUV(clamp(uvN, lo, hi), isRightEye), 0.).rgb, metricW) - mEdge;
+                        doneN = abs(mEndN) >= gradScaled;
                     }
                     if (doneP && doneN) {
                         break;
@@ -301,11 +334,11 @@ void main()
                 bool closerP = distP < distN;
                 float distNearest = min(distP, distN);
                 float span = max(distP + distN, 1e-6);
-                bool goodSpan = ((closerP ? lEndP : lEndN) < 0.0) != (lM < lEdge);
+                bool goodSpan = ((closerP ? mEndP : mEndN) < 0.0) != (mM < mEdge);
                 float edgeBlend = goodSpan ? max(0.5 - distNearest / span, 0.0) : 0.0;
 
-                float lAvg = (2.0 * (lN + lS + lE + lW) + (lNW + lNE + lSW + lSE)) * (1.0 / 12.0);
-                float subpix = clamp(abs(lAvg - lM) / lRange, 0.0, 1.0);
+                float mAvg = (2.0 * (mN + mS + mE + mW) + (mNW + mNE + mSW + mSE)) * (1.0 / 12.0);
+                float subpix = clamp(abs(mAvg - mM) / max(mRange, 1e-5), 0.0, 1.0);
                 subpix = (-2.0 * subpix + 3.0) * subpix * subpix;
                 subpix = subpix * subpix * 0.5;
 
@@ -321,8 +354,17 @@ void main()
         }
 
         if (sharpEff > 1e-4) {
+            // FidelityFX CAS-style local min/max clamped sharpening: keeps textures & text
+            // crisp while guaranteeing zero ringing or re-jagging on antialiased edges.
             vec3 nbSum = nw + n + ne + e + se + s + sw + w;
-            pixel += (pixel - nbSum * 0.125) * sharpEff * (1.0 - aaApplied);
+            vec3 crossMin = min(pixel, min(min(n, s), min(e, w)));
+            vec3 crossMax = max(pixel, max(max(n, s), max(e, w)));
+            vec3 fullMin = min(crossMin, min(min(nw, ne), min(sw, se)));
+            vec3 fullMax = max(crossMax, max(max(nw, ne), max(sw, se)));
+            vec3 softMin = 0.5 * (crossMin + fullMin);
+            vec3 softMax = 0.5 * (crossMax + fullMax);
+            vec3 sharpened = pixel + (pixel - nbSum * 0.125) * sharpEff * (1.0 - aaApplied * 0.75);
+            pixel = clamp(sharpened, softMin, softMax);
         }
     }
 

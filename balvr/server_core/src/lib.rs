@@ -9,6 +9,8 @@ mod input_mapping;
 mod logging_backend;
 mod notifications;
 mod overlay_bridge;
+#[cfg(target_os = "linux")]
+mod rt_priority_linux;
 mod sockets;
 mod statistics;
 mod tracking;
@@ -1090,6 +1092,8 @@ impl ServerCoreContext {
             let connection_context = Arc::clone(&connection_context);
             async move { balvr_common::show_err(web_server::web_server(connection_context).await) }
         });
+        #[cfg(target_os = "linux")]
+        webserver_runtime.spawn(rt_priority_linux::run_priority_booster());
 
         (
             Self {

@@ -1012,6 +1012,13 @@ mod imp {
         apply_locked(&mut state);
     }
 
+    pub fn active_game_pid() -> Option<u32> {
+        match MANAGER.lock().tracking {
+            TrackingState::Tracking { pid, .. } => Some(pid),
+            TrackingState::Idle => None,
+        }
+    }
+
     pub fn set_active_game_pid(pid: Option<u32>) {
         let pid = pid.filter(|&p| p != 0 && p != std::process::id());
         let mut state = MANAGER.lock();
@@ -1079,4 +1086,9 @@ pub fn set_active_game_pid(pid: Option<u32>) {
 
 pub fn clear_active_game_pid(pid: u32) {
     imp::clear_active_game_pid(pid);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn active_game_pid() -> Option<u32> {
+    imp::active_game_pid()
 }
