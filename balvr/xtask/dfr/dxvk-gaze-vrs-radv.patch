@@ -1237,10 +1237,10 @@ index 00000000..45b5b7e1
 +}
 diff --git a/src/dxvk/dxvk_gaze_vrs.cpp b/src/dxvk/dxvk_gaze_vrs.cpp
 new file mode 100644
-index 00000000..2803b8ab
+index 00000000..8a0ea347
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_vrs.cpp
-@@ -0,0 +1,780 @@
+@@ -0,0 +1,898 @@
 +#include <algorithm>
 +#include <cstdio>
 +#include <cstdlib>
@@ -1351,6 +1351,7 @@ index 00000000..2803b8ab
 +  DxvkGazeVrs::Slot::~Slot()
 +  {
 +    auto vk = device->vkd();
++    if (mirrorView) vk->vkDestroyImageView(vk->device(), mirrorView, nullptr);
 +    if (view) vk->vkDestroyImageView(vk->device(), view, nullptr);
 +    if (image) vk->vkDestroyImage(vk->device(), image, nullptr);
 +    if (imageMem) vk->vkFreeMemory(vk->device(), imageMem, nullptr);
@@ -1433,6 +1434,11 @@ index 00000000..2803b8ab
 +
 +      if (vk->vkCreateImageView(vk->device(), &viewInfo, nullptr, &slot->view))
 +        return false;
++
++      // Layer 1 view (0 extra VRAM): holds gaze-foveated VRS map for single-eye mirror RTs in SBS mode.
++      viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 1u, 1u};
++      if (vk->vkCreateImageView(vk->device(), &viewInfo, nullptr, &slot->mirrorView))
++        return false;
 +    }
 +
 +    // Allocate the single pre-baked radial VRS template atlas + one-time staging buffer.
@@ -1514,6 +1520,11 @@ index 00000000..2803b8ab
 +    bool newAniso = m_tuneAniso;
 +    bool newAllFmt = m_tuneAllFmt;
 +    bool newProfile = m_tuneProfile;
++    bool newMirrorVrs = m_tuneMirrorVrs;
++    bool newMirrorFlipX = m_tuneMirrorFlipX;
++    bool newMirrorFlipY = m_tuneMirrorFlipY;
++    bool newMirrorDot = m_tuneMirrorDot;
++    uint32_t newMirrorMin = m_tuneMirrorMin;
 +    int32_t newDeadband = m_tuneDeadband;
 +    float newFull = m_fullArea;
 +    float newMid = m_midArea;
@@ -1529,6 +1540,11 @@ index 00000000..2803b8ab
 +        else if (k == "aniso") newAniso = val != 0.0f;
 +        else if (k == "all_fmt") newAllFmt = val != 0.0f;
 +        else if (k == "profile") newProfile = val != 0.0f;
++        else if (k == "mirror_vrs") newMirrorVrs = val != 0.0f;
++        else if (k == "mirror_flip_x") newMirrorFlipX = val != 0.0f;
++        else if (k == "mirror_flip_y") newMirrorFlipY = val != 0.0f;
++        else if (k == "mirror_dot") newMirrorDot = val != 0.0f;
++        else if (k == "mirror_min") newMirrorMin = uint32_t(std::max(512.0f, val));
 +        else if (k == "deadband") newDeadband = std::max(0, int32_t(val));
 +        else if (k == "full_area") newFull = val;
 +        else if (k == "mid_area") newMid = val;
@@ -1542,13 +1558,22 @@ index 00000000..2803b8ab
 +      m_midArea = newMid;
 +      m_tuneAniso = newAniso;
 +      m_tuneGen++;
-+      // Force active slot refresh on next pass
++      for (auto &s : m_slots)
++        s->flags = ~0u;
++    }
++    if (newMirrorFlipX != m_tuneMirrorFlipX || newMirrorFlipY != m_tuneMirrorFlipY)
++    {
++      m_tuneMirrorFlipX = newMirrorFlipX;
++      m_tuneMirrorFlipY = newMirrorFlipY;
 +      for (auto &s : m_slots)
 +        s->flags = ~0u;
 +    }
 +    m_tuneEnabled = newEnabled;
 +    m_tuneAllFmt = newAllFmt;
 +    m_tuneProfile = newProfile;
++    m_tuneMirrorVrs = newMirrorVrs;
++    m_tuneMirrorDot = newMirrorDot;
++    m_tuneMirrorMin = newMirrorMin;
 +    m_tuneDeadband = newDeadband;
 +  }
 +
@@ -1598,9 +1623,30 @@ index 00000000..2803b8ab
 +    if (candidate && !m_tuneAllFmt && m_onlyFormat && uint32_t(colorFormat) != m_onlyFormat)
 +      candidate = false;
 +
++    // Gaze-foveated VRS on VRChat mirror RTs (single-eye HDR R16G16B16A16_SFLOAT >= 1536x1536).
++    // Uses layer 1 of the active VRS slot (0 extra VRAM, 0 extra barriers).
++    bool mirrorCandidate = false;
++    if (!candidate && m_ok && m_tuneEnabled && m_tuneMirrorVrs
++        && colorFormat == VK_FORMAT_R16G16B16A16_SFLOAT && samples == VK_SAMPLE_COUNT_1_BIT
++        && layers == 1u && extent.width >= m_tuneMirrorMin && extent.height >= m_tuneMirrorMin)
++    {
++      const uint32_t mTilesX = (extent.width + m_texel.width - 1u) / m_texel.width;
++      const uint32_t mTilesY = (extent.height + m_texel.height - 1u) / m_texel.height;
++      if (mTilesX <= m_maxTiles.width && mTilesY <= m_maxTiles.height)
++      {
++        mirrorCandidate = true;
++        if (m_observedMirrorExtent.width != extent.width || m_observedMirrorExtent.height != extent.height)
++        {
++          m_observedMirrorExtent = extent;
++          for (auto &s : m_slots)
++            s->flags = ~0u;
++        }
++      }
++    }
++
 +    if (m_tuneProfile)
 +    {
-+      m_profShapes[{extent.width, extent.height, layers, uint32_t(colorFormat), uint32_t(samples), candidate ? 1u : 0u}]++;
++      m_profShapes[{extent.width, extent.height, layers, uint32_t(colorFormat), uint32_t(samples), (candidate || mirrorCandidate) ? 1u : 0u}]++;
 +      auto now = std::chrono::steady_clock::now();
 +      if (now >= m_nextProfFlush)
 +      {
@@ -1608,9 +1654,9 @@ index 00000000..2803b8ab
 +        {
 +          if (FILE *pf = std::fopen("Z:\\dev\\shm\\vrchat_dfr_passes.txt", "wb"))
 +          {
-+            std::fprintf(pf, "enabled=%d full=%.1f mid=%.1f aniso=%d all_fmt=%d deadband=%d atlas_copies=%u\n",
++            std::fprintf(pf, "enabled=%d full=%.1f mid=%.1f aniso=%d all_fmt=%d mirror_vrs=%d deadband=%d atlas_copies=%u\n",
 +                         int(m_tuneEnabled), m_fullArea, m_midArea, int(m_tuneAniso), int(m_tuneAllFmt),
-+                         m_tuneDeadband, m_atlasCopies);
++                         int(m_tuneMirrorVrs), m_tuneDeadband, m_atlasCopies);
 +            for (const auto &e : m_profShapes)
 +            {
 +              std::fprintf(pf, "%ux%u layers=%u fmt=%u samples=%u vrs=%u count=%u\n",
@@ -1623,6 +1669,46 @@ index 00000000..2803b8ab
 +        m_atlasCopies = 0u;
 +        m_nextProfFlush = now + std::chrono::seconds(2);
 +      }
++    }
++
++    if (mirrorCandidate)
++    {
++      if (!m_gazeValid || m_buffers.active < 0)
++        return false;
++      auto &front = m_slots[m_buffers.active];
++      if (!front->hasMirror
++          || front->mirrorExtent.width != extent.width
++          || front->mirrorExtent.height != extent.height)
++        return false;
++
++      if (m_lastTrackedCmdId != cmdId || m_lastTrackedSlot != m_buffers.active)
++      {
++        cmd->track(front);
++        cmd->queueSignal(front->completion, m_buffers.read());
++        m_lastTrackedCmdId = cmdId;
++        m_lastTrackedSlot = m_buffers.active;
++      }
++
++      if (m_tuneMirrorDot)
++      {
++        g_gazeDot.passActive = true;
++        g_gazeDot.width = int32_t(extent.width);
++        g_gazeDot.height = int32_t(extent.height);
++        g_gazeDot.radius = m_dotRadius;
++        g_gazeDot.count = 1;
++        auto &d = g_gazeDot.dots[0];
++        d.x = front->mirrorDotCenter[0];
++        d.y = front->mirrorDotCenter[1];
++        d.r = m_dotRadius;
++        d.rgb[0] = 1.0f;
++        d.rgb[1] = 0.0f;
++        d.rgb[2] = 1.0f;
++      }
++
++      info.imageView = front->mirrorView;
++      info.imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
++      info.shadingRateAttachmentTexelSize = m_texel;
++      return true;
 +    }
 +
 +    if (m_debug)
@@ -1915,7 +2001,8 @@ index 00000000..2803b8ab
 +        dep.pImageMemoryBarriers = &imgBarrier;
 +        cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &dep);
 +
-+        std::array<VkImageCopy2, 2> regions = {};
++        std::array<VkImageCopy2, 3> regions = {};
++        uint32_t regionCount = 2u;
 +        for (uint32_t e = 0u; e < 2u; e++)
 +        {
 +          const int32_t gx = std::clamp(int32_t(resolved.fx[e] * float(eyeTilesX)), 0, int32_t(eyeTilesX));
@@ -1930,12 +2017,43 @@ index 00000000..2803b8ab
 +          regions[e].extent = {copyW, tilesY, 1u};
 +        }
 +
++        // In SBS mode, layer 1 is unused — populate it with the gaze-foveated crop for VRChat mirror RTs.
++        slot->hasMirror = false;
++        if (sbs && m_tuneMirrorVrs && m_observedMirrorExtent.width > 0u && m_observedMirrorExtent.height > 0u)
++        {
++          const uint32_t mTilesX = (m_observedMirrorExtent.width + m_texel.width - 1u) / m_texel.width;
++          const uint32_t mTilesY = (m_observedMirrorExtent.height + m_texel.height - 1u) / m_texel.height;
++          if (mTilesX <= eyeTilesX && mTilesY <= tilesY)
++          {
++            float mfx = 0.5f * (resolved.fx[0] + resolved.fx[1]);
++            float mfy = 0.5f * (resolved.fy[0] + resolved.fy[1]);
++            if (m_tuneMirrorFlipX) mfx = 1.0f - mfx;
++            if (m_tuneMirrorFlipY) mfy = 1.0f - mfy;
++            const int32_t mgx = std::clamp(int32_t(mfx * float(mTilesX)), 0, int32_t(mTilesX));
++            const int32_t mgy = std::clamp(int32_t(mfy * float(mTilesY)), 0, int32_t(mTilesY));
++
++            regions[2].sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
++            regions[2].srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
++            regions[2].srcOffset = {int32_t(eyeTilesX) - mgx, int32_t(tilesY) - mgy, 0};
++            regions[2].dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 1u};
++            regions[2].dstOffset = {0, 0, 0};
++            regions[2].extent = {mTilesX, mTilesY, 1u};
++            regionCount = 3u;
++
++            slot->hasMirror = true;
++            slot->mirrorExtent = m_observedMirrorExtent;
++            slot->mirrorDotCenter = {
++                int32_t(mfx * float(m_observedMirrorExtent.width)),
++                int32_t(mfy * float(m_observedMirrorExtent.height))};
++          }
++        }
++
 +        VkCopyImageInfo2 copyInfo = {VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2};
 +        copyInfo.srcImage = m_atlas->image;
 +        copyInfo.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 +        copyInfo.dstImage = slot->image;
 +        copyInfo.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-+        copyInfo.regionCount = 2u;
++        copyInfo.regionCount = regionCount;
 +        copyInfo.pRegions = regions.data();
 +        cmd->cmdCopyImage(DxvkCmdBuffer::ExecBuffer, &copyInfo);
 +
@@ -2023,10 +2141,10 @@ index 00000000..2803b8ab
 +}
 diff --git a/src/dxvk/dxvk_gaze_vrs.h b/src/dxvk/dxvk_gaze_vrs.h
 new file mode 100644
-index 00000000..af85cba8
+index 00000000..95818cd9
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_vrs.h
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,146 @@
 +#pragma once
 +
 +#include "dxvk_gaze_buffer.h"
@@ -2078,14 +2196,18 @@ index 00000000..af85cba8
 +      DxvkDevice *device;
 +      VkImage image = VK_NULL_HANDLE;
 +      VkImageView view = VK_NULL_HANDLE;
++      VkImageView mirrorView = VK_NULL_HANDLE;
 +      VkDeviceMemory imageMem = VK_NULL_HANDLE;
 +      Rc<sync::Fence> completion = new sync::Fence();
 +      bool layoutInit = false;
++      bool hasMirror = false;
++      VkExtent2D mirrorExtent = {0u, 0u};
 +      std::array<uint32_t, 5> shape = {};
 +      uint32_t flags = ~0u;
 +      uint32_t coarse = ~0u;
 +      std::array<int32_t, 4> center = {-1, -1, -1, -1};
 +      std::array<int32_t, 4> dotCenter = {};
++      std::array<int32_t, 2> mirrorDotCenter = {};
 +    };
 +
 +    // Pre-baked 2x-sized single-eye radial VRS template in VRAM. Built once per
@@ -2123,6 +2245,12 @@ index 00000000..af85cba8
 +    bool m_tuneAllFmt = false;
 +    bool m_tuneProfile = false;
 +    bool m_tuneFileActive = false;
++    bool m_tuneMirrorVrs = true;
++    bool m_tuneMirrorFlipX = false;
++    bool m_tuneMirrorFlipY = false;
++    bool m_tuneMirrorDot = false;
++    uint32_t m_tuneMirrorMin = 1536u;
++    VkExtent2D m_observedMirrorExtent = {0u, 0u};
 +    int32_t m_tuneDeadband = 48;
 +    uint32_t m_tuneGen = 0u;
 +    std::array<float, 2> m_ffrCenter = {0.0f, 0.0f};
