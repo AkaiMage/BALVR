@@ -1237,10 +1237,10 @@ index 00000000..45b5b7e1
 +}
 diff --git a/src/dxvk/dxvk_gaze_vrs.cpp b/src/dxvk/dxvk_gaze_vrs.cpp
 new file mode 100644
-index 00000000..8a0ea347
+index 00000000..e3f25c20
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_vrs.cpp
-@@ -0,0 +1,898 @@
+@@ -0,0 +1,1139 @@
 +#include <algorithm>
 +#include <cstdio>
 +#include <cstdlib>
@@ -1255,6 +1255,9 @@ index 00000000..8a0ea347
 +#include "../util/log/log.h"
 +#include "../util/util_env.h"
 +#include "../util/util_string.h"
++#ifdef _WIN32
++#include "../util/util_win32_compat.h"
++#endif
 +
 +namespace dxvk
 +{
@@ -1302,6 +1305,7 @@ index 00000000..8a0ea347
 +    m_minSize = uint32_t(getEnvFloat("DXVK_GAZE_MINSIZE", float(m_minSize)));
 +    m_debug = env::getEnvVar("DXVK_GAZE_DEBUG") == "1";
 +    m_dot = env::getEnvVar("DXVK_GAZE_DOT") == "1";
++    m_occludeFlipY = env::getEnvVar("DXVK_GAZE_FLIP_Y") == "1";
 +    m_dotRadius = int32_t(getEnvFloat("DXVK_GAZE_DOT_RADIUS", float(m_dotRadius)));
 +
 +    m_onlySamples = uint32_t(getEnvFloat("DXVK_GAZE_SAMPLES", 0.0f));
@@ -1345,7 +1349,98 @@ index 00000000..8a0ea347
 +
 +  DxvkGazeVrs::~DxvkGazeVrs()
 +  {
++    closeOccludeShm();
 +    m_gazeSource.reset();
++  }
++
++  void DxvkGazeVrs::openOccludeShm()
++  {
++#ifdef _WIN32
++    auto now = std::chrono::steady_clock::now();
++    if (now < m_nextOccOpen)
++      return;
++    m_nextOccOpen = now + std::chrono::seconds(2);
++
++    HANDLE file = CreateFileA("Z:\\dev\\shm\\vrchat_dfr_occlude", GENERIC_READ,
++                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (file == INVALID_HANDLE_VALUE)
++      return;
++    if (GetFileSize(file, nullptr) < 72u * sizeof(uint32_t))
++    {
++      CloseHandle(file);
++      return;
++    }
++    HANDLE map = CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
++    if (!map)
++    {
++      CloseHandle(file);
++      return;
++    }
++    void *view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 72u * sizeof(uint32_t));
++    if (!view)
++    {
++      CloseHandle(map);
++      CloseHandle(file);
++      return;
++    }
++    m_occFile = file;
++    m_occMap = map;
++    m_occWords = static_cast<const uint32_t *>(view);
++#endif
++  }
++
++  void DxvkGazeVrs::closeOccludeShm()
++  {
++#ifdef _WIN32
++    if (m_occWords) UnmapViewOfFile(const_cast<uint32_t *>(m_occWords));
++    if (m_occMap) CloseHandle(HANDLE(m_occMap));
++    if (m_occFile) CloseHandle(HANDLE(m_occFile));
++#endif
++    m_occWords = nullptr;
++    m_occMap = nullptr;
++    m_occFile = nullptr;
++  }
++
++  DxvkGazeVrs::OccludeSnapshot DxvkGazeVrs::readOccludeShm()
++  {
++    OccludeSnapshot out;
++    if (!m_occWords)
++      openOccludeShm();
++    if (!m_occWords)
++      return out;
++
++    constexpr uint32_t kOccMagic = 0x3143434Fu; // "OCC1"
++    for (uint32_t attempt = 0u; attempt < 4u; attempt++)
++    {
++      uint32_t seq0 = __atomic_load_n(&m_occWords[2], __ATOMIC_SEQ_CST);
++      if (seq0 & 1u)
++        continue;
++      uint32_t magic = __atomic_load_n(&m_occWords[0], __ATOMIC_SEQ_CST);
++      uint32_t ver = __atomic_load_n(&m_occWords[1], __ATOMIC_SEQ_CST);
++      uint32_t cntL = __atomic_load_n(&m_occWords[3], __ATOMIC_SEQ_CST);
++      uint32_t cntR = __atomic_load_n(&m_occWords[4], __ATOMIC_SEQ_CST);
++      if (magic != kOccMagic || ver != 1u || cntL > 8u || cntR > 8u)
++        return OccludeSnapshot{};
++      out.count = {cntL, cntR};
++      for (uint32_t e = 0u; e < 2u; e++)
++      {
++        const uint32_t base = 8u + e * 32u;
++        for (uint32_t i = 0u; i < out.count[e]; i++)
++        {
++          for (uint32_t c = 0u; c < 4u; c++)
++          {
++            uint32_t bits = __atomic_load_n(&m_occWords[base + i * 4u + c], __ATOMIC_SEQ_CST);
++            float f = 0.0f;
++            std::memcpy(&f, &bits, sizeof(float));
++            out.rects[e][i][c] = std::isfinite(f) ? std::clamp(f, 0.0f, 1.0f) : 0.0f;
++          }
++        }
++      }
++      if (seq0 == __atomic_load_n(&m_occWords[2], __ATOMIC_SEQ_CST))
++        return out;
++    }
++    return OccludeSnapshot{};
 +  }
 +
 +  DxvkGazeVrs::Slot::~Slot()
@@ -1361,6 +1456,8 @@ index 00000000..8a0ea347
 +  {
 +    auto vk = device->vkd();
 +    if (stagingMapped && stagingMem) vk->vkUnmapMemory(vk->device(), stagingMem);
++    if (solidImage) vk->vkDestroyImage(vk->device(), solidImage, nullptr);
++    if (solidMem) vk->vkFreeMemory(vk->device(), solidMem, nullptr);
 +    if (image) vk->vkDestroyImage(vk->device(), image, nullptr);
 +    if (stagingBuf) vk->vkDestroyBuffer(vk->device(), stagingBuf, nullptr);
 +    if (imageMem) vk->vkFreeMemory(vk->device(), imageMem, nullptr);
@@ -1474,8 +1571,22 @@ index 00000000..8a0ea347
 +          || vk->vkBindImageMemory(vk->device(), m_atlas->image, m_atlas->imageMem, 0))
 +        return false;
 +
++      // 512x512 solid-coarse VRAM image (256 KB) for stamping 2x2 VRS behind opaque VR panels.
++      imageInfo.extent = {512u, 512u, 1u};
++      if (vk->vkCreateImage(vk->device(), &imageInfo, nullptr, &m_atlas->solidImage))
++        return false;
++      vk->vkGetImageMemoryRequirements(vk->device(), m_atlas->solidImage, &req);
++      type = findType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++      if (type < 0)
++        return false;
++      allocInfo.allocationSize = req.size;
++      allocInfo.memoryTypeIndex = uint32_t(type);
++      if (vk->vkAllocateMemory(vk->device(), &allocInfo, nullptr, &m_atlas->solidMem)
++          || vk->vkBindImageMemory(vk->device(), m_atlas->solidImage, m_atlas->solidMem, 0))
++        return false;
++
 +      VkBufferCreateInfo bufferInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-+      bufferInfo.size = VkDeviceSize(m_atlasMax.width) * m_atlasMax.height;
++      bufferInfo.size = VkDeviceSize(m_atlasMax.width) * m_atlasMax.height + 512u * 512u;
 +      bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 +      bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 +
@@ -1960,17 +2071,104 @@ index 00000000..8a0ea347
 +        cmd->track(m_atlas);
 +      }
 +
++      if (!m_atlas->solidInit || m_atlas->solidRate != coarse)
++      {
++        const VkDeviceSize solidOff = VkDeviceSize(m_atlasMax.width) * m_atlasMax.height;
++        std::memset(static_cast<uint8_t *>(m_atlas->stagingMapped) + solidOff, int(coarse), 512u * 512u);
++
++        VkImageSubresourceRange solidRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
++        VkImageMemoryBarrier2 toDst = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
++        toDst.srcStageMask = m_atlas->solidInit ? VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT : VK_PIPELINE_STAGE_2_NONE;
++        toDst.srcAccessMask = m_atlas->solidInit ? VK_ACCESS_2_TRANSFER_READ_BIT : VK_ACCESS_2_NONE;
++        toDst.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++        toDst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++        toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++        toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        toDst.srcQueueFamilyIndex = toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        toDst.image = m_atlas->solidImage;
++        toDst.subresourceRange = solidRange;
++        VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++        dep.imageMemoryBarrierCount = 1u;
++        dep.pImageMemoryBarriers = &toDst;
++        cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &dep);
++
++        VkBufferImageCopy2 copyRegion = {VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
++        copyRegion.bufferOffset = solidOff;
++        copyRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
++        copyRegion.imageExtent = {512u, 512u, 1u};
++        VkCopyBufferToImageInfo2 copyInfo = {VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
++        copyInfo.srcBuffer = m_atlas->stagingBuf;
++        copyInfo.dstImage = m_atlas->solidImage;
++        copyInfo.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        copyInfo.regionCount = 1u;
++        copyInfo.pRegions = &copyRegion;
++        cmd->cmdCopyBufferToImage(DxvkCmdBuffer::ExecBuffer, &copyInfo);
++
++        VkImageMemoryBarrier2 toSrc = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
++        toSrc.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++        toSrc.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++        toSrc.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++        toSrc.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
++        toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        toSrc.srcQueueFamilyIndex = toSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        toSrc.image = m_atlas->solidImage;
++        toSrc.subresourceRange = solidRange;
++        dep.pImageMemoryBarriers = &toSrc;
++        cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &dep);
++
++        m_atlas->solidInit = true;
++        m_atlas->solidRate = coarse;
++        cmd->track(m_atlas);
++      }
++
++      const OccludeSnapshot occlude = readOccludeShm();
++      std::array<std::array<std::array<int32_t, 4>, 8>, 2> occludePx = {};
++      for (uint32_t e = 0u; e < 2u; e++)
++      {
++        for (uint32_t i = 0u; i < occlude.count[e]; i++)
++        {
++          float u0 = occlude.rects[e][i][0];
++          float v0 = occlude.rects[e][i][1];
++          float u1 = occlude.rects[e][i][2];
++          float v1 = occlude.rects[e][i][3];
++          if (m_occludeFlipY)
++          {
++            float nv0 = 1.0f - v1;
++            float nv1 = 1.0f - v0;
++            v0 = nv0;
++            v1 = nv1;
++          }
++          occludePx[e][i] = {
++              int32_t(u0 * eyeW), int32_t(v0 * float(extent.height)),
++              int32_t(u1 * eyeW), int32_t(v1 * float(extent.height))};
++        }
++      }
++
 +      const int32_t back = m_buffers.writable(completed);
 +      // Hysteresis deadband: avoids per-frame vkCmdCopyImage2 graphics<->compute
-+      // pipeline flushes on RADV from eye-tracker jitter.
++      // pipeline flushes on RADV from eye-tracker or panel-head-motion jitter.
 +      const int32_t deadbandPx = m_tuneDeadband;
 +      auto matches = [&](const Rc<Slot> &slot) {
 +        if (slot->shape != resolved.shape || slot->flags != resolved.flags || slot->coarse != resolved.coarse)
++          return false;
++        if (slot->occludeCount != occlude.count)
 +          return false;
 +        for (uint32_t i = 0u; i < 4u; i++)
 +        {
 +          if (std::abs(resolved.dotCenter[i] - slot->dotCenter[i]) >= deadbandPx)
 +            return false;
++        }
++        for (uint32_t e = 0u; e < 2u; e++)
++        {
++          for (uint32_t i = 0u; i < occlude.count[e]; i++)
++          {
++            for (uint32_t c = 0u; c < 4u; c++)
++            {
++              if (std::abs(occludePx[e][i][c] - slot->occludePx[e][i][c]) >= deadbandPx)
++                return false;
++            }
++          }
 +        }
 +        return true;
 +      };
@@ -2057,12 +2255,55 @@ index 00000000..8a0ea347
 +        copyInfo.pRegions = regions.data();
 +        cmd->cmdCopyImage(DxvkCmdBuffer::ExecBuffer, &copyInfo);
 +
++        // Stamp 2x2 coarse VRS over opaque VR desktop panel interiors (same transfer pass, 0 extra barriers).
++        if (m_atlas->solidInit && (occlude.count[0] > 0u || occlude.count[1] > 0u))
++        {
++          std::array<VkImageCopy2, 16> occRegions = {};
++          uint32_t occRegionCount = 0u;
++          for (uint32_t e = 0u; e < 2u; e++)
++          {
++            const uint32_t eyeBaseX = (sbs && e == 1u) ? eyeTilesX : 0u;
++            const uint32_t copyW = (sbs && e == 1u) ? (tilesX - eyeTilesX) : eyeTilesX;
++            for (uint32_t i = 0u; i < occlude.count[e] && occRegionCount < 16u; i++)
++            {
++              const int32_t tx0 = std::clamp(occludePx[e][i][0] / int32_t(m_texel.width), 0, int32_t(copyW));
++              const int32_t ty0 = std::clamp(occludePx[e][i][1] / int32_t(m_texel.height), 0, int32_t(tilesY));
++              const int32_t tx1 = std::clamp(occludePx[e][i][2] / int32_t(m_texel.width), 0, int32_t(copyW));
++              const int32_t ty1 = std::clamp(occludePx[e][i][3] / int32_t(m_texel.height), 0, int32_t(tilesY));
++              const uint32_t rw = tx1 > tx0 ? std::min<uint32_t>(uint32_t(tx1 - tx0), 512u) : 0u;
++              const uint32_t rh = ty1 > ty0 ? std::min<uint32_t>(uint32_t(ty1 - ty0), 512u) : 0u;
++              if (rw == 0u || rh == 0u)
++                continue;
++              auto &r = occRegions[occRegionCount++];
++              r.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
++              r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
++              r.srcOffset = {0, 0, 0};
++              r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, sbs ? 0u : e, 1u};
++              r.dstOffset = {int32_t(eyeBaseX) + tx0, ty0, 0};
++              r.extent = {rw, rh, 1u};
++            }
++          }
++          if (occRegionCount > 0u)
++          {
++            VkCopyImageInfo2 occCopy = {VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2};
++            occCopy.srcImage = m_atlas->solidImage;
++            occCopy.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++            occCopy.dstImage = slot->image;
++            occCopy.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++            occCopy.regionCount = occRegionCount;
++            occCopy.pRegions = occRegions.data();
++            cmd->cmdCopyImage(DxvkCmdBuffer::ExecBuffer, &occCopy);
++          }
++        }
++
 +        slot->layoutInit = true;
 +        slot->shape = shape;
 +        slot->flags = resolved.flags;
 +        slot->coarse = resolved.coarse;
 +        slot->center = resolved.center;
 +        slot->dotCenter = resolved.dotCenter;
++        slot->occludeCount = occlude.count;
++        slot->occludePx = occludePx;
 +        cmd->track(m_atlas);
 +        cmd->track(slot);
 +        cmd->queueSignal(slot->completion, m_buffers.upload(back));
@@ -2141,10 +2382,10 @@ index 00000000..8a0ea347
 +}
 diff --git a/src/dxvk/dxvk_gaze_vrs.h b/src/dxvk/dxvk_gaze_vrs.h
 new file mode 100644
-index 00000000..95818cd9
+index 00000000..f56059bb
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_vrs.h
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,165 @@
 +#pragma once
 +
 +#include "dxvk_gaze_buffer.h"
@@ -2208,10 +2449,12 @@ index 00000000..95818cd9
 +      std::array<int32_t, 4> center = {-1, -1, -1, -1};
 +      std::array<int32_t, 4> dotCenter = {};
 +      std::array<int32_t, 2> mirrorDotCenter = {};
++      std::array<uint32_t, 2> occludeCount = {0u, 0u};
++      std::array<std::array<std::array<int32_t, 4>, 8>, 2> occludePx = {};
 +    };
 +
-+    // Pre-baked 2x-sized single-eye radial VRS template in VRAM. Built once per
-+    // render-target shape/coarse rate; gaze updates are pure VRAM-to-VRAM copies.
++    // Pre-baked 2x-sized single-eye radial VRS template in VRAM, plus a 512x512 solid
++    // coarse image for stamping 2x2 VRS over opaque VR desktop panels.
 +    struct Atlas : public RcObject
 +    {
 +      explicit Atlas(DxvkDevice *device) : device(device) { }
@@ -2219,6 +2462,10 @@ index 00000000..95818cd9
 +      DxvkDevice *device;
 +      VkImage image = VK_NULL_HANDLE;
 +      VkDeviceMemory imageMem = VK_NULL_HANDLE;
++      VkImage solidImage = VK_NULL_HANDLE;
++      VkDeviceMemory solidMem = VK_NULL_HANDLE;
++      bool solidInit = false;
++      uint32_t solidRate = ~0u;
 +      VkBuffer stagingBuf = VK_NULL_HANDLE;
 +      VkDeviceMemory stagingMem = VK_NULL_HANDLE;
 +      void *stagingMapped = nullptr;
@@ -2255,6 +2502,19 @@ index 00000000..95818cd9
 +    uint32_t m_tuneGen = 0u;
 +    std::array<float, 2> m_ffrCenter = {0.0f, 0.0f};
 +    std::array<float, 2> m_ffrEdge = {1.0f, 1.0f};
++    bool m_occludeFlipY = false;
++    void *m_occFile = nullptr;
++    void *m_occMap = nullptr;
++    const uint32_t *m_occWords = nullptr;
++    std::chrono::steady_clock::time_point m_nextOccOpen = {};
++    struct OccludeSnapshot
++    {
++      std::array<uint32_t, 2> count = {0u, 0u};
++      std::array<std::array<std::array<float, 4>, 8>, 2> rects = {};
++    };
++    void openOccludeShm();
++    void closeOccludeShm();
++    OccludeSnapshot readOccludeShm();
 +    uint64_t m_lastTuneCmdId = 0u;
 +    uint32_t m_atlasCopies = 0u;
 +    std::map<std::array<uint32_t, 6>, uint32_t> m_profShapes;

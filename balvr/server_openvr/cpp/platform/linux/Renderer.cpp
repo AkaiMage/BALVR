@@ -1191,6 +1191,9 @@ void Renderer::renderInternal(
 
     prev = stageOut;
 
+    u32 dfrOccludeCount[2] = { 0, 0 };
+    float dfrOccludeRects[2][8][4] {};
+
     // Prune stale PC-composited overlay SHM textures whose handles are no longer active.
     // Safe here because render() waits on `fence` at the end of every frame.
     u32 const overlayCount = std::min<u32>(pcOverlayMask.count, 8u);
@@ -1592,6 +1595,8 @@ void Renderer::renderInternal(
                 OverlayPanelPush eyePush[2] {};
                 PanelBBox eyeBox[2] {};
                 bool eyeVisible[2] = { false, false };
+                float eyeInscribed[2][4] {};
+                bool eyeHasInscribed[2] = { false, false };
                 bool overlapsWave = false;
 
                 for (u32 e = 0; e < 2; ++e) {
@@ -1643,7 +1648,9 @@ void Renderer::renderInternal(
                     push.eyeHeight = eyeExtent.height;
 
                     // Compute tight 2D screen-space bounding box for this eye so we only dispatch
-                    // compute workgroups covering the panel (and skip off-screen panels entirely).
+                    // compute workgroups covering the panel (and skip off-screen panels entirely),
+                    // plus the strictly inscribed UV rectangle (guaranteed inside tilted/curved
+                    // quads) for DXVK DFR panel-occlusion VRS masking.
                     u32 minX = 0, minY = 0, maxX = eyeExtent.width, maxY = eyeExtent.height;
                     {
                         float const tanL = push.eyeTans[0];
@@ -1653,6 +1660,7 @@ void Renderer::renderInternal(
                         float const invW = 1.f / (tanR - tanL);
                         float const invH = 1.f / (tanD - tanU);
                         float fxMin = 1e9f, fyMin = 1e9f, fxMax = -1e9f, fyMax = -1e9f;
+                        float leftMaxU = 0.f, rightMinU = 1.f, topMaxV = 0.f, botMinV = 1.f;
                         bool behindEye = false;
 
                         float const halfW = quad.size[0] * 0.5f;
@@ -1690,9 +1698,25 @@ void Renderer::renderInternal(
                                 fxMax = std::max(fxMax, uEye * eyeExtent.width);
                                 fyMin = std::min(fyMin, vEye * eyeExtent.height);
                                 fyMax = std::max(fyMax, vEye * eyeExtent.height);
+                                if (iu == 0) {
+                                    leftMaxU = std::max(leftMaxU, uEye);
+                                }
+                                if (iu == uSteps) {
+                                    rightMinU = std::min(rightMinU, uEye);
+                                }
+                                if (iv > 0) {
+                                    topMaxV = std::max(topMaxV, vEye);
+                                } else {
+                                    botMinV = std::min(botMinV, vEye);
+                                }
                             }
                         }
                         if (!behindEye) {
+                            eyeInscribed[e][0] = leftMaxU;
+                            eyeInscribed[e][1] = topMaxV;
+                            eyeInscribed[e][2] = rightMinU;
+                            eyeInscribed[e][3] = botMinV;
+                            eyeHasInscribed[e] = (leftMaxU < rightMinU && topMaxV < botMinV);
                             if (fxMax <= 0.f || fyMax <= 0.f
                                 || fxMin >= static_cast<float>(eyeExtent.width)
                                 || fyMin >= static_cast<float>(eyeExtent.height)) {
@@ -1795,10 +1819,34 @@ void Renderer::renderInternal(
                     if (waveCount[e] < 8) {
                         waveBoxes[e][waveCount[e]++] = eyeBox[e];
                     }
+                    // Record strictly inscribed opaque panel interiors (inset by >=3.5% UV to
+                    // absorb the 48px VRS deadband + head rotation latency without ever bleeding
+                    // 2x2 shading outside the panel border).
+                    if (eyeHasInscribed[e] && quad.opacity >= 0.99f && dfrOccludeCount[e] < 8u) {
+                        float u0 = std::clamp(eyeInscribed[e][0], 0.f, 1.f);
+                        float v0 = std::clamp(eyeInscribed[e][1], 0.f, 1.f);
+                        float u1 = std::clamp(eyeInscribed[e][2], 0.f, 1.f);
+                        float v1 = std::clamp(eyeInscribed[e][3], 0.f, 1.f);
+                        float const padU = std::max(0.035f, (u1 - u0) * 0.08f);
+                        float const padV = std::max(0.035f, (v1 - v0) * 0.08f);
+                        u0 += padU;
+                        u1 -= padU;
+                        v0 += padV;
+                        v1 -= padV;
+                        if (u1 - u0 > 0.02f && v1 - v0 > 0.02f) {
+                            u32 const idx = dfrOccludeCount[e]++;
+                            dfrOccludeRects[e][idx][0] = u0;
+                            dfrOccludeRects[e][idx][1] = v0;
+                            dfrOccludeRects[e][idx][2] = u1;
+                            dfrOccludeRects[e][idx][3] = v1;
+                        }
+                    }
                 }
             }
         }
     }
+
+    publishDfrOccludeRects(dfrOccludeCount, dfrOccludeRects);
 
     PushConstants pushConstants {};
     memcpy(pushConstants.rotationQuat, warpParams.rotationQuat, sizeof(pushConstants.rotationQuat));
@@ -2049,6 +2097,8 @@ void Renderer::renderInternal(
 void Renderer::destroy(VkContext const& ctx) {
     // ctx.dev.destroy(renderFinishedSem);
 
+    closeDfrOccludeShm();
+
     for (auto& [handle, tex] : pcOverlayTextures) {
         tex.destroy(ctx);
     }
@@ -2102,6 +2152,94 @@ void Renderer::destroy(VkContext const& ctx) {
     for (auto& img : inputImages) {
         img.destroy(ctx);
     }
+}
+
+void Renderer::publishDfrOccludeRects(u32 const count[2], float const rects[2][8][4]) {
+    constexpr u32 kOccMagic = 0x3143434Fu; // "OCC1"
+    constexpr u32 kOccVersion = 1u;
+    constexpr usize kOccBytes = 72u * sizeof(u32);
+
+    bool const anyNow = (count[0] > 0 || count[1] > 0);
+    if (!anyNow && dfrOccludeWords == nullptr) {
+        return;
+    }
+
+    bool changed = (count[0] != lastDfrOccludeCount[0] || count[1] != lastDfrOccludeCount[1]);
+    for (u32 e = 0; !changed && e < 2; ++e) {
+        for (u32 i = 0; !changed && i < count[e]; ++i) {
+            for (u32 c = 0; c < 4; ++c) {
+                if (std::abs(rects[e][i][c] - lastDfrOccludeRects[e][i][c]) >= 0.005f) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!changed) {
+        return;
+    }
+
+    if (dfrOccludeWords == nullptr) {
+        int fd = ::open(
+            "/dev/shm/vrchat_dfr_occlude", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600
+        );
+        if (fd < 0) {
+            return;
+        }
+        if (::ftruncate(fd, static_cast<off_t>(kOccBytes)) != 0) {
+            ::close(fd);
+            return;
+        }
+        void* mapped = ::mmap(nullptr, kOccBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) {
+            ::close(fd);
+            return;
+        }
+        dfrOccludeFd = fd;
+        dfrOccludeWords = static_cast<u32*>(mapped);
+        __atomic_store_n(&dfrOccludeWords[2], 0u, __ATOMIC_SEQ_CST);
+    }
+
+    u32 const seq = (__atomic_load_n(&dfrOccludeWords[2], __ATOMIC_SEQ_CST) + 1u) | 1u;
+    __atomic_store_n(&dfrOccludeWords[2], seq, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&dfrOccludeWords[0], kOccMagic, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&dfrOccludeWords[1], kOccVersion, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&dfrOccludeWords[3], count[0], __ATOMIC_SEQ_CST);
+    __atomic_store_n(&dfrOccludeWords[4], count[1], __ATOMIC_SEQ_CST);
+    __atomic_store_n(&dfrOccludeWords[5], 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&dfrOccludeWords[6], 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&dfrOccludeWords[7], 0u, __ATOMIC_SEQ_CST);
+    for (u32 e = 0; e < 2; ++e) {
+        u32 const base = 8u + e * 32u;
+        for (u32 i = 0; i < count[e]; ++i) {
+            for (u32 c = 0; c < 4; ++c) {
+                u32 bits = 0u;
+                memcpy(&bits, &rects[e][i][c], sizeof(u32));
+                __atomic_store_n(&dfrOccludeWords[base + i * 4u + c], bits, __ATOMIC_SEQ_CST);
+                lastDfrOccludeRects[e][i][c] = rects[e][i][c];
+            }
+        }
+        lastDfrOccludeCount[e] = count[e];
+    }
+    __atomic_store_n(&dfrOccludeWords[2], seq + 1u, __ATOMIC_SEQ_CST);
+}
+
+void Renderer::closeDfrOccludeShm() {
+    if (dfrOccludeWords != nullptr) {
+        u32 const seq = (__atomic_load_n(&dfrOccludeWords[2], __ATOMIC_SEQ_CST) + 1u) | 1u;
+        __atomic_store_n(&dfrOccludeWords[2], seq, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&dfrOccludeWords[3], 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&dfrOccludeWords[4], 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&dfrOccludeWords[2], seq + 1u, __ATOMIC_SEQ_CST);
+        ::munmap(dfrOccludeWords, 72u * sizeof(u32));
+        dfrOccludeWords = nullptr;
+    }
+    if (dfrOccludeFd >= 0) {
+        ::close(dfrOccludeFd);
+        dfrOccludeFd = -1;
+    }
+    lastDfrOccludeCount[0] = 0;
+    lastDfrOccludeCount[1] = 0;
 }
 
 }

@@ -240,6 +240,15 @@ class Renderer {
     std::unordered_map<u64, PcOverlayTexture> pcOverlayTextures;
     std::vector<vk::ImageMemoryBarrier> scratchBarriers;
 
+    // Lock-free shared-memory publisher (/dev/shm/vrchat_dfr_occlude) for opaque desktop
+    // panel bounding boxes so DXVK DFR can stamp 2x2 VRS behind occluded areas.
+    int dfrOccludeFd = -1;
+    u32* dfrOccludeWords = nullptr;
+    u32 lastDfrOccludeCount[2] = { 0, 0 };
+    float lastDfrOccludeRects[2][8][4] {};
+    void publishDfrOccludeRects(u32 const count[2], float const rects[2][8][4]);
+    void closeDfrOccludeShm();
+
     // vk::Semaphore renderFinishedSem;
 
     void renderInternal(
