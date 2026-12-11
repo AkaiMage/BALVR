@@ -35,10 +35,9 @@ const BALVR_USER_SETTINGS_BLOCK: &str = concat!(
     "\n# Added automatically by BALVR Linux DFR (restored on exit)\n",
     "user_settings = {**{\n",
     "    \"DXVK_GAZE_VRS\": \"1\",\n",
-    "    \"DXVK_GAZE_FMT\": \"97\",\n",
     "    \"DXVK_GAZE_FLIP_Y\": \"1\",\n",
-    "    \"DXVK_GAZE_FULL_AREA\": \"25\",\n",
-    "    \"DXVK_GAZE_MID_AREA\": \"45\",\n",
+    "    \"DXVK_GAZE_FULL_AREA\": \"12\",\n",
+    "    \"DXVK_GAZE_MID_AREA\": \"24\",\n",
     "    \"DXVK_GAZE_COARSE\": \"auto\",\n",
     "}, **globals().get(\"user_settings\", {})}\n",
 );

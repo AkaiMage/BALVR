@@ -17,7 +17,7 @@ index 38891eb0..8365daa1 100644
              float                   depthBiasConstantFactor,
              float                   depthBiasClamp,
 diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
-index 66b2c539..ca9acfdc 100644
+index 66b2c539..35dd286f 100644
 --- a/src/dxvk/dxvk_context.cpp
 +++ b/src/dxvk/dxvk_context.cpp
 @@ -7,6 +7,7 @@
@@ -45,7 +45,7 @@ index 66b2c539..ca9acfdc 100644
 +
 +        const auto& gazeColor = framebufferInfo.getColorTarget(0u);
 +
-+        gazeVrsActive = m_gazeVrs->prepare(m_cmd.ptr(),
++        gazeVrsActive = m_gazeVrs->prepare(m_cmd.ptr(), m_trackingId,
 +          VkExtent2D { fbSize.width, fbSize.height }, fbSize.layers,
 +          gazeColor.view ? gazeColor.view->info().format : VK_FORMAT_UNDEFINED,
 +          gazeColor.view ? gazeColor.view->image()->info().sampleCount : VK_SAMPLE_COUNT_1_BIT,
@@ -314,10 +314,10 @@ index 00000000..71ccea17
 \ No newline at end of file
 diff --git a/src/dxvk/dxvk_gaze_map.h b/src/dxvk/dxvk_gaze_map.h
 new file mode 100644
-index 00000000..0b4ce6ad
+index 00000000..f62a76f3
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_map.h
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,292 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -386,8 +386,16 @@ index 00000000..0b4ce6ad
 +    const float r2 = radius(request.midArea, request.r2);
 +    const float r1Sq = (r1 * minDim) * (r1 * minDim);
 +    const float r2Sq = (r2 * minDim) * (r2 * minDim);
++    const bool anisoMid = request.coarse == 5u;
 +    const uint8_t midRate = uint8_t(std::min(5u, request.coarse));
 +    const uint8_t coarseRate = uint8_t(request.coarse);
++    auto evalRate = [&](float dx, float dy) -> uint8_t {
++      const float dSq = dx * dx + dy * dy;
++      if (dSq < r1Sq) return 0u;
++      if (dSq >= r2Sq) return coarseRate;
++      if (anisoMid) return std::abs(dx) >= std::abs(dy) ? 4u : 1u;
++      return midRate;
++    };
 +    const float texelX = float(request.texel[0]);
 +    const float texelY = float(request.texel[1]);
 +    const float heightF = float(height);
@@ -411,37 +419,90 @@ index 00000000..0b4ce6ad
 +        if (sbs)
 +        {
 +          const float dy0 = py - cy0;
-+          const float dy0Sq = dy0 * dy0;
 +          for (uint32_t tx = 0u; tx < splitX; tx++)
-+          {
-+            const float dx = (float(tx) + 0.5f) * texelX - cx0;
-+            const float dSq = dx * dx + dy0Sq;
-+            row[tx] = dSq >= r1Sq ? (dSq >= r2Sq ? coarseRate : midRate) : 0u;
-+          }
++            row[tx] = evalRate((float(tx) + 0.5f) * texelX - cx0, dy0);
 +          const float dy1 = py - cy1;
-+          const float dy1Sq = dy1 * dy1;
 +          for (uint32_t tx = splitX; tx < tilesX; tx++)
-+          {
-+            const float dx = (float(tx) + 0.5f) * texelX - sbsCx1;
-+            const float dSq = dx * dx + dy1Sq;
-+            row[tx] = dSq >= r1Sq ? (dSq >= r2Sq ? coarseRate : midRate) : 0u;
-+          }
++            row[tx] = evalRate((float(tx) + 0.5f) * texelX - sbsCx1, dy1);
 +        }
 +        else
 +        {
 +          const float cx = (l == 0u) ? cx0 : cx1;
 +          const float dy = py - ((l == 0u) ? cy0 : cy1);
-+          const float dySq = dy * dy;
 +          for (uint32_t tx = 0u; tx < tilesX; tx++)
-+          {
-+            const float dx = (float(tx) + 0.5f) * texelX - cx;
-+            const float dSq = dx * dx + dySq;
-+            row[tx] = dSq >= r1Sq ? (dSq >= r2Sq ? coarseRate : midRate) : 0u;
-+          }
++            row[tx] = evalRate((float(tx) + 0.5f) * texelX - cx, dy);
 +        }
 +      }
 +      std::fill(result.data.begin() + size_t(l) * layerStride + tilesX * tilesY,
 +          result.data.begin() + size_t(l + 1u) * layerStride, 0u);
++    }
++  }
++
++  // Generate a 2x-sized single-eye radial VRS template centered at (eyeTilesX, eyeTilesY).
++  // Any gaze position (gx, gy) in [0, eyeTilesX] x [0, eyeTilesY] is then a single VRAM-to-VRAM
++  // sub-rect copy from srcOffset = (eyeTilesX - gx, eyeTilesY - gy).
++  inline void generateGazeAtlas(
++      uint32_t eyeTilesX,
++      uint32_t eyeTilesY,
++      uint32_t texelW,
++      uint32_t texelH,
++      float eyeW,
++      float eyeH,
++      uint32_t coarse,
++      float r1Fallback,
++      float r2Fallback,
++      float fullArea,
++      float midArea,
++      bool anisoMid,
++      uint8_t *dst)
++  {
++    const uint32_t atlasW = eyeTilesX * 2u;
++    const uint32_t atlasH = eyeTilesY * 2u;
++    const float minDim = std::min(eyeW, eyeH);
++    auto radius = [&](float area, float fallback) {
++      if (area < 0.0f)
++        return fallback;
++      const float a = std::clamp(area, 0.0f, 100.0f) * 0.01f;
++      return a >= 1.0f ? 10.0f : std::sqrt(a * eyeW * eyeH / 3.14159265f) / minDim;
++    };
++    const float r1Px = radius(fullArea, r1Fallback) * minDim;
++    const float r2Px = radius(midArea, r2Fallback) * minDim;
++    const bool useAniso = anisoMid && coarse == 5u;
++    const uint8_t midRate = uint8_t(std::min(5u, coarse));
++    const uint8_t coarseRate = uint8_t(coarse);
++    const float texelX = float(texelW);
++    const float texelY = float(texelH);
++    const float cx = float(eyeTilesX) * texelX;
++    const float cy = float(eyeTilesY) * texelY;
++    // 4x4 Bayer ordered dithering across a ~3.5% feather band dissolves the hard
++    // circular transition ring in peripheral vision at zero runtime GPU cost.
++    static constexpr float Bayer4x4[4][4] = {
++      {  0.5f / 16.0f,  8.5f / 16.0f,  2.5f / 16.0f, 10.5f / 16.0f },
++      { 12.5f / 16.0f,  4.5f / 16.0f, 14.5f / 16.0f,  6.5f / 16.0f },
++      {  3.5f / 16.0f, 11.5f / 16.0f,  1.5f / 16.0f,  9.5f / 16.0f },
++      { 15.5f / 16.0f,  7.5f / 16.0f, 13.5f / 16.0f,  5.5f / 16.0f },
++    };
++    const float featherPx = 0.035f * minDim;
++    for (uint32_t ay = 0u; ay < atlasH; ay++)
++    {
++      const float dy = (float(ay) + 0.5f) * texelY - cy;
++      const float dySq = dy * dy;
++      const float absDy = std::abs(dy);
++      const float *bayerRow = Bayer4x4[ay & 3u];
++      uint8_t *row = dst + size_t(ay) * atlasW;
++      for (uint32_t ax = 0u; ax < atlasW; ax++)
++      {
++        const float dx = (float(ax) + 0.5f) * texelX - cx;
++        const float dJit = std::sqrt(dx * dx + dySq) + (bayerRow[ax & 3u] - 0.5f) * featherPx;
++        if (dJit < r1Px)
++          row[ax] = 0u;
++        else if (dJit >= r2Px)
++          row[ax] = coarseRate;
++        else if (useAniso)
++          row[ax] = std::abs(dx) >= absDy ? 4u : 1u;
++        else
++          row[ax] = midRate;
++      }
 +    }
 +  }
 +
@@ -633,10 +694,10 @@ index 00000000..5154df19
 +} // namespace gaze_bridge
 diff --git a/src/dxvk/dxvk_gaze_source.cpp b/src/dxvk/dxvk_gaze_source.cpp
 new file mode 100644
-index 00000000..f599aa23
+index 00000000..64aa41e0
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_source.cpp
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,411 @@
 +#include "dxvk_gaze_source.h"
 +#include "../util/log/log.h"
 +#include "../util/util_env.h"
@@ -776,6 +837,137 @@ index 00000000..f599aa23
 +    if (m_sourceFreshness.expired(now))
 +      closeSource();
 +    return false;
++  }
++
++  bool DxvkGazeSource::sample(const GazeMapRequest &pass, GazeMapRequest &resolved)
++  {
++    const uint32_t width = pass.shape[0], height = pass.shape[1];
++    const uint32_t texelWidth = pass.texel[0], texelHeight = pass.texel[1];
++    const bool sbs = pass.shape[2] == 1u;
++    const uint32_t tilesX = (width + texelWidth - 1u) / texelWidth;
++    const uint32_t tilesY = (height + texelHeight - 1u) / texelHeight;
++    Gaze g = {};
++
++    if (m_fake)
++    {
++      const auto now = std::chrono::steady_clock::now();
++      float t = std::chrono::duration<float>(now.time_since_epoch()).count();
++      float a = 0.35f * std::sin(t * 6.2831853f / 6.0f);
++      float b = 0.35f * std::cos(t * 6.2831853f / 6.0f);
++      float x = 0.5f, y = 0.5f;
++
++      if (m_fake == 1)
++        x += a;
++      else if (m_fake == 2)
++        y += a;
++      else if (m_fake == 4)
++        y = m_fixedY;
++      else if (m_fake == 5)
++      {
++      }
++      else
++      {
++        x += a;
++        y += b;
++      }
++
++      for (uint32_t e = 0; e < 2u; e++)
++      {
++        g.cx[e] = x;
++        g.cy[e] = y;
++      }
++    }
++    else if (!readGaze(g))
++    {
++      if (m_debug && !m_loggedNoGaze)
++      {
++        m_loggedNoGaze = true;
++        Logger::info("GazeVRS: candidate pass but no valid gaze data");
++      }
++      return false;
++    }
++
++    if (m_debug)
++    {
++      for (uint32_t e = 0; e < 2u; e++)
++      {
++        m_winMin[e] = std::min(m_winMin[e], g.cy[e]);
++        m_winMax[e] = std::max(m_winMax[e], g.cy[e]);
++        m_winMinX[e] = std::min(m_winMinX[e], g.cx[e]);
++        m_winMaxX[e] = std::max(m_winMaxX[e], g.cx[e]);
++      }
++    }
++
++    if (m_gainY != 1.0f)
++    {
++      for (uint32_t e = 0; e < 2u; e++)
++        g.cy[e] = std::clamp(0.5f + (g.cy[e] - 0.5f) * m_gainY, 0.0f, 1.0f);
++    }
++
++    if (m_swapEyes)
++    {
++      std::swap(g.cx[0], g.cx[1]);
++      std::swap(g.cy[0], g.cy[1]);
++      std::swap(g.flipX[0], g.flipX[1]);
++      std::swap(g.flipY[0], g.flipY[1]);
++    }
++
++    float fx[2], fy[2];
++    uint32_t flags = 0u;
++
++    for (uint32_t e = 0; e < 2u; e++)
++    {
++      bool flipX = m_forceFlipX[e] >= 0 ? m_forceFlipX[e] != 0 : g.flipX[e] != 0;
++      bool flipY = m_forceFlipY[e] >= 0 ? m_forceFlipY[e] != 0 : g.flipY[e] != 0;
++
++      if (m_flipY)
++        flipY = !flipY;
++
++      fx[e] = std::clamp(flipX ? 1.0f - g.cx[e] : g.cx[e], 0.0f, 1.0f);
++      fy[e] = std::clamp(flipY ? 1.0f - g.cy[e] : g.cy[e], 0.0f, 1.0f);
++
++      flags |= (flipX ? 1u : 0u) << (e * 2u) | (flipY ? 1u : 0u) << (e * 2u + 1u);
++    }
++
++    const float eyeW = sbs ? float(width) * 0.5f : float(width);
++
++    const std::array<int32_t, 4> center = {
++        int32_t(fx[0] * eyeW), int32_t(fy[0] * float(height)),
++        int32_t(fx[1] * eyeW), int32_t(fy[1] * float(height))};
++
++    // Quantize to 16px steps (2 tiles at 8x8) to suppress sub-tile sensor noise while
++    // keeping VRAM-to-VRAM atlas updates ultra-responsive.
++    const int32_t quantPxX = std::max<int32_t>(int32_t(texelWidth), 16);
++    const int32_t quantPxY = std::max<int32_t>(int32_t(texelHeight), 16);
++    const std::array<int32_t, 4> centerTiles = {
++        center[0] / quantPxX, center[1] / quantPxY,
++        center[2] / quantPxX, center[3] / quantPxY};
++
++    if (m_debug)
++    {
++      const auto now = std::chrono::steady_clock::now();
++      if (now >= m_nextGazeLog)
++      {
++        m_nextGazeLog = now + std::chrono::seconds(1);
++        Logger::info(str::format("GazeVRS: ", sbs ? "sbs " : "array ", width, "x", height,
++                                 " display L(", g.cx[0], ",", g.cy[0], ") R(", g.cx[1], ",", g.cy[1], ")",
++                                 " -> fb L(", fx[0], ",", fy[0], ") R(", fx[1], ",", fy[1], ")",
++                                 " tiles ", tilesX, "x", tilesY));
++        for (uint32_t e = 0; e < 2u; e++)
++        {
++          m_winMin[e] = m_winMinX[e] = 1.0f;
++          m_winMax[e] = m_winMaxX[e] = 0.0f;
++        }
++      }
++    }
++
++    resolved = pass;
++    resolved.fx = {fx[0], fx[1]};
++    resolved.fy = {fy[0], fy[1]};
++    resolved.center = centerTiles;
++    resolved.dotCenter = center;
++    resolved.flags = flags;
++    return true;
 +  }
 +
 +  bool DxvkGazeSource::generate(const GazeMapRequest &pass, GazeMap &result)
@@ -919,10 +1111,10 @@ index 00000000..f599aa23
 +}
 diff --git a/src/dxvk/dxvk_gaze_source.h b/src/dxvk/dxvk_gaze_source.h
 new file mode 100644
-index 00000000..8d6442da
+index 00000000..f00cc1bf
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_source.h
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,48 @@
 +#pragma once
 +
 +#include "dxvk_gaze_map.h"
@@ -942,6 +1134,8 @@ index 00000000..8d6442da
 +    DxvkGazeSource(const DxvkGazeSource &) = delete;
 +    DxvkGazeSource &operator=(const DxvkGazeSource &) = delete;
 +    bool generate(const GazeMapRequest &pass, GazeMap &result);
++    // Lock-free gaze sample for GPU atlas copy (no CPU map generation).
++    bool sample(const GazeMapRequest &pass, GazeMapRequest &resolved);
 +
 +  private:
 +    using GazeShm = gaze_bridge::SharedGaze;
@@ -971,10 +1165,10 @@ index 00000000..8d6442da
 +}
 diff --git a/src/dxvk/dxvk_gaze_vrs.cpp b/src/dxvk/dxvk_gaze_vrs.cpp
 new file mode 100644
-index 00000000..2e7937ef
+index 00000000..15f29223
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_vrs.cpp
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,736 @@
 +#include <algorithm>
 +#include <cstdio>
 +#include <cstdlib>
@@ -992,23 +1186,6 @@ index 00000000..2e7937ef
 +
 +namespace dxvk
 +{
-+
-+  // Keep worker implementation and source ownership out of the rendering
-+  // header. Destruction joins the worker before closing its source mapping.
-+  struct DxvkGazeVrs::Worker
-+  {
-+    DxvkGazeSource source;
-+    struct Generator
-+    {
-+      DxvkGazeSource *source;
-+      bool operator()(const GazeMapRequest &pass, GazeMap &result) const
-+      { return source->generate(pass, result); }
-+    };
-+    GazeMapWorker<dxvk::thread, dxvk::mutex, dxvk::condition_variable, Generator> maps;
-+    Worker()
-+    : maps([] { env::setThreadName("dxvk-gaze-map"); },
-+        Generator{&source}, std::chrono::milliseconds(4)) { }
-+  };
 +
 +  static float getEnvFloat(const char *name, float fallback)
 +  {
@@ -1083,30 +1260,38 @@ index 00000000..2e7937ef
 +
 +    m_ok = createResources();
 +    if (m_ok)
-+      m_mapWorker = std::make_unique<Worker>();
++      m_gazeSource = std::make_unique<DxvkGazeSource>();
 +
 +    Logger::info(str::format("GazeVRS: init ", m_ok ? "ok" : "FAILED",
 +                             ", double-buffered, texel ", m_texel.width, "x", m_texel.height,
 +                             ", max tiles ", m_maxTiles.width, "x", m_maxTiles.height,
++                             ", atlas ", m_atlasMax.width, "x", m_atlasMax.height,
 +                             ", r1=", m_r1, " r2=", m_r2, ", full_area=", m_fullArea,
 +                             ", mid_area=", m_midArea, ", coarse=", coarse,
-+                             ", async map worker"));
++                             ", VRAM atlas copy"));
 +  }
 +
 +  DxvkGazeVrs::~DxvkGazeVrs()
 +  {
-+    m_mapWorker.reset();
++    m_gazeSource.reset();
 +  }
 +
 +  DxvkGazeVrs::Slot::~Slot()
 +  {
 +    auto vk = device->vkd();
-+    if (bufferMapped && bufferMem) vk->vkUnmapMemory(vk->device(), bufferMem);
 +    if (view) vk->vkDestroyImageView(vk->device(), view, nullptr);
 +    if (image) vk->vkDestroyImage(vk->device(), image, nullptr);
-+    if (buffer) vk->vkDestroyBuffer(vk->device(), buffer, nullptr);
 +    if (imageMem) vk->vkFreeMemory(vk->device(), imageMem, nullptr);
-+    if (bufferMem) vk->vkFreeMemory(vk->device(), bufferMem, nullptr);
++  }
++
++  DxvkGazeVrs::Atlas::~Atlas()
++  {
++    auto vk = device->vkd();
++    if (stagingMapped && stagingMem) vk->vkUnmapMemory(vk->device(), stagingMem);
++    if (image) vk->vkDestroyImage(vk->device(), image, nullptr);
++    if (stagingBuf) vk->vkDestroyBuffer(vk->device(), stagingBuf, nullptr);
++    if (imageMem) vk->vkFreeMemory(vk->device(), imageMem, nullptr);
++    if (stagingMem) vk->vkFreeMemory(vk->device(), stagingMem, nullptr);
 +  }
 +
 +  bool DxvkGazeVrs::createResources()
@@ -1123,6 +1308,8 @@ index 00000000..2e7937ef
 +    const uint32_t maxImageSize = m_device->properties().core.properties.limits.maxImageDimension2D;
 +    m_maxTiles.width = std::min(maxImageSize, std::max(512u, (8192u + m_texel.width - 1u) / m_texel.width));
 +    m_maxTiles.height = std::min(maxImageSize, std::max(512u, (4096u + m_texel.height - 1u) / m_texel.height));
++    m_atlasMax.width = std::min(maxImageSize, std::max(m_maxTiles.width, 1024u));
++    m_atlasMax.height = std::min(maxImageSize, std::max(m_maxTiles.height * 2u, 1024u));
 +
 +    auto findType = [&](uint32_t bits, VkMemoryPropertyFlags flags) -> int32_t
 +    {
@@ -1174,18 +1361,50 @@ index 00000000..2e7937ef
 +
 +      if (vk->vkCreateImageView(vk->device(), &viewInfo, nullptr, &slot->view))
 +        return false;
++    }
++
++    // Allocate the single pre-baked radial VRS template atlas + one-time staging buffer.
++    m_atlas = new Atlas(m_device);
++    {
++      VkImageCreateInfo imageInfo = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++      imageInfo.imageType = VK_IMAGE_TYPE_2D;
++      imageInfo.format = VK_FORMAT_R8_UINT;
++      imageInfo.extent = {m_atlasMax.width, m_atlasMax.height, 1u};
++      imageInfo.mipLevels = 1u;
++      imageInfo.arrayLayers = 1u;
++      imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
++      imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
++      imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++      imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++      imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++
++      if (vk->vkCreateImage(vk->device(), &imageInfo, nullptr, &m_atlas->image))
++        return false;
++
++      VkMemoryRequirements req = {};
++      vk->vkGetImageMemoryRequirements(vk->device(), m_atlas->image, &req);
++
++      int32_t type = findType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++      if (type < 0)
++        return false;
++
++      VkMemoryAllocateInfo allocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++      allocInfo.allocationSize = req.size;
++      allocInfo.memoryTypeIndex = uint32_t(type);
++
++      if (vk->vkAllocateMemory(vk->device(), &allocInfo, nullptr, &m_atlas->imageMem)
++          || vk->vkBindImageMemory(vk->device(), m_atlas->image, m_atlas->imageMem, 0))
++        return false;
 +
 +      VkBufferCreateInfo bufferInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-+      // Each layer starts at a four-byte aligned offset in the host-visible staging buffer.
-+      const VkDeviceSize layerStride = (VkDeviceSize(m_maxTiles.width) * m_maxTiles.height + 3u) & ~VkDeviceSize(3u);
-+      bufferInfo.size = layerStride * MaxLayers;
++      bufferInfo.size = VkDeviceSize(m_atlasMax.width) * m_atlasMax.height;
 +      bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 +      bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 +
-+      if (vk->vkCreateBuffer(vk->device(), &bufferInfo, nullptr, &slot->buffer))
++      if (vk->vkCreateBuffer(vk->device(), &bufferInfo, nullptr, &m_atlas->stagingBuf))
 +        return false;
 +
-+      vk->vkGetBufferMemoryRequirements(vk->device(), slot->buffer, &req);
++      vk->vkGetBufferMemoryRequirements(vk->device(), m_atlas->stagingBuf, &req);
 +      type = findType(req.memoryTypeBits,
 +                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 +      if (type < 0)
@@ -1194,31 +1413,87 @@ index 00000000..2e7937ef
 +      allocInfo.allocationSize = req.size;
 +      allocInfo.memoryTypeIndex = uint32_t(type);
 +
-+      if (vk->vkAllocateMemory(vk->device(), &allocInfo, nullptr, &slot->bufferMem)
-+          || vk->vkBindBufferMemory(vk->device(), slot->buffer, slot->bufferMem, 0)
-+          || vk->vkMapMemory(vk->device(), slot->bufferMem, 0, bufferInfo.size, 0, &slot->bufferMapped))
++      if (vk->vkAllocateMemory(vk->device(), &allocInfo, nullptr, &m_atlas->stagingMem)
++          || vk->vkBindBufferMemory(vk->device(), m_atlas->stagingBuf, m_atlas->stagingMem, 0)
++          || vk->vkMapMemory(vk->device(), m_atlas->stagingMem, 0, bufferInfo.size, 0, &m_atlas->stagingMapped))
 +        return false;
-+      slot->bufferSize = bufferInfo.size;
++      m_atlas->stagingSize = bufferInfo.size;
 +    }
 +
 +    return true;
 +  }
 +
++  void DxvkGazeVrs::pollTuneFile(uint64_t cmdId)
++  {
++    if (cmdId - m_lastTuneCmdId < 32u)
++      return;
++    m_lastTuneCmdId = cmdId;
++
++    FILE *f = std::fopen("Z:\\dev\\shm\\vrchat_dfr_tune", "rb");
++    if (!f)
++      return;
++
++    char line[128];
++    bool newEnabled = m_tuneEnabled;
++    bool newAniso = m_tuneAniso;
++    bool newAllFmt = m_tuneAllFmt;
++    bool newProfile = m_tuneProfile;
++    int32_t newDeadband = m_tuneDeadband;
++    float newFull = m_fullArea;
++    float newMid = m_midArea;
++
++    while (std::fgets(line, sizeof(line), f))
++    {
++      char key[64];
++      float val = 0.0f;
++      if (std::sscanf(line, "%63[^=]=%f", key, &val) == 2)
++      {
++        std::string k(key);
++        if (k == "enabled") newEnabled = val != 0.0f;
++        else if (k == "aniso") newAniso = val != 0.0f;
++        else if (k == "all_fmt") newAllFmt = val != 0.0f;
++        else if (k == "profile") newProfile = val != 0.0f;
++        else if (k == "deadband") newDeadband = std::max(0, int32_t(val));
++        else if (k == "full_area") newFull = val;
++        else if (k == "mid_area") newMid = val;
++      }
++    }
++    std::fclose(f);
++
++    if (newFull != m_fullArea || newMid != m_midArea || newAniso != m_tuneAniso)
++    {
++      m_fullArea = newFull;
++      m_midArea = newMid;
++      m_tuneAniso = newAniso;
++      m_tuneGen++;
++      // Force active slot refresh on next pass
++      for (auto &s : m_slots)
++        s->flags = ~0u;
++    }
++    m_tuneEnabled = newEnabled;
++    m_tuneAllFmt = newAllFmt;
++    m_tuneProfile = newProfile;
++    m_tuneDeadband = newDeadband;
++  }
++
 +  bool DxvkGazeVrs::prepare(
 +      DxvkCommandList *cmd,
++      uint64_t cmdId,
 +      VkExtent2D extent,
 +      uint32_t layers,
 +      VkFormat colorFormat,
 +      VkSampleCountFlagBits samples,
 +      VkRenderingFragmentShadingRateAttachmentInfoKHR &info)
 +  {
++    pollTuneFile(cmdId);
++
 +    // Supported eye image layouts:
 +    //  - array: 2 layers, one eye per layer
 +    //  - sbs:   1 layer, both eyes side by side (left half / right half)
 +    bool candidate = false;
 +    bool sbs = false;
 +
-+    if (m_ok)
++    if (m_ok && m_tuneEnabled)
 +    {
 +      if (m_forceW)
 +      {
@@ -1244,13 +1519,39 @@ index 00000000..2e7937ef
 +    if (candidate && m_onlySamples && uint32_t(samples) != m_onlySamples)
 +      candidate = false;
 +
-+    if (candidate && m_onlyFormat && uint32_t(colorFormat) != m_onlyFormat)
++    if (candidate && !m_tuneAllFmt && m_onlyFormat && uint32_t(colorFormat) != m_onlyFormat)
 +      candidate = false;
 +
-+    auto now = std::chrono::steady_clock::now();
++    if (m_tuneProfile)
++    {
++      m_profShapes[{extent.width, extent.height, layers, uint32_t(colorFormat), uint32_t(samples), candidate ? 1u : 0u}]++;
++      auto now = std::chrono::steady_clock::now();
++      if (now >= m_nextProfFlush)
++      {
++        if (m_nextProfFlush.time_since_epoch().count() != 0)
++        {
++          if (FILE *pf = std::fopen("Z:\\dev\\shm\\vrchat_dfr_passes.txt", "wb"))
++          {
++            std::fprintf(pf, "enabled=%d full=%.1f mid=%.1f aniso=%d all_fmt=%d deadband=%d atlas_copies=%u\n",
++                         int(m_tuneEnabled), m_fullArea, m_midArea, int(m_tuneAniso), int(m_tuneAllFmt),
++                         m_tuneDeadband, m_atlasCopies);
++            for (const auto &e : m_profShapes)
++            {
++              std::fprintf(pf, "%ux%u layers=%u fmt=%u samples=%u vrs=%u count=%u\n",
++                           e.first[0], e.first[1], e.first[2], e.first[3], e.first[4], e.first[5], e.second);
++            }
++            std::fclose(pf);
++          }
++        }
++        m_profShapes.clear();
++        m_atlasCopies = 0u;
++        m_nextProfFlush = now + std::chrono::seconds(2);
++      }
++    }
 +
 +    if (m_debug)
 +    {
++      auto now = std::chrono::steady_clock::now();
 +      m_shapes[{extent.width, extent.height, layers, uint32_t(colorFormat), uint32_t(samples)}]++;
 +
 +      if (now >= m_nextSummary)
@@ -1348,8 +1649,10 @@ index 00000000..2e7937ef
 +
 +    const uint32_t usedLayers = sbs ? 1u : MaxLayers;
 +    const float eyeW = sbs ? float(extent.width) * 0.5f : float(extent.width);
++    // Exclude colorFormat from shape so all same-sized eye formats (e.g. fmt=97, 37, 43)
++    // share the exact same VRS attachment without thrashing.
 +    const std::array<uint32_t, 5> shape = {
-+        extent.width, extent.height, usedLayers, uint32_t(colorFormat), uint32_t(samples)};
++        extent.width, extent.height, usedLayers, 0u, uint32_t(samples)};
 +
 +    // Publish only a completed upload. This barrier precedes any new upload,
 +    // so rendering with the front image never depends on the back upload.
@@ -1373,108 +1676,180 @@ index 00000000..2e7937ef
 +      cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &dep);
 +    }
 +
-+    GazeMapRequest request;
-+    request.shape = shape;
-+    request.texel = {m_texel.width, m_texel.height};
-+    request.coarse = coarse;
-+    request.r1 = m_r1;
-+    request.r2 = m_r2;
-+    request.fullArea = m_fullArea;
-+    request.midArea = m_midArea;
-+
-+    if (m_mapWorker->maps.failed())
++    // Sample gaze and update the back slot via pure VRAM-to-VRAM atlas copy at most
++    // once per command list (or when target shape/coarse rate changes).
++    if (cmdId != m_lastGazeCmdId || m_lastShape != shape || m_lastCoarse != coarse)
 +    {
-+      if (!m_loggedWorkerFailure)
++      m_lastGazeCmdId = cmdId;
++      m_lastShape = shape;
++      m_lastCoarse = coarse;
++
++      const uint32_t eyeTilesX = sbs ? (tilesX + 1u) / 2u : tilesX;
++      const uint32_t atlasW = eyeTilesX * 2u;
++      const uint32_t atlasH = tilesY * 2u;
++
++      if (atlasW > m_atlasMax.width || atlasH > m_atlasMax.height)
++        return false;
++
++      // Rebuild the pre-baked radial VRS template only when target dimensions, coarse rate, or tune gen change.
++      const std::array<uint32_t, 5> atlasKey = {extent.width, extent.height, usedLayers, coarse, m_tuneGen};
++      if (!m_atlas->layoutInit || m_atlas->key != atlasKey)
 +      {
-+        Logger::err("GazeVRS: map worker failed; disabling VRS");
-+        m_loggedWorkerFailure = true;
++        generateGazeAtlas(
++            eyeTilesX, tilesY, m_texel.width, m_texel.height,
++            eyeW, float(extent.height), coarse,
++            m_r1, m_r2, m_fullArea, m_midArea, m_tuneAniso,
++            static_cast<uint8_t *>(m_atlas->stagingMapped));
++
++        VkImageSubresourceRange atlasRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
++        VkImageMemoryBarrier2 toDst = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
++        toDst.srcStageMask = m_atlas->layoutInit ? VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT : VK_PIPELINE_STAGE_2_NONE;
++        toDst.srcAccessMask = m_atlas->layoutInit ? VK_ACCESS_2_TRANSFER_READ_BIT : VK_ACCESS_2_NONE;
++        toDst.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++        toDst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++        toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++        toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        toDst.srcQueueFamilyIndex = toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        toDst.image = m_atlas->image;
++        toDst.subresourceRange = atlasRange;
++        VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++        dep.imageMemoryBarrierCount = 1u;
++        dep.pImageMemoryBarriers = &toDst;
++        cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &dep);
++
++        VkBufferImageCopy2 copyRegion = {VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
++        copyRegion.bufferOffset = 0u;
++        copyRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
++        copyRegion.imageOffset = {0, 0, 0};
++        copyRegion.imageExtent = {atlasW, atlasH, 1u};
++
++        VkCopyBufferToImageInfo2 copyInfo = {VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
++        copyInfo.srcBuffer = m_atlas->stagingBuf;
++        copyInfo.dstImage = m_atlas->image;
++        copyInfo.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        copyInfo.regionCount = 1u;
++        copyInfo.pRegions = &copyRegion;
++        cmd->cmdCopyBufferToImage(DxvkCmdBuffer::ExecBuffer, &copyInfo);
++
++        VkImageMemoryBarrier2 toSrc = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
++        toSrc.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++        toSrc.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++        toSrc.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++        toSrc.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
++        toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        toSrc.srcQueueFamilyIndex = toSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        toSrc.image = m_atlas->image;
++        toSrc.subresourceRange = atlasRange;
++        dep.pImageMemoryBarriers = &toSrc;
++        cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &dep);
++
++        m_atlas->layoutInit = true;
++        m_atlas->key = atlasKey;
++        cmd->track(m_atlas);
 +      }
-+      return false;
-+    }
-+    m_mapWorker->maps.exchange(request, true, m_cpuMap);
-+    const int32_t back = m_buffers.writable(completed);
-+    // A completed map can lag behind gaze, but must match this render target.
-+    // Do not upload a map already displayed or already pending on the GPU.
-+    auto matches = [&](const Rc<Slot> &slot) {
-+      return slot->shape == m_cpuMap->request.shape && slot->flags == m_cpuMap->request.flags
-+          && slot->coarse == m_cpuMap->request.coarse && slot->center == m_cpuMap->request.center;
-+    };
-+    const bool upload = back >= 0 && m_cpuMap && m_cpuMap->valid
-+        && m_cpuMap->request.shape == shape && m_cpuMap->request.coarse == coarse
-+        && (m_buffers.active < 0 || !matches(m_slots[m_buffers.active]));
 +
-+    VkImageSubresourceRange allLayers = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, MaxLayers};
++      GazeMapRequest passReq;
++      passReq.shape = shape;
++      passReq.texel = {m_texel.width, m_texel.height};
++      passReq.coarse = coarse;
++      passReq.r1 = m_r1;
++      passReq.r2 = m_r2;
++      passReq.fullArea = m_fullArea;
++      passReq.midArea = m_midArea;
 +
-+    if (upload)
-+    {
-+      auto &slot = m_slots[back];
-+      const uint32_t layerStride = (tilesX * tilesY + 3u) & ~3u;
-+      const auto &data = m_cpuMap->data;
-+      const auto &mapRequest = m_cpuMap->request;
++      GazeMapRequest resolved;
++      m_gazeValid = m_gazeSource->sample(passReq, resolved);
 +
-+      // Previous uses of this slot have completed on the GPU. No broad
-+      // graphics-to-transfer dependency is needed for a free back slot.
-+      VkImageMemoryBarrier2 imgBarrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-+      imgBarrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
-+      imgBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-+      imgBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-+      imgBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-+      imgBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-+      imgBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-+      imgBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-+      imgBarrier.image = slot->image;
-+      imgBarrier.subresourceRange = allLayers;
++      const int32_t back = m_buffers.writable(completed);
++      // Hysteresis deadband: avoids per-frame vkCmdCopyImage2 graphics<->compute
++      // pipeline flushes on RADV from eye-tracker jitter.
++      const int32_t deadbandPx = m_tuneDeadband;
++      auto matches = [&](const Rc<Slot> &slot) {
++        if (slot->shape != resolved.shape || slot->flags != resolved.flags || slot->coarse != resolved.coarse)
++          return false;
++        for (uint32_t i = 0u; i < 4u; i++)
++        {
++          if (std::abs(resolved.dotCenter[i] - slot->dotCenter[i]) >= deadbandPx)
++            return false;
++        }
++        return true;
++      };
++      const bool upload = m_gazeValid && back >= 0
++          && (m_buffers.active < 0 || !matches(m_slots[m_buffers.active]));
 +
-+      VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-+      dep.imageMemoryBarrierCount = 1u;
-+      dep.pImageMemoryBarriers = &imgBarrier;
-+      cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &dep);
-+
-+      if (data.size() <= slot->bufferSize && slot->bufferMapped)
++      if (upload)
 +      {
-+        std::memcpy(slot->bufferMapped, data.data(), data.size());
++        auto &slot = m_slots[back];
++        VkImageSubresourceRange allLayers = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, MaxLayers};
++
++        VkImageMemoryBarrier2 imgBarrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
++        imgBarrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
++        imgBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++        imgBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++        imgBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++        imgBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        imgBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        imgBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        imgBarrier.image = slot->image;
++        imgBarrier.subresourceRange = allLayers;
++
++        VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++        dep.imageMemoryBarrierCount = 1u;
++        dep.pImageMemoryBarriers = &imgBarrier;
++        cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &dep);
++
++        std::array<VkImageCopy2, 2> regions = {};
++        for (uint32_t e = 0u; e < 2u; e++)
++        {
++          const int32_t gx = std::clamp(int32_t(resolved.fx[e] * float(eyeTilesX)), 0, int32_t(eyeTilesX));
++          const int32_t gy = std::clamp(int32_t(resolved.fy[e] * float(tilesY)), 0, int32_t(tilesY));
++          const uint32_t copyW = (sbs && e == 1u) ? (tilesX - eyeTilesX) : eyeTilesX;
++
++          regions[e].sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
++          regions[e].srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
++          regions[e].srcOffset = {int32_t(eyeTilesX) - gx, int32_t(tilesY) - gy, 0};
++          regions[e].dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, sbs ? 0u : e, 1u};
++          regions[e].dstOffset = {sbs && e == 1u ? int32_t(eyeTilesX) : 0, 0, 0};
++          regions[e].extent = {copyW, tilesY, 1u};
++        }
++
++        VkCopyImageInfo2 copyInfo = {VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2};
++        copyInfo.srcImage = m_atlas->image;
++        copyInfo.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        copyInfo.dstImage = slot->image;
++        copyInfo.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        copyInfo.regionCount = 2u;
++        copyInfo.pRegions = regions.data();
++        cmd->cmdCopyImage(DxvkCmdBuffer::ExecBuffer, &copyInfo);
++
++        slot->layoutInit = true;
++        slot->shape = shape;
++        slot->flags = resolved.flags;
++        slot->coarse = resolved.coarse;
++        slot->center = resolved.center;
++        slot->dotCenter = resolved.dotCenter;
++        cmd->track(m_atlas);
++        cmd->track(slot);
++        cmd->queueSignal(slot->completion, m_buffers.upload(back));
++        m_atlasCopies++;
 +      }
-+
-+      std::array<VkBufferImageCopy2, MaxLayers> regions = {};
-+
-+      for (uint32_t l = 0; l < usedLayers; l++)
-+      {
-+        regions[l].sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
-+        regions[l].bufferOffset = VkDeviceSize(l) * layerStride;
-+        regions[l].bufferRowLength = 0u;
-+        regions[l].bufferImageHeight = 0u;
-+        regions[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, l, 1u};
-+        regions[l].imageOffset = {0, 0, 0};
-+        regions[l].imageExtent = {tilesX, tilesY, 1u};
-+      }
-+
-+      VkCopyBufferToImageInfo2 copyInfo = {VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
-+      copyInfo.srcBuffer = slot->buffer;
-+      copyInfo.dstImage = slot->image;
-+      copyInfo.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-+      copyInfo.regionCount = usedLayers;
-+      copyInfo.pRegions = regions.data();
-+      cmd->cmdCopyBufferToImage(DxvkCmdBuffer::ExecBuffer, &copyInfo);
-+
-+      slot->layoutInit = true;
-+      slot->shape = shape;
-+      slot->flags = mapRequest.flags;
-+      slot->coarse = mapRequest.coarse;
-+      slot->center = mapRequest.center;
-+      slot->dotCenter = mapRequest.dotCenter;
-+      cmd->track(slot);
-+      cmd->queueSignal(slot->completion, m_buffers.upload(back));
 +    }
 +
 +    // During startup or a render-target change, use full-rate rendering until
 +    // a compatible attachment is ready rather than waiting for an upload.
-+    if (!m_cpuMap || !m_cpuMap->valid || m_buffers.active < 0
++    if (!m_gazeValid || m_buffers.active < 0
 +        || m_slots[m_buffers.active]->shape != shape || m_slots[m_buffers.active]->coarse != coarse)
 +      return false;
 +
 +    auto &front = m_slots[m_buffers.active];
-+    cmd->track(front);
-+    cmd->queueSignal(front->completion, m_buffers.read());
++    if (m_lastTrackedCmdId != cmdId || m_lastTrackedSlot != m_buffers.active)
++    {
++      cmd->track(front);
++      cmd->queueSignal(front->completion, m_buffers.read());
++      m_lastTrackedCmdId = cmdId;
++      m_lastTrackedSlot = m_buffers.active;
++    }
 +    // Debug overlay (sbs only): colored squares drawn at the end of the pass.
 +    //  - normal: magenta dots at the displayed attachment's saved gaze,
 +    //    including its upload latency and tile-granularity update caching.
@@ -1532,10 +1907,10 @@ index 00000000..2e7937ef
 +}
 diff --git a/src/dxvk/dxvk_gaze_vrs.h b/src/dxvk/dxvk_gaze_vrs.h
 new file mode 100644
-index 00000000..b43464d7
+index 00000000..b4468f36
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_vrs.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,133 @@
 +#pragma once
 +
 +#include "dxvk_gaze_buffer.h"
@@ -1553,7 +1928,7 @@ index 00000000..b43464d7
 +
 +  class DxvkDevice;
 +  class DxvkCommandList;
-+  struct GazeMap;
++  class DxvkGazeSource;
 +
 +  bool dxvkGazeVrsEnabled(const DxvkDevice *device);
 +
@@ -1566,6 +1941,7 @@ index 00000000..b43464d7
 +
 +    bool prepare(
 +        DxvkCommandList *cmd,
++        uint64_t cmdId,
 +        VkExtent2D extent,
 +        uint32_t layers,
 +        VkFormat colorFormat,
@@ -1577,8 +1953,8 @@ index 00000000..b43464d7
 +
 +    DxvkDevice *m_device = nullptr;
 +
-+    // Each slot owns both the attachment and its upload buffer. Completion is
-+    // polled; an in-flight slot is never overwritten or waited on.
++    // Each slot owns a GPU VRS attachment image. Completion is polled; an
++    // in-flight slot is never overwritten or waited on.
 +    struct Slot : public RcObject
 +    {
 +      explicit Slot(DxvkDevice *device) : device(device) { }
@@ -1587,10 +1963,6 @@ index 00000000..b43464d7
 +      VkImage image = VK_NULL_HANDLE;
 +      VkImageView view = VK_NULL_HANDLE;
 +      VkDeviceMemory imageMem = VK_NULL_HANDLE;
-+      VkBuffer buffer = VK_NULL_HANDLE;
-+      VkDeviceMemory bufferMem = VK_NULL_HANDLE;
-+      void *bufferMapped = nullptr;
-+      VkDeviceSize bufferSize = 0u;
 +      Rc<sync::Fence> completion = new sync::Fence();
 +      bool layoutInit = false;
 +      std::array<uint32_t, 5> shape = {};
@@ -1599,16 +1971,52 @@ index 00000000..b43464d7
 +      std::array<int32_t, 4> center = {-1, -1, -1, -1};
 +      std::array<int32_t, 4> dotCenter = {};
 +    };
++
++    // Pre-baked 2x-sized single-eye radial VRS template in VRAM. Built once per
++    // render-target shape/coarse rate; gaze updates are pure VRAM-to-VRAM copies.
++    struct Atlas : public RcObject
++    {
++      explicit Atlas(DxvkDevice *device) : device(device) { }
++      ~Atlas();
++      DxvkDevice *device;
++      VkImage image = VK_NULL_HANDLE;
++      VkDeviceMemory imageMem = VK_NULL_HANDLE;
++      VkBuffer stagingBuf = VK_NULL_HANDLE;
++      VkDeviceMemory stagingMem = VK_NULL_HANDLE;
++      void *stagingMapped = nullptr;
++      VkDeviceSize stagingSize = 0u;
++      bool layoutInit = false;
++      std::array<uint32_t, 5> key = {};
++    };
++
 +    std::array<Rc<Slot>, 2> m_slots;
++    Rc<Atlas> m_atlas;
 +    GazeVrsBufferState m_buffers;
 +    bool m_ok = false;
-+    struct Worker;
-+    std::unique_ptr<Worker> m_mapWorker;
-+    std::unique_ptr<GazeMap> m_cpuMap;
-+    bool m_loggedWorkerFailure = false;
++    std::unique_ptr<DxvkGazeSource> m_gazeSource;
++    bool m_gazeValid = false;
++    uint64_t m_lastGazeCmdId = 0u;
++    std::array<uint32_t, 5> m_lastShape = {};
++    uint32_t m_lastCoarse = ~0u;
++    uint64_t m_lastTrackedCmdId = 0u;
++    int32_t m_lastTrackedSlot = -1;
++
++    // Live tuning & profiling via Z:\dev\shm\vrchat_dfr_tune (polled every ~32 cmd lists)
++    bool m_tuneEnabled = true;
++    bool m_tuneAniso = true;
++    bool m_tuneAllFmt = false;
++    bool m_tuneProfile = false;
++    int32_t m_tuneDeadband = 48;
++    uint32_t m_tuneGen = 0u;
++    uint64_t m_lastTuneCmdId = 0u;
++    uint32_t m_atlasCopies = 0u;
++    std::map<std::array<uint32_t, 6>, uint32_t> m_profShapes;
++    std::chrono::steady_clock::time_point m_nextProfFlush = {};
++    void pollTuneFile(uint64_t cmdId);
 +
 +    VkExtent2D m_texel = {16u, 16u};
 +    VkExtent2D m_maxTiles = {512u, 512u};
++    VkExtent2D m_atlasMax = {1024u, 1024u};
 +
 +    // Configuration
 +    float m_r1 = 0.20f;
