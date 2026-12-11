@@ -2,7 +2,7 @@ mod body;
 mod eye_gaze;
 mod face;
 #[cfg(target_os = "linux")]
-mod gaze_dfr_linux;
+pub(crate) mod gaze_dfr_linux;
 mod vmc;
 
 pub use body::*;

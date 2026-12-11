@@ -11,7 +11,9 @@
 //! - Word 4: valid (`1` = valid gaze, `0` = invalid / heartbeat)
 //! - Words 5..6: left / right U (`0.0..=1.0`, IEEE-754 float bits)
 //! - Words 7..8: left / right V (`0.0..=1.0`, top = 0, IEEE-754 float bits)
-//! - Words 9..15: reserved (`0`)
+//! - Word 9: BALVR extension flags (`bit 0` = Auto-DFR areas, `bit 1` = FFR curve, `bit 2` = saccade)
+//! - Words 10..11: Auto-DFR `full_area`, `mid_area` (percentage `0..=100`, IEEE-754 float bits)
+//! - Words 12..15: BALVR FFR `center_size[0..2]`, `edge_ratio[0..2]` (IEEE-754 float bits)
 
 use balvr_common::{
     ViewParams,
@@ -37,6 +39,133 @@ const GAZE_SHM_SIZE: usize = 64;
 const DEFAULT_GAZE_PATH: &str = "/dev/shm/vrchat_dfr_gaze";
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
 const SAMPLE_STALE_TIMEOUT: Duration = Duration::from_millis(120);
+
+const EXT_FLAG_AUTO_AREAS: u32 = 1 << 0;
+const EXT_FLAG_FFR_CURVE: u32 = 1 << 1;
+const EXT_FLAG_SACCADE: u32 = 1 << 2;
+
+const AUTO_DFR_MIN_FULL: f32 = 12.0;
+const AUTO_DFR_MAX_FULL: f32 = 28.0;
+const AUTO_DFR_MIN_MID: f32 = 24.0;
+const AUTO_DFR_MAX_MID: f32 = 46.0;
+const AUTO_DFR_CHANGE_COOLDOWN: Duration = Duration::from_secs(1);
+const SACCADE_UV_SPEED_THRESHOLD: f32 = 2.2; // ~220 deg/s in normalized eye UV space
+
+#[derive(Clone, Copy, Debug)]
+struct DfrExtPayload {
+    flags: u32,
+    full_area: f32,
+    mid_area: f32,
+    ffr_center: [f32; 2],
+    ffr_edge: [f32; 2],
+}
+
+impl Default for DfrExtPayload {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            full_area: AUTO_DFR_MIN_FULL,
+            mid_area: AUTO_DFR_MIN_MID,
+            ffr_center: [0.0, 0.0],
+            ffr_edge: [1.0, 1.0],
+        }
+    }
+}
+
+struct AutoDfrState {
+    target_fps: f32,
+    ema_load: f32,
+    has_load: bool,
+    full_area: f32,
+    mid_area: f32,
+    last_change: Instant,
+    ffr_valid: bool,
+    ffr_center: [f32; 2],
+    ffr_edge: [f32; 2],
+}
+
+static AUTO_DFR_STATE: std::sync::LazyLock<balvr_common::parking_lot::Mutex<AutoDfrState>> =
+    std::sync::LazyLock::new(|| {
+        balvr_common::parking_lot::Mutex::new(AutoDfrState {
+            target_fps: 90.0,
+            ema_load: 1.0,
+            has_load: false,
+            full_area: AUTO_DFR_MIN_FULL,
+            mid_area: AUTO_DFR_MIN_MID,
+            last_change: Instant::now() - AUTO_DFR_CHANGE_COOLDOWN,
+            ffr_valid: false,
+            ffr_center: [0.0, 0.0],
+            ffr_edge: [1.0, 1.0],
+        })
+    });
+
+/// Records negotiated stream refresh rate and foveated-encoding curve so DXVK VRS
+/// never shades finer than BALVR's `ffr.comp` compression envelope.
+pub fn set_stream_params(fps: f32, ffr: Option<([f32; 2], [f32; 2])>) {
+    let mut s = AUTO_DFR_STATE.lock();
+    if fps.is_finite() && fps > 10.0 {
+        s.target_fps = fps;
+    }
+    if let Some((center, edge)) = ffr {
+        s.ffr_valid = edge[0] > 1.01 || edge[1] > 1.01;
+        s.ffr_center = center;
+        s.ffr_edge = edge;
+    } else {
+        s.ffr_valid = false;
+        s.ffr_center = [0.0, 0.0];
+        s.ffr_edge = [1.0, 1.0];
+    }
+}
+
+/// Feeds per-frame `game_time_s` into the Dynamic Auto-DFR controller.
+/// Smoothly expands the `1x1` fovea when under budget and tightens it when GPU-bound.
+pub fn report_game_time(game_time_s: f32) {
+    if !game_time_s.is_finite() || game_time_s <= 0.0 {
+        return;
+    }
+    let mut s = AUTO_DFR_STATE.lock();
+    let ratio = (game_time_s * s.target_fps).clamp(0.1, 4.0);
+    if !s.has_load {
+        s.ema_load = ratio;
+        s.has_load = true;
+    } else {
+        s.ema_load = s.ema_load * 0.92 + ratio * 0.08;
+    }
+
+    let t = ((s.ema_load - 0.70) / (1.05 - 0.70)).clamp(0.0, 1.0);
+    let quant = |v: f32| (v * 0.5).round() * 2.0;
+    let new_full = quant(AUTO_DFR_MAX_FULL - t * (AUTO_DFR_MAX_FULL - AUTO_DFR_MIN_FULL));
+    let new_mid = quant(AUTO_DFR_MAX_MID - t * (AUTO_DFR_MAX_MID - AUTO_DFR_MIN_MID));
+
+    if (new_full != s.full_area || new_mid != s.mid_area)
+        && s.last_change.elapsed() >= AUTO_DFR_CHANGE_COOLDOWN
+    {
+        s.full_area = new_full;
+        s.mid_area = new_mid;
+        s.last_change = Instant::now();
+    }
+}
+
+fn snapshot_ext_payload(saccade: bool) -> DfrExtPayload {
+    let s = AUTO_DFR_STATE.lock();
+    let mut flags = 0u32;
+    if s.has_load {
+        flags |= EXT_FLAG_AUTO_AREAS;
+    }
+    if s.ffr_valid {
+        flags |= EXT_FLAG_FFR_CURVE;
+    }
+    if saccade {
+        flags |= EXT_FLAG_SACCADE;
+    }
+    DfrExtPayload {
+        flags,
+        full_area: s.full_area,
+        mid_area: s.mid_area,
+        ffr_center: s.ffr_center,
+        ffr_edge: s.ffr_edge,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GazeUvSample {
@@ -199,7 +328,7 @@ impl MappedGazeShm {
             ptr: mapped.cast::<AtomicU32>(),
         };
         // Repair any odd sequence left by a previously killed writer and publish initial invalid state.
-        shm.write_sample(GazeUvSample::default());
+        shm.write_sample(GazeUvSample::default(), DfrExtPayload::default());
         Ok(shm)
     }
 
@@ -208,7 +337,7 @@ impl MappedGazeShm {
         unsafe { &*self.ptr.cast::<[AtomicU32; 16]>() }
     }
 
-    fn write_sample(&self, sample: GazeUvSample) {
+    fn write_sample(&self, sample: GazeUvSample, ext: DfrExtPayload) {
         let w = self.words();
         let seq = w[3].load(Ordering::SeqCst).wrapping_add(1) | 1;
         w[3].store(seq, Ordering::SeqCst);
@@ -220,16 +349,20 @@ impl MappedGazeShm {
         w[6].store(sample.u[1].to_bits(), Ordering::SeqCst);
         w[7].store(sample.v[0].to_bits(), Ordering::SeqCst);
         w[8].store(sample.v[1].to_bits(), Ordering::SeqCst);
-        for slot in &w[9..16] {
-            slot.store(0, Ordering::SeqCst);
-        }
+        w[9].store(ext.flags, Ordering::SeqCst);
+        w[10].store(ext.full_area.to_bits(), Ordering::SeqCst);
+        w[11].store(ext.mid_area.to_bits(), Ordering::SeqCst);
+        w[12].store(ext.ffr_center[0].to_bits(), Ordering::SeqCst);
+        w[13].store(ext.ffr_center[1].to_bits(), Ordering::SeqCst);
+        w[14].store(ext.ffr_edge[0].to_bits(), Ordering::SeqCst);
+        w[15].store(ext.ffr_edge[1].to_bits(), Ordering::SeqCst);
         w[3].store(seq.wrapping_add(1), Ordering::SeqCst);
     }
 }
 
 impl Drop for MappedGazeShm {
     fn drop(&mut self) {
-        self.write_sample(GazeUvSample::default());
+        self.write_sample(GazeUvSample::default(), DfrExtPayload::default());
         unsafe {
             libc::munmap(self.ptr.cast::<libc::c_void>(), GAZE_SHM_SIZE);
             libc::close(self.fd);
@@ -292,7 +425,8 @@ impl LinuxDfrGazePublisher {
                             guard.last_sample = GazeUvSample::default();
                         }
                         let sample = guard.last_sample;
-                        guard.shm.write_sample(sample);
+                        let ext = snapshot_ext_payload(false);
+                        guard.shm.write_sample(sample, ext);
                     }
                 }
             })
@@ -315,10 +449,24 @@ impl LinuxDfrGazePublisher {
             (Some(q), Some(v)) => project_gaze_to_uv(q, v, fixation_distance),
             _ => GazeUvSample::default(),
         };
+        let now = Instant::now();
         let mut guard = self.state.lock();
+        let dt = now.duration_since(guard.last_update).as_secs_f32();
+        let is_saccade = if sample.valid && guard.last_sample.valid && dt > 0.001 && dt < 0.08 {
+            let du = (sample.u[0] - guard.last_sample.u[0])
+                .abs()
+                .max((sample.u[1] - guard.last_sample.u[1]).abs());
+            let dv = (sample.v[0] - guard.last_sample.v[0])
+                .abs()
+                .max((sample.v[1] - guard.last_sample.v[1]).abs());
+            du.hypot(dv) / dt > SACCADE_UV_SPEED_THRESHOLD
+        } else {
+            false
+        };
         guard.last_sample = sample;
-        guard.last_update = Instant::now();
-        guard.shm.write_sample(sample);
+        guard.last_update = now;
+        let ext = snapshot_ext_payload(is_saccade);
+        guard.shm.write_sample(sample, ext);
     }
 }
 
@@ -392,7 +540,7 @@ mod tests {
                 u: [0.4, 0.6],
                 v: [0.3, 0.7],
             };
-            shm.write_sample(sample);
+            shm.write_sample(sample, DfrExtPayload::default());
             let w = shm.words();
             assert_eq!(w[0].load(Ordering::SeqCst), GAZE_MAGIC);
             assert_eq!(w[1].load(Ordering::SeqCst), GAZE_VERSION);

@@ -314,10 +314,10 @@ index 00000000..71ccea17
 \ No newline at end of file
 diff --git a/src/dxvk/dxvk_gaze_map.h b/src/dxvk/dxvk_gaze_map.h
 new file mode 100644
-index 00000000..f62a76f3
+index 00000000..58eb88e2
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_map.h
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,327 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -345,6 +345,10 @@ index 00000000..f62a76f3
 +    uint32_t flags = 0u, coarse = 5u;
 +    float r1 = 0.20f, r2 = 0.40f;
 +    float fullArea = -1.0f, midArea = -1.0f;
++    uint32_t extFlags = 0u;
++    float autoFullArea = -1.0f, autoMidArea = -1.0f;
++    std::array<float, 2> ffrCenter = {0.0f, 0.0f};
++    std::array<float, 2> ffrEdge = {1.0f, 1.0f};
 +
 +    bool sameMap(const GazeMapRequest &other) const
 +    {
@@ -454,6 +458,8 @@ index 00000000..f62a76f3
 +      float fullArea,
 +      float midArea,
 +      bool anisoMid,
++      const std::array<float, 2> &ffrCenter,
++      const std::array<float, 2> &ffrEdge,
 +      uint8_t *dst)
 +  {
 +    const uint32_t atlasW = eyeTilesX * 2u;
@@ -468,12 +474,21 @@ index 00000000..f62a76f3
 +    const float r1Px = radius(fullArea, r1Fallback) * minDim;
 +    const float r2Px = radius(midArea, r2Fallback) * minDim;
 +    const bool useAniso = anisoMid && coarse == 5u;
++    const bool useFfr = ffrEdge[0] > 1.01f || ffrEdge[1] > 1.01f;
 +    const uint8_t midRate = uint8_t(std::min(5u, coarse));
 +    const uint8_t coarseRate = uint8_t(coarse);
++    const uint32_t maxWShift = (coarse >> 2) & 3u;
++    const uint32_t maxHShift = coarse & 3u;
 +    const float texelX = float(texelW);
 +    const float texelY = float(texelH);
 +    const float cx = float(eyeTilesX) * texelX;
 +    const float cy = float(eyeTilesY) * texelY;
++    const float invEyeW = 1.0f / std::max(eyeW, 1.0f);
++    const float invEyeH = 1.0f / std::max(eyeH, 1.0f);
++    const float halfCenterX = 0.5f * std::clamp(ffrCenter[0], 0.0f, 0.99f);
++    const float halfCenterY = 0.5f * std::clamp(ffrCenter[1], 0.0f, 0.99f);
++    const float invEdgeSpanX = 1.0f / std::max(0.5f - halfCenterX, 1e-4f);
++    const float invEdgeSpanY = 1.0f / std::max(0.5f - halfCenterY, 1e-4f);
 +    // 4x4 Bayer ordered dithering across a ~3.5% feather band dissolves the hard
 +    // circular transition ring in peripheral vision at zero runtime GPU cost.
 +    static constexpr float Bayer4x4[4][4] = {
@@ -488,20 +503,40 @@ index 00000000..f62a76f3
 +      const float dy = (float(ay) + 0.5f) * texelY - cy;
 +      const float dySq = dy * dy;
 +      const float absDy = std::abs(dy);
++      const float tY = std::clamp((absDy * invEyeH - halfCenterY) * invEdgeSpanY, 0.0f, 1.0f);
++      const float ffrSlopeY = 1.0f + (ffrEdge[1] - 1.0f) * tY;
 +      const float *bayerRow = Bayer4x4[ay & 3u];
 +      uint8_t *row = dst + size_t(ay) * atlasW;
 +      for (uint32_t ax = 0u; ax < atlasW; ax++)
 +      {
 +        const float dx = (float(ax) + 0.5f) * texelX - cx;
-+        const float dJit = std::sqrt(dx * dx + dySq) + (bayerRow[ax & 3u] - 0.5f) * featherPx;
++        const float absDx = std::abs(dx);
++        const float b = bayerRow[ax & 3u] - 0.5f;
++        const float dJit = std::sqrt(dx * dx + dySq) + b * featherPx;
++        uint8_t rate = 0u;
 +        if (dJit < r1Px)
-+          row[ax] = 0u;
++          rate = 0u;
 +        else if (dJit >= r2Px)
-+          row[ax] = coarseRate;
++          rate = coarseRate;
 +        else if (useAniso)
-+          row[ax] = std::abs(dx) >= absDy ? 4u : 1u;
++          rate = absDx >= absDy ? 4u : 1u;
 +        else
-+          row[ax] = midRate;
++          rate = midRate;
++
++        if (useFfr)
++        {
++          // Synchronized VRS + BALVR FFR: never shade finer than ffr.comp's >=2x compression.
++          const float tX = std::clamp((absDx * invEyeW - halfCenterX) * invEdgeSpanX, 0.0f, 1.0f);
++          const float ffrSlopeX = 1.0f + (ffrEdge[0] - 1.0f) * tX;
++          uint32_t wShift = (rate >> 2) & 3u;
++          uint32_t hShift = rate & 3u;
++          if (ffrSlopeX + b * 0.35f >= 1.85f)
++            wShift = std::min(maxWShift, std::max(wShift, 1u));
++          if (ffrSlopeY + b * 0.35f >= 1.85f)
++            hShift = std::min(maxHShift, std::max(hShift, 1u));
++          rate = uint8_t((wShift << 2) | hShift);
++        }
++        row[ax] = rate;
 +      }
 +    }
 +  }
@@ -612,10 +647,10 @@ index 00000000..f62a76f3
 +}
 diff --git a/src/dxvk/dxvk_gaze_shm.h b/src/dxvk/dxvk_gaze_shm.h
 new file mode 100644
-index 00000000..5154df19
+index 00000000..45a41070
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_shm.h
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,97 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +#include <chrono>
@@ -632,7 +667,16 @@ index 00000000..5154df19
 +static_assert(__atomic_always_lock_free(sizeof(uint32_t), nullptr));
 +constexpr uint32_t Magic = 0x325a4147; // "GAZ2"
 +constexpr uint32_t Version = 1;
-+struct Sample { bool valid = false; float u[2] = {0.5f, 0.5f}; float v[2] = {0.5f, 0.5f}; };
++struct Sample {
++  bool valid = false;
++  float u[2] = {0.5f, 0.5f};
++  float v[2] = {0.5f, 0.5f};
++  uint32_t extFlags = 0u;
++  float autoFullArea = -1.0f;
++  float autoMidArea = -1.0f;
++  float ffrCenter[2] = {0.0f, 0.0f};
++  float ffrEdge[2] = {1.0f, 1.0f};
++};
 +inline uint32_t bits(float f) { uint32_t n; std::memcpy(&n, &f, 4); return n; }
 +inline float value(uint32_t n) { float f; std::memcpy(&f, &n, 4); return f; }
 +inline uint32_t load(const uint32_t* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
@@ -670,6 +714,18 @@ index 00000000..5154df19
 +          sample.u[eye] < 0 || sample.u[eye] > 1 || sample.v[eye] < 0 || sample.v[eye] > 1)
 +        sample.valid = false;
 +    }
++    sample.extFlags = words[9];
++    sample.autoFullArea = value(words[10]);
++    sample.autoMidArea = value(words[11]);
++    sample.ffrCenter[0] = value(words[12]);
++    sample.ffrCenter[1] = value(words[13]);
++    sample.ffrEdge[0] = value(words[14]);
++    sample.ffrEdge[1] = value(words[15]);
++    if (!std::isfinite(sample.autoFullArea) || !std::isfinite(sample.autoMidArea))
++      sample.extFlags &= ~1u;
++    if (!std::isfinite(sample.ffrCenter[0]) || !std::isfinite(sample.ffrCenter[1]) ||
++        !std::isfinite(sample.ffrEdge[0]) || !std::isfinite(sample.ffrEdge[1]))
++      sample.extFlags &= ~2u;
 +    return true;
 +  }
 +  return false;
@@ -694,10 +750,10 @@ index 00000000..5154df19
 +} // namespace gaze_bridge
 diff --git a/src/dxvk/dxvk_gaze_source.cpp b/src/dxvk/dxvk_gaze_source.cpp
 new file mode 100644
-index 00000000..64aa41e0
+index 00000000..ad89eb7e
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_source.cpp
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,423 @@
 +#include "dxvk_gaze_source.h"
 +#include "../util/log/log.h"
 +#include "../util/util_env.h"
@@ -829,6 +885,13 @@ index 00000000..64aa41e0
 +        g.flipX[eye] = 0;
 +        g.flipY[eye] = 0;
 +      }
++      g.extFlags = sample.extFlags;
++      g.autoFullArea = sample.autoFullArea;
++      g.autoMidArea = sample.autoMidArea;
++      g.ffrCenter[0] = sample.ffrCenter[0];
++      g.ffrCenter[1] = sample.ffrCenter[1];
++      g.ffrEdge[0] = sample.ffrEdge[0];
++      g.ffrEdge[1] = sample.ffrEdge[1];
 +      return true;
 +    }
 +
@@ -967,6 +1030,11 @@ index 00000000..64aa41e0
 +    resolved.center = centerTiles;
 +    resolved.dotCenter = center;
 +    resolved.flags = flags;
++    resolved.extFlags = g.extFlags;
++    resolved.autoFullArea = g.autoFullArea;
++    resolved.autoMidArea = g.autoMidArea;
++    resolved.ffrCenter = {g.ffrCenter[0], g.ffrCenter[1]};
++    resolved.ffrEdge = {g.ffrEdge[0], g.ffrEdge[1]};
 +    return true;
 +  }
 +
@@ -1111,10 +1179,10 @@ index 00000000..64aa41e0
 +}
 diff --git a/src/dxvk/dxvk_gaze_source.h b/src/dxvk/dxvk_gaze_source.h
 new file mode 100644
-index 00000000..f00cc1bf
+index 00000000..45b5b7e1
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_source.h
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,52 @@
 +#pragma once
 +
 +#include "dxvk_gaze_map.h"
@@ -1143,6 +1211,10 @@ index 00000000..f00cc1bf
 +    {
 +      float cx[2] = {}, cy[2] = {};
 +      int32_t flipX[2] = {}, flipY[2] = {};
++      uint32_t extFlags = 0u;
++      float autoFullArea = -1.0f, autoMidArea = -1.0f;
++      float ffrCenter[2] = {0.0f, 0.0f};
++      float ffrEdge[2] = {1.0f, 1.0f};
 +    };
 +    void *m_file = nullptr, *m_map = nullptr;
 +    const GazeShm *m_shm = nullptr;
@@ -1165,10 +1237,10 @@ index 00000000..f00cc1bf
 +}
 diff --git a/src/dxvk/dxvk_gaze_vrs.cpp b/src/dxvk/dxvk_gaze_vrs.cpp
 new file mode 100644
-index 00000000..15f29223
+index 00000000..2803b8ab
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_vrs.cpp
-@@ -0,0 +1,736 @@
+@@ -0,0 +1,780 @@
 +#include <algorithm>
 +#include <cstdio>
 +#include <cstdlib>
@@ -1431,7 +1503,11 @@ index 00000000..15f29223
 +
 +    FILE *f = std::fopen("Z:\\dev\\shm\\vrchat_dfr_tune", "rb");
 +    if (!f)
++    {
++      m_tuneFileActive = false;
 +      return;
++    }
++    m_tuneFileActive = true;
 +
 +    char line[128];
 +    bool newEnabled = m_tuneEnabled;
@@ -1691,6 +1767,54 @@ index 00000000..15f29223
 +      if (atlasW > m_atlasMax.width || atlasH > m_atlasMax.height)
 +        return false;
 +
++      GazeMapRequest passReq;
++      passReq.shape = shape;
++      passReq.texel = {m_texel.width, m_texel.height};
++      passReq.coarse = coarse;
++      passReq.r1 = m_r1;
++      passReq.r2 = m_r2;
++      passReq.fullArea = m_fullArea;
++      passReq.midArea = m_midArea;
++
++      GazeMapRequest resolved;
++      m_gazeValid = m_gazeSource->sample(passReq, resolved);
++
++      // Apply BALVR Dynamic Auto-DFR areas & FFR curve sync from GAZ2 words[9..15]
++      // whenever no manual vrchat_dfr_tune override is active.
++      if (m_gazeValid && !m_tuneFileActive)
++      {
++        bool atlasChanged = false;
++        if ((resolved.extFlags & 1u) != 0u)
++        {
++          const float newFull = std::clamp(resolved.autoFullArea, 6.0f, 60.0f);
++          const float newMid = std::clamp(resolved.autoMidArea, newFull, 80.0f);
++          if (std::abs(newFull - m_fullArea) >= 0.5f || std::abs(newMid - m_midArea) >= 0.5f)
++          {
++            m_fullArea = newFull;
++            m_midArea = newMid;
++            atlasChanged = true;
++          }
++        }
++        if ((resolved.extFlags & 2u) != 0u)
++        {
++          if (std::abs(resolved.ffrCenter[0] - m_ffrCenter[0]) >= 0.005f
++              || std::abs(resolved.ffrCenter[1] - m_ffrCenter[1]) >= 0.005f
++              || std::abs(resolved.ffrEdge[0] - m_ffrEdge[0]) >= 0.02f
++              || std::abs(resolved.ffrEdge[1] - m_ffrEdge[1]) >= 0.02f)
++          {
++            m_ffrCenter = resolved.ffrCenter;
++            m_ffrEdge = resolved.ffrEdge;
++            atlasChanged = true;
++          }
++        }
++        if (atlasChanged)
++        {
++          m_tuneGen++;
++          for (auto &s : m_slots)
++            s->flags = ~0u;
++        }
++      }
++
 +      // Rebuild the pre-baked radial VRS template only when target dimensions, coarse rate, or tune gen change.
 +      const std::array<uint32_t, 5> atlasKey = {extent.width, extent.height, usedLayers, coarse, m_tuneGen};
 +      if (!m_atlas->layoutInit || m_atlas->key != atlasKey)
@@ -1699,6 +1823,7 @@ index 00000000..15f29223
 +            eyeTilesX, tilesY, m_texel.width, m_texel.height,
 +            eyeW, float(extent.height), coarse,
 +            m_r1, m_r2, m_fullArea, m_midArea, m_tuneAniso,
++            m_ffrCenter, m_ffrEdge,
 +            static_cast<uint8_t *>(m_atlas->stagingMapped));
 +
 +        VkImageSubresourceRange atlasRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
@@ -1749,18 +1874,6 @@ index 00000000..15f29223
 +        cmd->track(m_atlas);
 +      }
 +
-+      GazeMapRequest passReq;
-+      passReq.shape = shape;
-+      passReq.texel = {m_texel.width, m_texel.height};
-+      passReq.coarse = coarse;
-+      passReq.r1 = m_r1;
-+      passReq.r2 = m_r2;
-+      passReq.fullArea = m_fullArea;
-+      passReq.midArea = m_midArea;
-+
-+      GazeMapRequest resolved;
-+      m_gazeValid = m_gazeSource->sample(passReq, resolved);
-+
 +      const int32_t back = m_buffers.writable(completed);
 +      // Hysteresis deadband: avoids per-frame vkCmdCopyImage2 graphics<->compute
 +      // pipeline flushes on RADV from eye-tracker jitter.
@@ -1775,7 +1888,10 @@ index 00000000..15f29223
 +        }
 +        return true;
 +      };
-+      const bool upload = m_gazeValid && back >= 0
++      // Saccade suppression (extFlags bit 2): skip mid-saccade VRAM copies when we already
++      // have an active VRS slot; snap immediately once the eye lands.
++      const bool inSaccade = (resolved.extFlags & 4u) != 0u && m_buffers.active >= 0;
++      const bool upload = m_gazeValid && !inSaccade && back >= 0
 +          && (m_buffers.active < 0 || !matches(m_slots[m_buffers.active]));
 +
 +      if (upload)
@@ -1907,10 +2023,10 @@ index 00000000..15f29223
 +}
 diff --git a/src/dxvk/dxvk_gaze_vrs.h b/src/dxvk/dxvk_gaze_vrs.h
 new file mode 100644
-index 00000000..b4468f36
+index 00000000..af85cba8
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_vrs.h
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,136 @@
 +#pragma once
 +
 +#include "dxvk_gaze_buffer.h"
@@ -2006,8 +2122,11 @@ index 00000000..b4468f36
 +    bool m_tuneAniso = true;
 +    bool m_tuneAllFmt = false;
 +    bool m_tuneProfile = false;
++    bool m_tuneFileActive = false;
 +    int32_t m_tuneDeadband = 48;
 +    uint32_t m_tuneGen = 0u;
++    std::array<float, 2> m_ffrCenter = {0.0f, 0.0f};
++    std::array<float, 2> m_ffrEdge = {1.0f, 1.0f};
 +    uint64_t m_lastTuneCmdId = 0u;
 +    uint32_t m_atlasCopies = 0u;
 +    std::map<std::array<uint32_t, 6>, uint32_t> m_profShapes;

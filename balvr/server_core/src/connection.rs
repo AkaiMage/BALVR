@@ -2643,6 +2643,8 @@ fn connection_pipeline(
                         balvr_events::send_event(EventType::StatisticsSummary(summary));
                     }
                     if let Some(graph) = stats_report.graph {
+                        #[cfg(target_os = "linux")]
+                        crate::tracking::gaze_dfr_linux::report_game_time(graph.game_time_s);
                         balvr_events::send_event(EventType::GraphStatistics(graph));
                     }
 
@@ -3364,6 +3366,15 @@ fn connection_pipeline(
                     foveated_encoding: config.foveated_encoding.is_some(),
                     wired,
                 });
+
+            #[cfg(target_os = "linux")]
+            crate::tracking::gaze_dfr_linux::set_stream_params(
+                fps,
+                config
+                    .foveated_encoding
+                    .as_ref()
+                    .map(|f| (f.center_size, f.edge_ratio)),
+            );
 
             ctx.events_sender
                 .send(ServerCoreEvent::ClientConnected(config))
