@@ -223,17 +223,20 @@ impl Launcher {
             }
             linux_steamvr::linux_hardware_checks();
 
-            let dfr_enabled = data_sources::get_read_only_local_session()
-                .settings()
-                .headset
-                .eye_tracking
-                .linux_dfr_vrs;
-            if dfr_enabled {
+            let local_session = data_sources::get_read_only_local_session();
+            let session_settings = local_session.settings();
+            if session_settings.headset.eye_tracking.linux_dfr_vrs {
                 if let Err(e) = crate::dfr_dxvk_linux::apply_all() {
                     warn!("Failed to apply Linux DFR DXVK patch: {e:#}");
                 }
             } else if let Err(e) = crate::dfr_dxvk_linux::restore_all() {
                 warn!("Failed to restore stock Proton DXVK DLLs: {e:#}");
+            }
+
+            if session_settings.video.linux_amdgpu_high_dpm {
+                crate::amdgpu_dpm_linux::apply_high();
+            } else {
+                crate::amdgpu_dpm_linux::restore();
             }
         }
 
@@ -323,8 +326,11 @@ impl Launcher {
         maybe_kill_steamvr();
 
         #[cfg(target_os = "linux")]
-        if let Err(e) = crate::dfr_dxvk_linux::restore_all() {
-            warn!("Failed to restore stock Proton DXVK DLLs on SteamVR shutdown: {e:#}");
+        {
+            if let Err(e) = crate::dfr_dxvk_linux::restore_all() {
+                warn!("Failed to restore stock Proton DXVK DLLs on SteamVR shutdown: {e:#}");
+            }
+            crate::amdgpu_dpm_linux::restore();
         }
     }
 

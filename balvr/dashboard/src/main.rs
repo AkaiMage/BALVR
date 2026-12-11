@@ -6,6 +6,8 @@ mod autostart;
 mod data_sources;
 mod desktop;
 #[cfg(target_os = "linux")]
+mod amdgpu_dpm_linux;
+#[cfg(target_os = "linux")]
 mod dfr_dxvk_linux;
 #[cfg(target_os = "linux")]
 mod linux_checks;
@@ -120,6 +122,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     if !steamvr_launcher::is_steamvr_running() {
         let _ = dfr_dxvk_linux::restore_all();
+        amdgpu_dpm_linux::restore();
     }
 
     // Release port 9945 before handing off back to the background tray agent if auto-start is on.

@@ -1520,6 +1520,14 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     #[schema(flag = "real-time")]
     pub enforce_server_frame_pacing: bool,
 
+    #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "AMDGPU high-performance clock mode",
+        help = "Linux only. Sets AMDGPU power_dpm_force_performance_level to 'high' while SteamVR is running (when writable by your user) and restores the previous mode on exit. Prevents GPU and VA-API encoder downclocking under light/foveated GPU load."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub linux_amdgpu_high_dpm: bool,
+
     #[schema(flag = "stream-restart")]
     pub encoder_config: EncoderConfig,
 
@@ -3064,6 +3072,7 @@ pub fn session_settings_default() -> SettingsDefault {
             max_buffering_frames: 0.0,
             buffering_history_weight: 0.90,
             enforce_server_frame_pacing: true,
+            linux_amdgpu_high_dpm: true,
             bitrate: bitrate_config_default(),
             preferred_codec: CodecTypeDefault {
                 variant: CodecTypeDefaultVariant::Hevc,
