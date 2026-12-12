@@ -183,7 +183,7 @@ pub fn audio_loop(
     // Decouple network sends from PipeWire's real-time audio callback (matching Windows
     // record_audio_blocking): a busy video socket must never stall PipeWire capture.
     let send_thread = if speaker_info.is_some() {
-        const AUDIO_QUEUE_CAP: usize = 8;
+        const AUDIO_QUEUE_CAP: usize = 32;
         let (batch_tx, batch_rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_CAP);
         let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_CAP + 2);
         for _ in 0..AUDIO_QUEUE_CAP + 2 {
@@ -320,7 +320,14 @@ fn create_speaker_stream(
     sample_rate: u32,
     channel_count: u32,
 ) -> Result<(StreamRc, StreamListener<f32>), pipewire::Error> {
-    let latency_prop = format!("{}/{}", (sample_rate / 100).max(64), sample_rate);
+    // Request ~5 ms latency (256 frames @ 48 kHz) to match wired `batch_ms = 5` and VRChat's
+    // 256-sample PipeWire quantum without starving the headset's 20 ms wired jitter buffer.
+    let target_quantum = if sample_rate == 48_000 {
+        256
+    } else {
+        (sample_rate / 200).max(64)
+    };
+    let latency_prop = format!("{target_quantum}/{sample_rate}");
     let stream = StreamRc::new(
         pw_core.clone(),
         "balvr-audio",
@@ -336,14 +343,26 @@ fn create_speaker_stream(
         },
     )?;
 
+    // Only coalesce runt chunks (< ~2 ms); forward normal ~5 ms quanta immediately so the
+    // headset's 20 ms wired audio buffer stays smoothly fed without 10+ ms burst swings.
+    let min_batch_bytes = ((sample_rate as usize / 500).max(64)) * (channel_count as usize) * 2;
+    let mut pending = Vec::with_capacity(min_batch_bytes.max(4096));
+    let mut spare: Option<Vec<u8>> = None;
+
     let listener: StreamListener<f32> = stream
         .add_local_listener()
         .process(move |stream, _| {
             if let Some(mut pw_buf) = stream.dequeue_buffer()
                 && let Some(pw_data) = pw_buf.datas_mut().first_mut()
-                && let Some(guard) = active_speaker_tx.try_lock()
-                && let Some(active) = guard.as_ref()
             {
+                let Some(guard) = active_speaker_tx.try_lock() else {
+                    return;
+                };
+                let Some(active) = guard.as_ref() else {
+                    pending.clear();
+                    return;
+                };
+
                 let chunk = pw_data.chunk();
                 let offset = chunk.offset() as usize;
                 let size = chunk.size() as usize;
@@ -353,12 +372,6 @@ fn create_speaker_stream(
                     && offset + size <= data.len()
                 {
                     let bytes = &data[offset..offset + size];
-                    let mut out = active
-                        .recycle_rx
-                        .try_recv()
-                        .unwrap_or_else(|_| Vec::with_capacity(size / 2));
-                    out.clear();
-                    out.reserve(bytes.len() / 2);
                     // Convert PipeWire's native F32LE mix to S16LE with clean clamping (avoids
                     // harsh integer wrap/peaking when float mix exceeds +/-1.0).
                     for sample_bytes in bytes.chunks_exact(4) {
@@ -374,10 +387,22 @@ fn create_speaker_stream(
                             0.0
                         };
                         let i = (clamped * 32767.0).round() as i16;
-                        out.extend_from_slice(&i.to_le_bytes());
+                        pending.extend_from_slice(&i.to_le_bytes());
                     }
-                    if !out.is_empty() {
-                        let _ = active.batch_tx.try_send(out);
+
+                    if pending.len() >= min_batch_bytes {
+                        let next_buf = spare
+                            .take()
+                            .or_else(|| active.recycle_rx.try_recv().ok())
+                            .unwrap_or_else(|| Vec::with_capacity(min_batch_bytes.max(4096)));
+                        let out = std::mem::replace(&mut pending, next_buf);
+                        pending.clear();
+                        if let Err(mpsc::TrySendError::Full(mut returned)) =
+                            active.batch_tx.try_send(out)
+                        {
+                            returned.clear();
+                            spare = Some(returned);
+                        }
                     }
                 }
             }
@@ -392,7 +417,7 @@ fn create_speaker_stream(
     stream.connect(
         Direction::Input,
         None,
-        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
         &mut [Pod::from_bytes(&audio_info_to_vec(audio_info)).unwrap()],
     )?;
 
@@ -446,7 +471,7 @@ fn create_mic_stream(
     stream.connect(
         Direction::Output,
         None,
-        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
         &mut [Pod::from_bytes(&audio_info_to_vec(audio_info)).unwrap()],
     )?;
 
