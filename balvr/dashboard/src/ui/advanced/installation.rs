@@ -209,7 +209,7 @@ impl Render for InstallationTab {
                 )
         });
         #[cfg(not(target_os = "linux"))]
-        let dfr_dxvk_card: Option<gpui::Div> = None;
+        let dfr_dxvk_card: Option<gpui_kit::Div> = None;
 
         let autostart_card =
             (cfg!(windows) || cfg!(target_os = "linux")).then(|| {

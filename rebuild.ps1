@@ -198,8 +198,9 @@ foreach ($image in @(
     Stop-Image $image
 }
 Write-Host 'Stopping the adb server so platform-tools can be replaced'
-Stop-Image 'adb.exe'
 & $Adb kill-server | Out-Host
+Start-Sleep -Milliseconds 500
+Stop-Image 'adb.exe'
 Wait-FileUnlocked $Adb 15
 Wait-FileUnlocked $DashboardExe 30
 Wait-FileUnlocked $DesktopExe 30
