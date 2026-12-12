@@ -1827,8 +1827,8 @@ void Renderer::renderInternal(
                         float v0 = std::clamp(eyeInscribed[e][1], 0.f, 1.f);
                         float u1 = std::clamp(eyeInscribed[e][2], 0.f, 1.f);
                         float v1 = std::clamp(eyeInscribed[e][3], 0.f, 1.f);
-                        float const padU = std::max(0.035f, (u1 - u0) * 0.08f);
-                        float const padV = std::max(0.035f, (v1 - v0) * 0.08f);
+                        float const padU = std::max(0.06f, (u1 - u0) * 0.10f);
+                        float const padV = std::max(0.06f, (v1 - v0) * 0.10f);
                         u0 += padU;
                         u1 -= padU;
                         v0 += padV;

@@ -1237,10 +1237,10 @@ index 00000000..45b5b7e1
 +}
 diff --git a/src/dxvk/dxvk_gaze_vrs.cpp b/src/dxvk/dxvk_gaze_vrs.cpp
 new file mode 100644
-index 00000000..e3f25c20
+index 00000000..212597d5
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_vrs.cpp
-@@ -0,0 +1,1139 @@
+@@ -0,0 +1,1163 @@
 +#include <algorithm>
 +#include <cstdio>
 +#include <cstdlib>
@@ -1635,6 +1635,8 @@ index 00000000..e3f25c20
 +    bool newMirrorFlipX = m_tuneMirrorFlipX;
 +    bool newMirrorFlipY = m_tuneMirrorFlipY;
 +    bool newMirrorDot = m_tuneMirrorDot;
++    bool newOcclude = m_tuneOcclude;
++    bool newOccFlipY = m_occludeFlipY;
 +    uint32_t newMirrorMin = m_tuneMirrorMin;
 +    int32_t newDeadband = m_tuneDeadband;
 +    float newFull = m_fullArea;
@@ -1655,6 +1657,8 @@ index 00000000..e3f25c20
 +        else if (k == "mirror_flip_x") newMirrorFlipX = val != 0.0f;
 +        else if (k == "mirror_flip_y") newMirrorFlipY = val != 0.0f;
 +        else if (k == "mirror_dot") newMirrorDot = val != 0.0f;
++        else if (k == "occ_enable") newOcclude = val != 0.0f;
++        else if (k == "occ_flip_y") newOccFlipY = val != 0.0f;
 +        else if (k == "mirror_min") newMirrorMin = uint32_t(std::max(512.0f, val));
 +        else if (k == "deadband") newDeadband = std::max(0, int32_t(val));
 +        else if (k == "full_area") newFull = val;
@@ -1672,10 +1676,13 @@ index 00000000..e3f25c20
 +      for (auto &s : m_slots)
 +        s->flags = ~0u;
 +    }
-+    if (newMirrorFlipX != m_tuneMirrorFlipX || newMirrorFlipY != m_tuneMirrorFlipY)
++    if (newMirrorFlipX != m_tuneMirrorFlipX || newMirrorFlipY != m_tuneMirrorFlipY
++        || newOcclude != m_tuneOcclude || newOccFlipY != m_occludeFlipY)
 +    {
 +      m_tuneMirrorFlipX = newMirrorFlipX;
 +      m_tuneMirrorFlipY = newMirrorFlipY;
++      m_tuneOcclude = newOcclude;
++      m_occludeFlipY = newOccFlipY;
 +      for (auto &s : m_slots)
 +        s->flags = ~0u;
 +    }
@@ -2122,7 +2129,7 @@ index 00000000..e3f25c20
 +        cmd->track(m_atlas);
 +      }
 +
-+      const OccludeSnapshot occlude = readOccludeShm();
++      const OccludeSnapshot occlude = m_tuneOcclude ? readOccludeShm() : OccludeSnapshot{};
 +      std::array<std::array<std::array<int32_t, 4>, 8>, 2> occludePx = {};
 +      for (uint32_t e = 0u; e < 2u; e++)
 +      {
@@ -2149,16 +2156,9 @@ index 00000000..e3f25c20
 +      // Hysteresis deadband: avoids per-frame vkCmdCopyImage2 graphics<->compute
 +      // pipeline flushes on RADV from eye-tracker or panel-head-motion jitter.
 +      const int32_t deadbandPx = m_tuneDeadband;
-+      auto matches = [&](const Rc<Slot> &slot) {
-+        if (slot->shape != resolved.shape || slot->flags != resolved.flags || slot->coarse != resolved.coarse)
-+          return false;
++      auto matchesOcclude = [&](const Rc<Slot> &slot) {
 +        if (slot->occludeCount != occlude.count)
 +          return false;
-+        for (uint32_t i = 0u; i < 4u; i++)
-+        {
-+          if (std::abs(resolved.dotCenter[i] - slot->dotCenter[i]) >= deadbandPx)
-+            return false;
-+        }
 +        for (uint32_t e = 0u; e < 2u; e++)
 +        {
 +          for (uint32_t i = 0u; i < occlude.count[e]; i++)
@@ -2172,9 +2172,22 @@ index 00000000..e3f25c20
 +        }
 +        return true;
 +      };
-+      // Saccade suppression (extFlags bit 2): skip mid-saccade VRAM copies when we already
-+      // have an active VRS slot; snap immediately once the eye lands.
-+      const bool inSaccade = (resolved.extFlags & 4u) != 0u && m_buffers.active >= 0;
++      auto matches = [&](const Rc<Slot> &slot) {
++        if (slot->shape != resolved.shape || slot->flags != resolved.flags || slot->coarse != resolved.coarse)
++          return false;
++        if (!matchesOcclude(slot))
++          return false;
++        for (uint32_t i = 0u; i < 4u; i++)
++        {
++          if (std::abs(resolved.dotCenter[i] - slot->dotCenter[i]) >= deadbandPx)
++            return false;
++        }
++        return true;
++      };
++      // Saccade suppression (extFlags bit 2): skip mid-saccade VRAM copies when only gaze
++      // moved, but NEVER defer when opaque panel occlusion rects changed (avoids stale stamps).
++      const bool occludeChanged = m_buffers.active < 0 || !matchesOcclude(m_slots[m_buffers.active]);
++      const bool inSaccade = !occludeChanged && (resolved.extFlags & 4u) != 0u && m_buffers.active >= 0;
 +      const bool upload = m_gazeValid && !inSaccade && back >= 0
 +          && (m_buffers.active < 0 || !matches(m_slots[m_buffers.active]));
 +
@@ -2285,6 +2298,17 @@ index 00000000..e3f25c20
 +          }
 +          if (occRegionCount > 0u)
 +          {
++            // Required Vulkan WAW barrier between overlapping transfers to slot->image on RADV.
++            VkMemoryBarrier2 waw = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
++            waw.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++            waw.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++            waw.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++            waw.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++            VkDependencyInfo wawDep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++            wawDep.memoryBarrierCount = 1u;
++            wawDep.pMemoryBarriers = &waw;
++            cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &wawDep);
++
 +            VkCopyImageInfo2 occCopy = {VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2};
 +            occCopy.srcImage = m_atlas->solidImage;
 +            occCopy.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -2382,10 +2406,10 @@ index 00000000..e3f25c20
 +}
 diff --git a/src/dxvk/dxvk_gaze_vrs.h b/src/dxvk/dxvk_gaze_vrs.h
 new file mode 100644
-index 00000000..f56059bb
+index 00000000..3d69d02a
 --- /dev/null
 +++ b/src/dxvk/dxvk_gaze_vrs.h
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,166 @@
 +#pragma once
 +
 +#include "dxvk_gaze_buffer.h"
@@ -2496,6 +2520,7 @@ index 00000000..f56059bb
 +    bool m_tuneMirrorFlipX = false;
 +    bool m_tuneMirrorFlipY = false;
 +    bool m_tuneMirrorDot = false;
++    bool m_tuneOcclude = false;
 +    uint32_t m_tuneMirrorMin = 1536u;
 +    VkExtent2D m_observedMirrorExtent = {0u, 0u};
 +    int32_t m_tuneDeadband = 48;
