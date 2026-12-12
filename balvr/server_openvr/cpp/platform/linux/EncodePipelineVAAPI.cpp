@@ -519,7 +519,10 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
 }
 
 balvr::EncodePipelineVAAPI::~EncodePipelineVAAPI() {
-    avcodec_send_frame(encoder_ctx, nullptr);
+    // Do not call avcodec_send_frame(encoder_ctx, nullptr) here: if the encoder errored or
+    // never completed initialization, FFmpeg's hw_base_encode_send_frame can SIGSEGV on flush,
+    // and we discard any remaining packets on teardown anyway. avcodec_free_context safely
+    // closes VA-API surfaces and buffers.
     avcodec_free_context(&encoder_ctx);
     avfilter_graph_free(&filter_graph);
     av_frame_free(&mapped_frame);
