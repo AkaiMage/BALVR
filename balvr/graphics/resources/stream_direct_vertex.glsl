@@ -31,9 +31,10 @@ layout(set = 1, binding = 0, std140) uniform StreamUniforms {
     //      2 = 25x25 FFE mesh (or 1x1 if !enable_ffe) with watertight 8-gon inset cutout
     //      3 = 2-ring 24-gon circular disk (inset, feathered)
     //      4 = 2-tri quad (inset, hard-edged)
-    // .w = flags: bit 0 = enable_ffe, bit 1 = per_eye
+    // .w = flags: bit 0 = enable_ffe, bit 1 = per_eye, bits 8..13 = temporal frame phase (0..63)
     uvec4 meta;
     vec4 tone_params;
+    vec4 eigengrau_params;
 } u;
 
 layout(location = 0) out highp vec2 out_uv;

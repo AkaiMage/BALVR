@@ -1444,6 +1444,47 @@ pub struct ClientToneMappingConfig {
         flag = "real-time"
     )]
     pub dither: bool,
+
+    #[schema(
+        strings(
+            display_name = "Eigengrau (retinal dark noise) strength",
+            help = "Adds subtle, binocularly uncorrelated temporal dark noise in near-black regions to break up flat LCD backlight bleed (0.000 = off, 0.030-0.060 = subtle)."
+        ),
+        flag = "real-time",
+        gui(slider(min = 0.0, max = 0.15, step = 0.005))
+    )]
+    pub eigengrau_strength: f32,
+
+    #[schema(
+        strings(
+            display_name = "Eigengrau shadow ceiling",
+            help = "sRGB luminance where retinal dark noise smoothly fades to zero (0.18 = deep shadows only)."
+        ),
+        flag = "real-time",
+        gui(slider(min = 0.05, max = 0.40, step = 0.01))
+    )]
+    pub eigengrau_ceiling: f32,
+
+    #[schema(
+        strings(
+            display_name = "Eigengrau chromaticity",
+            help = "Blends between pure achromatic luma noise (0.0) and independent per-channel RGB retinal noise (1.0)."
+        ),
+        flag = "real-time",
+        gui(slider(min = 0.0, max = 1.0, step = 0.05))
+    )]
+    pub eigengrau_chroma: f32,
+
+    #[schema(
+        strings(
+            display_name = "Eigengrau grain size",
+            help = "Spatial scale of the retinal noise in swapchain pixels (1.0 = native pixel fine grain, 2.0 = softer receptive-field grain)."
+        ),
+        flag = "real-time",
+        gui(slider(min = 1.0, max = 4.0, step = 0.5)),
+        suffix = " px"
+    )]
+    pub eigengrau_grain_size: f32,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, PartialEq, Clone, Debug)]
@@ -3042,6 +3083,10 @@ pub fn session_settings_default() -> SettingsDefault {
                     toe_strength: 0.0,
                     shoulder_strength: 0.0,
                     dither: true,
+                    eigengrau_strength: 0.0,
+                    eigengrau_ceiling: 0.15,
+                    eigengrau_chroma: 0.15,
+                    eigengrau_grain_size: 1.0,
                 },
             },
             transport_toe: SwitchDefault {

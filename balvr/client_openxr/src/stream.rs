@@ -1720,6 +1720,18 @@ impl StreamContext {
                 ]
             });
         tone_params[3] = frame_metadata.transport_toe_k;
+        let eigengrau_params = self
+            .config
+            .client_tone_mapping
+            .as_ref()
+            .map_or([0.0; 4], |cfg| {
+                [
+                    cfg.eigengrau_strength,
+                    cfg.eigengrau_ceiling,
+                    cfg.eigengrau_chroma,
+                    cfg.eigengrau_grain_size,
+                ]
+            });
         let rendered_inset_quad_uvs = self.renderer.render(
             frames,
             per_eye,
@@ -1742,6 +1754,7 @@ impl StreamContext {
             fdm_centers_ndc,
             acquired_inset_quads,
             tone_params,
+            eigengrau_params,
             &passthrough_rects,
             &output_view_params,
         );

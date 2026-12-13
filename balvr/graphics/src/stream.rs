@@ -74,6 +74,7 @@ struct DirectMainSpec {
     tone_shaping: u32,
     dither: u32,
     poly_dark_cubic: u32,
+    eigengrau: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -90,6 +91,7 @@ struct DirectInsetSpec {
     poly_transfer: u32,
     tone_shaping: u32,
     dither: u32,
+    eigengrau: u32,
     blend_mode: InsetBlendMode,
 }
 
@@ -124,9 +126,10 @@ struct DirectStreamUniforms {
     quad_uv_rect: [f32; 4],
     meta: [u32; 4],
     tone_params: [f32; 4],
+    eigengrau_params: [f32; 4],
 }
 
-const _: () = assert!(mem::size_of::<DirectStreamUniforms>() == 336);
+const _: () = assert!(mem::size_of::<DirectStreamUniforms>() == 352);
 
 pub struct StreamViewParams {
     pub swapchain_index: u32,
@@ -246,6 +249,7 @@ impl StreamRenderer {
         fdm_centers_ndc: Option<[Vec2; 2]>,
         inset_quad_targets: Option<([u64; 2], u32)>,
         tone_params: [f32; 4],
+        eigengrau_params: [f32; 4],
         passthrough_rects: &[PassthroughRectDraw],
         eye_views: &[ViewParams; 2],
     ) -> Option<[[f32; 4]; 2]> {
@@ -261,6 +265,7 @@ impl StreamRenderer {
                 fdm_centers_ndc,
                 inset_quad_targets,
                 tone_params,
+                eigengrau_params,
                 passthrough_rects,
                 eye_views,
             ),
@@ -624,6 +629,7 @@ struct DirectStreamBackend {
     gpu_timer: Option<RefCell<DirectGpuTimer>>,
     logged_padded_main: Cell<Option<UVec2>>,
     logged_padded_inset: Cell<Option<UVec2>>,
+    frame_counter: Cell<u32>,
 }
 
 fn create_direct_render_pass(
@@ -1377,6 +1383,7 @@ impl DirectStreamBackend {
             gpu_timer,
             logged_padded_main: Cell::new(None),
             logged_padded_inset: Cell::new(None),
+            frame_counter: Cell::new(0),
         }
     }
 
@@ -1425,8 +1432,9 @@ impl DirectStreamBackend {
             spec.tone_shaping,
             spec.dither,
             spec.poly_dark_cubic,
+            spec.eigengrau,
         ];
-        let spec_entries: [vk::SpecializationMapEntry; 13] =
+        let spec_entries: [vk::SpecializationMapEntry; 14] =
             std::array::from_fn(|i| vk::SpecializationMapEntry {
                 constant_id: i as u32,
                 offset: (i * mem::size_of::<u32>()) as u32,
@@ -1535,8 +1543,9 @@ impl DirectStreamBackend {
             spec.poly_transfer,
             spec.tone_shaping,
             spec.dither,
+            spec.eigengrau,
         ];
-        let spec_entries: [vk::SpecializationMapEntry; 6] =
+        let spec_entries: [vk::SpecializationMapEntry; 7] =
             std::array::from_fn(|i| vk::SpecializationMapEntry {
                 constant_id: i as u32,
                 offset: (i * mem::size_of::<u32>()) as u32,
@@ -1678,6 +1687,7 @@ impl DirectStreamBackend {
         fdm_centers_ndc: Option<[Vec2; 2]>,
         inset_quad_targets: Option<([u64; 2], u32)>,
         tone_params: [f32; 4],
+        eigengrau_params: [f32; 4],
         passthrough_rects: &[PassthroughRectDraw],
         eye_views: &[ViewParams; 2],
     ) -> Option<[[f32; 4]; 2]> {
@@ -1903,6 +1913,25 @@ impl DirectStreamBackend {
         let dither_eligible =
             self.output_quantization == OutputQuantization::Sdr8Bit && self.enable_srgb_correction;
         let dither = u32::from(tone_params[2] > 0.0 && dither_eligible);
+        let eigengrau_strength = eigengrau_params[0].clamp(0.0, 0.20);
+        let eigengrau = u32::from(eigengrau_strength > 0.0);
+        let srgb_to_lin = |s: f32| -> f32 {
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let strength_lin = srgb_to_lin(eigengrau_strength);
+        let ceiling_lin = srgb_to_lin(eigengrau_params[1].clamp(0.02, 0.5)).max(1e-5);
+        let resolved_eigengrau_params = [
+            strength_lin,
+            1.0 / ceiling_lin,
+            eigengrau_params[2].clamp(0.0, 1.0),
+            1.0 / eigengrau_params[3].clamp(1.0, 4.0),
+        ];
+        let frame_phase = self.frame_counter.get().wrapping_add(1);
+        self.frame_counter.set(frame_phase);
         let ffe_enabled = self.foveation.is_some();
         for view_idx in 0..2 {
             let slot_idx = view_params[view_idx].swapchain_index as usize;
@@ -1928,6 +1957,7 @@ impl DirectStreamBackend {
                     tone_shaping,
                     dither,
                     poly_dark_cubic,
+                    eigengrau,
                 };
                 eye_main_pipes[view_idx] = Some(self.get_or_create_main_pipeline(
                     imp.layout_key,
@@ -1959,6 +1989,7 @@ impl DirectStreamBackend {
                     poly_transfer: u32::from(self.inset_transfer_poly.is_some()),
                     tone_shaping,
                     dither,
+                    eigengrau,
                     blend_mode,
                 };
                 eye_inset_pipes[view_idx] = Some(self.get_or_create_inset_pipeline(
@@ -2434,7 +2465,9 @@ impl DirectStreamBackend {
                     let ffe_eye = precomputed_ffe[view_idx];
 
                     let pt = eye_passthrough[view_idx];
-                    let flags = u32::from(ffe_enabled) | (u32::from(active_per_eye) << 1);
+                    let flags = u32::from(ffe_enabled)
+                        | (u32::from(active_per_eye) << 1)
+                        | ((frame_phase & 0xFFFF) << 8);
 
                     let inset_geom = inset_geoms[view_idx];
 
@@ -2518,6 +2551,7 @@ impl DirectStreamBackend {
                         quad_uv_rect: main_quad_rect,
                         meta: [view_idx as u32, pt_gpu.mode, main_draw_mode, flags],
                         tone_params: resolved_main_tone_params,
+                        eigengrau_params: resolved_eigengrau_params,
                     };
                     let main_ubo_offset = self.ubo_ring.write(ring_slot, &main_ubo);
 
@@ -2616,6 +2650,7 @@ impl DirectStreamBackend {
                             quad_uv_rect: quad_uv,
                             meta: [view_idx as u32, 0, inset_draw_mode, flags],
                             tone_params: resolved_inset_tone_params,
+                            eigengrau_params: resolved_eigengrau_params,
                         };
                         let inset_ubo_offset = self.ubo_ring.write(ring_slot, &inset_ubo);
                         unsafe {
@@ -2710,7 +2745,9 @@ impl DirectStreamBackend {
                 if let Some((_, inset_imp)) = inset_import {
                     let inset_set = &inset_imp.descriptor_set;
                     let inset_scale = inset_imp.scale;
-                    let flags = u32::from(ffe_enabled) | (u32::from(active_per_eye) << 1);
+                    let flags = u32::from(ffe_enabled)
+                        | (u32::from(active_per_eye) << 1)
+                        | ((frame_phase & 0xFFFF) << 8);
                     let quad_scissor = [vk::Rect2D {
                         offset: vk::Offset2D { x: 0, y: 0 },
                         extent: vk::Extent2D {
@@ -2773,6 +2810,7 @@ impl DirectStreamBackend {
                             quad_uv_rect: quad_uv,
                             meta: [view_idx as u32, 0, quad_draw_mode, flags],
                             tone_params: resolved_inset_tone_params,
+                            eigengrau_params: resolved_eigengrau_params,
                         };
                         let quad_ubo_offset = self.ubo_ring.write(ring_slot, &quad_ubo);
                         let quad_rp_begin = vk::RenderPassBeginInfo::default()

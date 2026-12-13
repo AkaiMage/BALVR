@@ -6,6 +6,7 @@ layout(constant_id = 2) const uint SPEC_ENCODING_GAMMA = 0u;
 layout(constant_id = 3) const uint SPEC_POLY_TRANSFER = 0u;
 layout(constant_id = 4) const uint SPEC_TONE_SHAPING = 0u;
 layout(constant_id = 5) const uint SPEC_DITHER = 0u;
+layout(constant_id = 6) const uint SPEC_EIGENGRAU = 0u;
 
 layout(set = 0, binding = 0) uniform mediump sampler2D inset_tex;
 
@@ -29,6 +30,8 @@ layout(set = 1, binding = 0, std140) uniform StreamUniforms {
     uvec4 meta;
     // .x = toe_strength, .y = shoulder_strength, .z = dither_scale (0.0 or 0.5/255.0)
     mediump vec4 tone_params;
+    // .x = strength, .y = inv_ceiling, .z = chroma, .w = inv_grain_size
+    mediump vec4 eigengrau_params;
 } u;
 
 const mediump float DIV12 = 1.0 / 12.92;
@@ -80,6 +83,45 @@ mediump float ign_fast(mediump vec2 p) {
     return fract(52.9829 * fract(dot(q, vec2(0.06711056, 0.00583715))));
 }
 
+highp vec3 hash3_fp32(highp vec2 p, highp float seed) {
+    highp vec2 w = p - 1024.0 * floor(p * (1.0 / 1024.0));
+    highp vec3 p3 = fract(vec3(
+        w.x * 0.1031 + w.y * 0.11369 + seed * 0.618034,
+        w.y * 0.1030 + w.x * 0.13787 + seed * 0.754878,
+        (w.x + w.y) * 0.0973 + seed * 0.569840
+    ));
+    p3 += dot(p3, p3.yzx + 19.19);
+    return fract((p3.xyz + p3.yzx) * p3.zxy);
+}
+
+mediump vec3 apply_eigengrau(mediump vec3 color) {
+    mediump float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    mediump float w = clamp(1.0 - luma * u.eigengrau_params.y, 0.0, 1.0);
+    w *= w;
+    if (w <= 0.0) {
+        return color;
+    }
+
+    highp float inv_grain = float(u.eigengrau_params.w);
+    highp vec2 cell = floor(gl_FragCoord.xy * inv_grain);
+
+    uint frame = (u.meta.w >> 8u) & 0xFFFFu;
+    highp float k0 = float((frame >> 2u) & 1023u);
+    mediump float t = float(frame & 3u) * 0.25;
+    highp float eye_off = (u.meta.x != 0u) ? 137.0 : 0.0;
+
+    mediump vec3 rgb = mix(
+        vec3(hash3_fp32(cell, k0 + eye_off)),
+        vec3(hash3_fp32(cell, k0 + 1.0 + eye_off)),
+        t
+    );
+    mediump vec3 noise = mix(vec3(rgb.g), rgb, u.eigengrau_params.z);
+
+    mediump float strength_lin = u.eigengrau_params.x;
+    mediump float bias = 0.5 * smoothstep(0.0, max(strength_lin, 1e-5), luma);
+    return max(color + (noise - vec3(bias)) * (strength_lin * w), vec3(0.0));
+}
+
 mediump vec3 apply_tone(mediump vec3 color) {
     mediump float toe = u.tone_params.x;
     mediump float shoulder = u.tone_params.y;
@@ -128,6 +170,9 @@ void main() {
     color = apply_color_transfer(color);
     if (SPEC_TONE_SHAPING != 0u) {
         color = apply_tone(color);
+    }
+    if (SPEC_EIGENGRAU != 0u) {
+        color = apply_eigengrau(color);
     }
     out_color = vec4(color, weight);
 }
