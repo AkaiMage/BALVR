@@ -55,7 +55,7 @@ windows = { version = "0.62", features = [
 balvr_filesystem = { path = "../filesystem" }
 bindgen = "0.72"
 cc = { version = "1", features = ["parallel"] }
-walkdir = "2"
+walkdir = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13", default-features = false, features = ["tokio", "screencast", "remote_desktop"] }

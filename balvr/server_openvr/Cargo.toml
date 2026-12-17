@@ -37,7 +37,7 @@ windows = { version = "0.62", features = [
 balvr_filesystem = { path = "../filesystem" }
 bindgen = "0.72"
 cc = { version = "1", features = ["parallel"] }
-walkdir = "2"
+walkdir = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
