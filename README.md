@@ -98,7 +98,7 @@ On Linux, BALVR provides full streaming parity plus AMD/Wayland-specific optimiz
 
 - A **Pico 4 Enterprise** (matching headset APK is bundled with the streamer). For **improved color** (Pico Mode 2 color boost), the headset must be **rooted with root permissions granted** to the BALVR app.
 - **Windows 10/11** or **Linux** (Wayland/PipeWire), SteamVR (or OpenXR apps), and a GPU with a hardware encoder.
-- A USB data cable with developer mode and USB debugging enabled (bundled `adb` handles setup). For optional Wi-Fi, use 5 GHz on the headset and Ethernet on the PC.
+- A USB-C data cable with developer mode and USB debugging enabled (bundled `adb` handles setup). For the best quality and lowest latency, use a **USB-C data cable with a splitter for charging input**. For optional Wi-Fi, use 5 GHz on the headset and Ethernet on the PC.
 
 ## Build
 
