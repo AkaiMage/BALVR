@@ -87,10 +87,7 @@ fn apply_user_settings(dxvk_dir: &Path, backup_dir: &Path) {
     };
     let content = format!("{base}{BALVR_USER_SETTINGS_BLOCK}");
     if let Err(e) = fs::write(&settings_path, content) {
-        warn!(
-            "DFR DXVK: failed to write {}: {e}",
-            settings_path.display()
-        );
+        warn!("DFR DXVK: failed to write {}: {e}", settings_path.display());
     }
 }
 
@@ -240,20 +237,10 @@ pub fn discover_proton_dxvk_dirs() -> Vec<PathBuf> {
 
 fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
     let tmp = dst.with_extension("dll.balvr-tmp");
-    fs::copy(src, &tmp).with_context(|| {
-        format!(
-            "Failed to copy {} to {}",
-            src.display(),
-            tmp.display()
-        )
-    })?;
-    fs::rename(&tmp, dst).with_context(|| {
-        format!(
-            "Failed to replace {} from {}",
-            dst.display(),
-            tmp.display()
-        )
-    })?;
+    fs::copy(src, &tmp)
+        .with_context(|| format!("Failed to copy {} to {}", src.display(), tmp.display()))?;
+    fs::rename(&tmp, dst)
+        .with_context(|| format!("Failed to replace {} from {}", dst.display(), tmp.display()))?;
     Ok(())
 }
 
@@ -447,7 +434,10 @@ pub fn apply_all() -> Result<usize> {
         applied += 1;
     }
 
-    info!("DFR DXVK: applied gaze-VRS DLLs to {applied}/{} Proton installs", dirs.len());
+    info!(
+        "DFR DXVK: applied gaze-VRS DLLs to {applied}/{} Proton installs",
+        dirs.len()
+    );
     Ok(applied)
 }
 
@@ -467,8 +457,8 @@ pub fn restore_all() -> Result<usize> {
         let dst_d3d11 = dir.join("d3d11.dll");
         let dst_dxgi = dir.join("dxgi.dll");
 
-        if let Err(e) = copy_atomic(&bak_d3d11, &dst_d3d11)
-            .and_then(|_| copy_atomic(&bak_dxgi, &dst_dxgi))
+        if let Err(e) =
+            copy_atomic(&bak_d3d11, &dst_d3d11).and_then(|_| copy_atomic(&bak_dxgi, &dst_dxgi))
         {
             warn!("DFR DXVK: failed to restore {}: {e:#}", dir.display());
             continue;

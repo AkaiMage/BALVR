@@ -703,7 +703,7 @@ impl DesktopPictureBlitter {
         };
 
         let spec_vals = spec.spec_vals();
-        let spec_entries: [vk::SpecializationMapEntry; 7] =
+        let spec_entries: [vk::SpecializationMapEntry; 8] =
             std::array::from_fn(|i| vk::SpecializationMapEntry {
                 constant_id: i as u32,
                 offset: (i * std::mem::size_of::<u32>()) as u32,
@@ -874,6 +874,7 @@ impl DesktopPictureBlitter {
             ten_bit_yuv: 0,
             poly_transfer: u32::from(use_poly),
             poly_dark_quad: u32::from(use_poly && !enc_gamma_is_identity),
+            inv_transport_toe: 0,
         };
 
         let (pipe_layout, pipeline) = self.get_or_create_pipeline(
@@ -953,7 +954,7 @@ impl DesktopPictureBlitter {
             edge_fade: 0.0,
             encoding_gamma: self.encoding_gamma,
             flags,
-            _pad: 0,
+            transport_toe_k: 0.0,
             transfer_poly_0,
             transfer_poly_1,
         };

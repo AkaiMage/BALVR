@@ -14,6 +14,7 @@ layout(constant_id = 10) const uint SPEC_TONE_SHAPING = 0u;
 layout(constant_id = 11) const uint SPEC_DITHER = 0u;
 layout(constant_id = 12) const uint SPEC_POLY_DARK_CUBIC = 0u;
 layout(constant_id = 13) const uint SPEC_EIGENGRAU = 0u;
+layout(constant_id = 14) const uint SPEC_INV_TRANSPORT_TOE = 0u;
 
 layout(set = 0, binding = 0) uniform mediump sampler2D main_tex;
 
@@ -39,7 +40,8 @@ layout(set = 1, binding = 0, std140) uniform StreamUniforms {
     vec4 inset_params;
     vec4 quad_uv_rect;
     uvec4 meta;
-    // .x = toe_strength, .y = shoulder_strength, .z = dither_scale, .w = poly_split_thresh
+    // .x = toe_strength, .y = shoulder_strength, .z = dither_scale,
+    // .w = poly_split_thresh (when SPEC_POLY_TRANSFER != 0) or transport_toe_k (exact fallback)
     mediump vec4 tone_params;
     // .x = strength, .y = inv_ceiling, .z = chroma, .w = inv_grain_size
     mediump vec4 eigengrau_params;
@@ -120,6 +122,21 @@ mediump vec3 apply_color_transfer(mediump vec3 color) {
             ? (c * fma(c, fma(c, vec3(u.transfer_poly_1.w), vec3(u.transfer_poly_1.z)), vec3(u.transfer_poly_1.y)))
             : (c * DIV12);
         return max(mix(p, dark, lessThan(c, vec3(thresh))), vec3(0.0));
+    }
+    if (SPEC_INV_TRANSPORT_TOE != 0u) {
+        highp float k = float(u.tone_params.w);
+        if (k > 1e-4) {
+            highp vec3 y = clamp(vec3(color), vec3(0.0), vec3(1.0));
+            highp vec3 om0 = vec3(1.0) - y;
+            highp vec3 s = y / (vec3(1.0) + k * om0 * om0);
+            for (int i = 0; i < 3; ++i) {
+                highp vec3 om = vec3(1.0) - s;
+                highp vec3 f = s + k * s * om * om - y;
+                highp vec3 df = vec3(1.0) + k * om * (vec3(1.0) - 3.0 * s);
+                s = clamp(s - f / df, 0.0, 1.0);
+            }
+            color = s;
+        }
     }
     if (SPEC_SRGB_TO_LINEAR != 0u && SPEC_ENCODING_GAMMA != 0u) {
         highp float enc_gamma = u.inset_params.z;

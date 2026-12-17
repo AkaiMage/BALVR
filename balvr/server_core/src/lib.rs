@@ -412,8 +412,8 @@ static HOT_SETTINGS: HotSettingsCache = HotSettingsCache {
     gaze_pitch_offset_bits: std::sync::atomic::AtomicU32::new(0),
     log_button_presses: AtomicBool::new(false),
     enforce_server_frame_pacing: AtomicBool::new(true),
-    transport_toe_strength_bits: std::sync::atomic::AtomicU32::new(0),
-    transport_toe_adaptive: AtomicBool::new(false),
+    transport_toe_strength_bits: std::sync::atomic::AtomicU32::new(0.75_f32.to_bits()),
+    transport_toe_adaptive: AtomicBool::new(true),
     adapt_to_framerate_enabled: AtomicBool::new(false),
 };
 

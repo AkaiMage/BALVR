@@ -36,10 +36,11 @@ pub(crate) struct StagingFragSpec {
     pub ten_bit_yuv: u32,
     pub poly_transfer: u32,
     pub poly_dark_quad: u32,
+    pub inv_transport_toe: u32,
 }
 
 impl StagingFragSpec {
-    pub(crate) fn spec_vals(&self) -> [u32; 7] {
+    pub(crate) fn spec_vals(&self) -> [u32; 8] {
         [
             self.fix_limited_range,
             self.srgb_to_linear,
@@ -48,6 +49,7 @@ impl StagingFragSpec {
             self.ten_bit_yuv,
             self.poly_transfer,
             self.poly_dark_quad,
+            self.inv_transport_toe,
         ]
     }
 }
@@ -61,7 +63,7 @@ pub(crate) struct BlitPushConstants {
     pub edge_fade: f32,
     pub encoding_gamma: f32,
     pub flags: u32,
-    pub _pad: u32,
+    pub transport_toe_k: f32,
     pub transfer_poly_0: [f32; 4],
     pub transfer_poly_1: [f32; 4],
 }
@@ -323,7 +325,7 @@ impl StagingRenderer {
         };
 
         let spec_vals = spec.unwrap_or_default().spec_vals();
-        let spec_entries: [vk::SpecializationMapEntry; 7] =
+        let spec_entries: [vk::SpecializationMapEntry; 8] =
             std::array::from_fn(|i| vk::SpecializationMapEntry {
                 constant_id: i as u32,
                 offset: (i * std::mem::size_of::<u32>()) as u32,
@@ -433,6 +435,7 @@ impl StagingRenderer {
         frames: [Option<DecodedFrame>; 2],
         per_eye: bool,
         foveal_inset: Option<FovealInset>,
+        transport_toe_k: f32,
     ) {
         let hardware_buffers = [
             frames[0]
@@ -515,6 +518,9 @@ impl StagingRenderer {
                 .get()
                 .is_none_or(|last| last.elapsed() >= INSET_COLOR_CHECK_INTERVAL);
 
+        let transport_toe_k = transport_toe_k.clamp(0.0, 1.0);
+        let inv_transport_toe = u32::from(transport_toe_k > 1e-4);
+
         // Prepare pipelines before opening the command buffer.
         let eye_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [0, 1].map(|eye| {
             eye_imports[eye].map(|imp| {
@@ -524,6 +530,7 @@ impl StagingRenderer {
                     fix_limited_range: u32::from(
                         self.fix_limited_range && imp.color_space.needs_limited_range_fix(),
                     ),
+                    inv_transport_toe,
                     ..Default::default()
                 };
                 self.get_or_create_pipeline(imp.layout_key, imp.set_layout, Some(spec))
@@ -565,6 +572,7 @@ impl StagingRenderer {
                             &eye_imports,
                             &eye_pipes,
                             per_eye,
+                            transport_toe_k,
                             &full_vp,
                             &full_scissor,
                             None,
@@ -589,6 +597,7 @@ impl StagingRenderer {
                         &eye_imports,
                         &eye_pipes,
                         per_eye,
+                        transport_toe_k,
                         &full_vp,
                         &full_scissor,
                         Some((inset.clone(), inset_imp, inset_layout, inset_pipeline)),
@@ -638,6 +647,7 @@ impl StagingRenderer {
                         &eye_imports,
                         &eye_pipes,
                         per_eye,
+                        transport_toe_k,
                         &full_vp,
                         &full_scissor,
                         inset_draw,
@@ -654,6 +664,7 @@ impl StagingRenderer {
         eye_imports: &[Option<PreparedImport>; 2],
         eye_pipes: &[Option<(vk::PipelineLayout, vk::Pipeline)>; 2],
         per_eye: bool,
+        transport_toe_k: f32,
         full_vp: &[vk::Viewport; 1],
         full_scissor: &[vk::Rect2D; 1],
         inset_draw: Option<(
@@ -745,7 +756,7 @@ impl StagingRenderer {
                     edge_fade: 0.0,
                     encoding_gamma: 0.0,
                     flags,
-                    _pad: 0,
+                    transport_toe_k,
                     transfer_poly_0: [0.0; 4],
                     transfer_poly_1: [0.0; 4],
                 };
@@ -796,7 +807,7 @@ impl StagingRenderer {
                         edge_fade: inset.edge_fade,
                         encoding_gamma: 0.0,
                         flags: 0,
-                        _pad: 0,
+                        transport_toe_k: 0.0,
                         transfer_poly_0: [0.0; 4],
                         transfer_poly_1: [0.0; 4],
                     };

@@ -1,12 +1,12 @@
 // hide console window on Windows in release
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod amdgpu_dpm_linux;
 mod audio_driver;
 mod autostart;
 mod data_sources;
 mod desktop;
-#[cfg(target_os = "linux")]
-mod amdgpu_dpm_linux;
 #[cfg(target_os = "linux")]
 mod dfr_dxvk_linux;
 #[cfg(target_os = "linux")]

@@ -321,8 +321,11 @@ pub fn build_streamer(
         if dfr_dxvk_dir.join("d3d11.dll").is_file() && dfr_dxvk_dir.join("dxgi.dll").is_file() {
             let out_dfr_dir = build_layout.firewall_script_dir.join("dfr-dxvk");
             sh.create_dir(&out_dfr_dir).unwrap();
-            sh.copy_file(dfr_dxvk_dir.join("d3d11.dll"), out_dfr_dir.join("d3d11.dll"))
-                .unwrap();
+            sh.copy_file(
+                dfr_dxvk_dir.join("d3d11.dll"),
+                out_dfr_dir.join("d3d11.dll"),
+            )
+            .unwrap();
             sh.copy_file(dfr_dxvk_dir.join("dxgi.dll"), out_dfr_dir.join("dxgi.dll"))
                 .unwrap();
         }

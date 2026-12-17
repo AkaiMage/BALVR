@@ -3090,7 +3090,7 @@ pub fn session_settings_default() -> SettingsDefault {
                 },
             },
             transport_toe: SwitchDefault {
-                enabled: false,
+                enabled: true,
                 content: TransportToeConfigDefault {
                     strength: 0.75,
                     adaptive: true,

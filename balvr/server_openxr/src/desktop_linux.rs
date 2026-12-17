@@ -927,8 +927,9 @@ fn start_dmabuf_registry() -> Arc<DmabufRegistry> {
                                         iov_len: 1,
                                     };
                                     let mut cmsg_buf = [0u8; 64];
-                                    let cmsg_space = libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32)
-                                        as usize;
+                                    let cmsg_space =
+                                        libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32)
+                                            as usize;
                                     let mut msg: libc::msghdr = std::mem::zeroed();
                                     msg.msg_iov = &mut iov;
                                     msg.msg_iovlen = 1;
@@ -1114,7 +1115,9 @@ impl ShmOverlayBuffer {
         let pid = std::process::id();
         let handle = ((pid as u64) << 32) | (slot as u64);
         let path = PathBuf::from(format!("/dev/shm/balvr_pc_ovl_{pid}_{slot}"));
-        let frame_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let frame_bytes = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
         let slot_stride = (frame_bytes + 4095) & !4095;
         let map_len = PC_OVL_SHM_HEADER_BYTES + slot_stride.checked_mul(2)?;
         let file = fs::OpenOptions::new()
@@ -3117,7 +3120,9 @@ pub fn run_overlay(port: u16) {
             }
             OverlayIpcFromServer::SetPcCompositeSources(sources) => {
                 if let Some(p) = &active_portal {
-                    let _ = p.input_tx.send(InputCommand::SyncPcSources(sources.clone()));
+                    let _ = p
+                        .input_tx
+                        .send(InputCommand::SyncPcSources(sources.clone()));
                     for src in &sources {
                         if let StreamSourceId::Window(_) = src {
                             let _ = p.input_tx.send(InputCommand::FocusSource(*src));

@@ -7,6 +7,7 @@ layout(constant_id = 3) const uint SPEC_YCBCR_IDENTITY = 0u;
 layout(constant_id = 4) const uint SPEC_TEN_BIT_YUV = 0u;
 layout(constant_id = 5) const uint SPEC_POLY_TRANSFER = 0u;
 layout(constant_id = 6) const uint SPEC_POLY_DARK_QUAD = 0u;
+layout(constant_id = 7) const uint SPEC_INV_TRANSPORT_TOE = 0u;
 
 layout(set = 0, binding = 0) uniform mediump sampler2D tex;
 
@@ -23,7 +24,7 @@ layout(push_constant) uniform PushConstants {
     // bit 4: 10-bit YUV chroma midpoint (512/1023 instead of 128/255)
     // bit 5: precomputed zero-SFU transfer polynomial for sRGB + encoding_gamma
     uint flags;
-    uint _pad;
+    float transport_toe_k;
     mediump vec4 transfer_poly_0; // (c0, c1, c2, c3)
     mediump vec4 transfer_poly_1; // (c4, d1, d2, 0)
 } pc;
@@ -116,6 +117,21 @@ void main() {
         color = clamp(YCBCR_TO_RGB_FULL_BT709 * ycbcr, 0.0, 1.0);
     } else if (SPEC_FIX_LIMITED_RANGE != 0u) {
         color = LIMITED_MIN + ((LIMITED_MAX - LIMITED_MIN) * color);
+    }
+    if (SPEC_INV_TRANSPORT_TOE != 0u) {
+        highp float k = pc.transport_toe_k;
+        if (k > 1e-4) {
+            highp vec3 y = clamp(vec3(color), vec3(0.0), vec3(1.0));
+            highp vec3 om0 = vec3(1.0) - y;
+            highp vec3 s = y / (vec3(1.0) + k * om0 * om0);
+            for (int i = 0; i < 3; ++i) {
+                highp vec3 om = vec3(1.0) - s;
+                highp vec3 f = s + k * s * om * om - y;
+                highp vec3 df = vec3(1.0) + k * om * (vec3(1.0) - 3.0 * s);
+                s = clamp(s - f / df, 0.0, 1.0);
+            }
+            color = s;
+        }
     }
     if (SPEC_POLY_TRANSFER != 0u) {
         mediump vec3 c = max(color, vec3(0.0));

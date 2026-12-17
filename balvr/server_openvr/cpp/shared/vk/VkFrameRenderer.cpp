@@ -655,8 +655,16 @@ void VkFrameRenderer::CreatePipelines() {
         );
     }
 
-    // Pre-build the default (no transport toe) RGB->YUV compute pipeline for the active bit depth.
-    (void)GetOrCreateRgbToYuvPipeline(Settings_Instance()->m_use10bitEncoder, false);
+    // Pre-build the active RGB->YUV compute pipeline(s) for the active bit depth so the first
+    // frame (and bright/dark adaptive toe transitions) never hitch on shader compilation.
+    float toeStrength = 0.0f;
+    bool toeAdaptive = false;
+    GetTransportToeConfig(&toeStrength, &toeAdaptive);
+    const bool prewarmToe = (!m_enableHdr) && std::isfinite(toeStrength) && toeStrength > 1e-4f;
+    (void)GetOrCreateRgbToYuvPipeline(Settings_Instance()->m_use10bitEncoder, prewarmToe);
+    if (prewarmToe && toeAdaptive) {
+        (void)GetOrCreateRgbToYuvPipeline(Settings_Instance()->m_use10bitEncoder, false);
+    }
 }
 
 void VkFrameRenderer::DestroyPipelines() {

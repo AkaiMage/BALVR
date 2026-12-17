@@ -75,6 +75,7 @@ struct DirectMainSpec {
     dither: u32,
     poly_dark_cubic: u32,
     eigengrau: u32,
+    inv_transport_toe: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -279,6 +280,7 @@ impl StreamRenderer {
                     flashlight,
                     foveation_center_shifts,
                     fdm_centers_ndc,
+                    tone_params[3],
                     passthrough_rects,
                     eye_views,
                 );
@@ -1433,8 +1435,9 @@ impl DirectStreamBackend {
             spec.dither,
             spec.poly_dark_cubic,
             spec.eigengrau,
+            spec.inv_transport_toe,
         ];
-        let spec_entries: [vk::SpecializationMapEntry; 14] =
+        let spec_entries: [vk::SpecializationMapEntry; 15] =
             std::array::from_fn(|i| vk::SpecializationMapEntry {
                 constant_id: i as u32,
                 offset: (i * mem::size_of::<u32>()) as u32,
@@ -1892,22 +1895,29 @@ impl DirectStreamBackend {
         let mut eye_inset_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
         let toe_k = tone_params[3].clamp(0.0, 1.0);
         let resolved_main_transfer = self.main_transfer.resolve(toe_k);
-        let (main_srgb_spec, main_gamma_spec, poly_transfer, poly_dark_cubic, active_main_poly) =
-            match resolved_main_transfer {
-                ResolvedMainTransfer::Exact {
-                    srgb_correction,
-                    gamma,
-                } => (
-                    u32::from(srgb_correction),
-                    u32::from(gamma.is_custom()),
-                    0u32,
-                    0u32,
-                    None,
-                ),
-                ResolvedMainTransfer::Polynomial { poly, dark_cubic } => {
-                    (1u32, 0u32, 1u32, u32::from(dark_cubic), Some(poly))
-                }
-            };
+        let (
+            main_srgb_spec,
+            main_gamma_spec,
+            poly_transfer,
+            poly_dark_cubic,
+            inv_transport_toe,
+            active_main_poly,
+        ) = match resolved_main_transfer {
+            ResolvedMainTransfer::Exact {
+                srgb_correction,
+                gamma,
+            } => (
+                u32::from(srgb_correction),
+                u32::from(gamma.is_custom()),
+                0u32,
+                0u32,
+                u32::from(toe_k > 1e-4),
+                None,
+            ),
+            ResolvedMainTransfer::Polynomial { poly, dark_cubic } => {
+                (1u32, 0u32, 1u32, u32::from(dark_cubic), 0u32, Some(poly))
+            }
+        };
         let tone_shaping =
             u32::from(tone_params[0].clamp(0.0, 0.1) > 0.0 || tone_params[1].clamp(0.0, 0.5) > 0.0);
         let dither_eligible =
@@ -1958,6 +1968,7 @@ impl DirectStreamBackend {
                     dither,
                     poly_dark_cubic,
                     eigengrau,
+                    inv_transport_toe,
                 };
                 eye_main_pipes[view_idx] = Some(self.get_or_create_main_pipeline(
                     imp.layout_key,
@@ -2042,7 +2053,11 @@ impl DirectStreamBackend {
             resolved_inset_tone_params[0],
             resolved_inset_tone_params[1],
             resolved_inset_tone_params[2],
-            main_poly_thresh,
+            if poly_transfer != 0 {
+                main_poly_thresh
+            } else {
+                toe_k
+            },
         ];
 
         // Precompute exact unpadded inset output-space UV rects once per eye so both the main-eye
@@ -3645,6 +3660,7 @@ impl StagedStreamBackend {
         flashlight: [[Option<FlashlightHole>; 2]; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
         _fdm_centers_ndc: Option<[Vec2; 2]>,
+        transport_toe_k: f32,
         passthrough_rects: &[PassthroughRectDraw],
         eye_views: &[ViewParams; 2],
     ) {
@@ -3655,7 +3671,7 @@ impl StagedStreamBackend {
                 f.wait_acquire_fence_cpu();
             }
             if let Some(staging) = self.staging_renderer.as_ref() {
-                staging.render(frames, per_eye, foveal_inset);
+                staging.render(frames, per_eye, foveal_inset, transport_toe_k);
             }
             self.has_staged_frame.set(true);
         }

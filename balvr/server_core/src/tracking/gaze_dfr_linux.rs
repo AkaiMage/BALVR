@@ -392,7 +392,10 @@ impl LinuxDfrGazePublisher {
         let shm = match MappedGazeShm::open(&path) {
             Ok(s) => s,
             Err(e) => {
-                warn!("Linux DFR gaze publisher could not open {}: {e}", path.display());
+                warn!(
+                    "Linux DFR gaze publisher could not open {}: {e}",
+                    path.display()
+                );
                 return None;
             }
         };

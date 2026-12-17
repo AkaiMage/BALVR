@@ -60,11 +60,10 @@ fn apply_high_to_path(path: &Path, saved: &mut HashMap<PathBuf, String>) {
     }
     match fs::write(path, "high\n") {
         Ok(()) => {
-            saved.entry(path.to_path_buf()).or_insert_with(|| current.clone());
-            info!(
-                "AMDGPU DPM: set {} to high (was {current})",
-                path.display()
-            );
+            saved
+                .entry(path.to_path_buf())
+                .or_insert_with(|| current.clone());
+            info!("AMDGPU DPM: set {} to high (was {current})", path.display());
         }
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
             debug!(

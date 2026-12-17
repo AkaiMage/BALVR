@@ -11,13 +11,7 @@
 #![cfg(target_os = "linux")]
 
 use balvr_common::{debug, info};
-use std::{
-    collections::HashSet,
-    fs,
-    os::unix::fs::MetadataExt,
-    path::Path,
-    time::Duration,
-};
+use std::{collections::HashSet, fs, os::unix::fs::MetadataExt, path::Path, time::Duration};
 
 const VR_TARGET_NICE: i32 = -11;
 const GAME_TARGET_NICE: i32 = -6;
@@ -58,7 +52,10 @@ fn should_elevate_thread(
     match proc_comm {
         "vrcompositor" => {
             if tid == pid
-                || matches!(thread_comm, "vrcompositor" | "RenderThread" | "SignalThread")
+                || matches!(
+                    thread_comm,
+                    "vrcompositor" | "RenderThread" | "SignalThread"
+                )
                 || thread_comm.starts_with("WSI swapchain")
             {
                 Some(VR_TARGET_NICE.max(min_nice))
