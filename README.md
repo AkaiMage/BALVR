@@ -2,98 +2,122 @@
 
 # BALVR
 
-BALVR streams VR from a Windows PC to a Pico 4 Enterprise. It is a fork of [ALVR](https://github.com/alvr-org/ALVR) v21.0.0-dev14. History diverges from upstream at `22f991bac` (`feat: add the PyroWave codec`). The commits after that retune the stream for this headset: its 2560 view, Adreno 650 decoder, eye tracking, and Enterprise face tracking.
+BALVR streams VR and spatial desktop workspaces from a **Windows** or **Linux** PC to a **Pico 4 Enterprise**. It is a fork of [ALVR](https://github.com/alvr-org/ALVR) v21.0.0-dev14, diverging from upstream at `22f991bac` (`feat: add the PyroWave codec`). Everything after that retunes the pipeline end-to-end for this headset: its 2560×2560 per-eye display, Adreno 650 decoder/GPU, eye tracking, Enterprise face tracking, and Pico Motion Trackers.
 
-Keep the dashboard open and plug in the Pico 4 Enterprise over USB. BALVR installs the matching bundled client and prepares its permissions automatically. The stream protocol has changed since upstream ALVR, so a store build or an upstream APK will not connect.
+Keep the dashboard (or background tray agent) open and plug in the Pico 4 Enterprise over USB. BALVR checks the bundled APK, installs or updates it, grants permissions, and enables eye/face tracking automatically. The stream protocol has diverged from upstream ALVR, so store builds or upstream APKs will not connect.
 
-The work was developed on Windows with an AMD GPU (AMF, including Navi 1). NVIDIA and Intel encoders are still in the tree from upstream.
+### Tested hardware & platforms
 
-## Picture
+- **Headset:** Pico 4 Enterprise (Android 10, Adreno 650, USB and 5 GHz Wi-Fi, Pico Motion Trackers; root with root permissions granted to the headset app is required for Pico Mode 2 improved color).
+- **Windows:** Windows 10/11 with AMD GPUs via Vulkan + AMF (including Navi 1 and newer RDNA cards). NVIDIA (NVENC) and Intel encoders remain in the tree from upstream.
+- **Linux:** Arch/Wayland (Hyprland and KDE Plasma) with AMD GPUs via Vulkan + VA-API + PipeWire, including SteamVR/Proton games with bundled gaze-driven DXVK DFR.
 
-The Pico 4's largest view is 2560×2560 per eye. Transcoding resolution and the emulated headset view default to that size (encoded side by side as 5120×2560). Games render the streamed size and the compositor copies those pixels 1:1. Before SteamVR launches, an **Auto** render resolution in `steamvr.vrsettings` is switched to Custom 100%. A Custom percentage that is already set is left as it is. SteamVR refuses driver writes to that setting, so the dashboard edits the file while SteamVR is closed.
+## Picture, encoding & latency
 
-Each eye is its own H.264 or HEVC stream. The client presents a pair only when both eyes share a timestamp, and repeats the last complete pair until the next one arrives. Foveated encoding is on, with a sharp center of 0.25×0.25 of each eye. Eye tracking moves that center for SteamVR games and for games on BALVR's OpenXR runtime. Peripheral pixels are box-filtered across the source texels they cover.
+The Pico 4's maximum view is 2560×2560 per eye. Transcoding resolution and the emulated headset view default to that size (5120×2560 side by side) so games render at the streamed resolution and the compositor copies pixels 1:1. Before SteamVR launches, an **Auto** render resolution in `steamvr.vrsettings` is switched to Custom 100% (existing Custom percentages are preserved).
 
-The headset's hardware decoder sets the bitrate ceiling, per stream. With the level on auto, the encoder uses the highest level the GPU and the Pico decoder both allow.
+- **Native Vulkan pipeline (client & Windows server):** Replaced OpenGL ES and `wgpu` on Android with native Vulkan (shared `VkDevice` with PyroWave on a dedicated queue, persistent pipeline cache, direct `AHardwareBuffer` sampling, specialized shaders, Fragment Density Map / FDM foveation, vertex-mesh FFE unsqueezing, and async SyncFD semaphore handoff from PyroWave GPU decode). On Windows, a **Vulkan REALTIME Async Compute** renderer (`VkFrameRenderer`) fuses grain, sharpening, color correction, and FFR with zero-copy handoff to AMF and PyroWave.
+- **Dual per-eye streams (Windows & Linux):** Each eye is encoded as its own **10-bit HEVC** (default) or H.264 stream. The client presents a pair only when both eyes share a timestamp, holding the last complete pair until the next arrives.
+- **Zero-buffer late-latching & VSync phase-lock:** Zero-buffer drain-to-latest MediaCodec decoder (`max_buffering_frames: 0`), headset-synced VSync phase-lock, pre-`xrBeginFrame` pacing, and `recvmmsg` / TCP read-ahead with a zero-copy `SliceAssembler` on the client.
+- **Eye-tracked foveated encoding (FFE) & bitrate priority:** Enabled by default with a 0.25×0.25 sharp center per eye, tracking gaze for both SteamVR and BALVR OpenXR games, with box-filtered peripheral downsampling. AMF (Windows) and VA-API (Linux) allocate higher bitrate to the gaze region via ROI maps, hollow out the ROI inside the PyroWave foveal inset so HEVC/H.264 doesn't waste bits on covered pixels, and mask out VR pixels occluded behind opaque headset panels before encoding. On AMD GPUs that advertise slice output, each slice is sent as its own packet; Navi 1 GPUs that stall on HEVC slices send complete frames and are probed for High Tier.
+- **Pre-encode foveal grain filter:** Fused into the Vulkan FFR pass to preserve smooth gradients under compression.
+- **Separate USB & Wi-Fi profiles:** Independent bitrate, codec, foveation, and audio buffering settings for USB vs. Wi-Fi (and separate Desktop vs. VR settings trees). Adaptive Bitrate budgets the foveal inset and holds steady when the PC GPU is saturated.
+
+The headset's hardware decoder sets the per-stream bitrate ceiling. With level on auto, the encoder selects the highest level both the GPU and Pico decoder allow:
 
 | Codec | Level | Cap per stream |
 | --- | --- | --- |
 | H.264 | up to 6.1 | 220 Mbps |
 | HEVC | high tier, up to 6.1 | 160 Mbps |
 
-With "Center bitrate priority" (on by default), AMF gives the full-resolution center of each eye more of the frame's bitrate and the edges less, following the gaze; Adaptive or Constant bitrate still sets the total. On AMD, the AMF options are in the dashboard, and each slice goes out as its own packet when the GPU can emit slices. Navi 1 does not advertise HEVC slice output and stalls if it is asked for slices, so those GPUs send the finished frame as one picture. A Navi 1 that omits its HEVC tier cap is tried as high tier, which is what this decoder accepts.
+### Color, shadow precision & tone shaping
 
-### Color
+- **Full-range BT.709 & luminance-preserving YUV:** The Adreno 650 misinterprets full-range YCbCr as limited range, crushing blacks, whites, and saturated colors. The client decodes full-range BT.709 directly, and on Windows a single-pass LDS Vulkan compute shader (`rgb_to_yuv.comp`) converts sRGB to rounded 10-bit P010 / 8-bit NV12 with a luminance-preserving Newton-Raphson luma solver (avoiding AMF's truncating conversion).
+- **Dark-shadow transport toe (on by default):** Applies a bright-preserving sRGB toe-lift curve (`s + k·s·(1-s)²`, default strength `0.75`) before 10-bit encoding—automatically adapting per frame to scene brightness via a zero-atomic 16×16 luma grid—and inverts it frame-accurately on the headset folded directly into the zero-SFU EOTF polynomial (0 extra GPU ops on Adreno).
+- **Client-side tone shaping & dithering:** Zero-SFU interleaved gradient noise sRGB dithering is on by default, with live sliders for near-black toe crush, highlight shoulder roll-off, and an opt-in **Eigengrau** (retinal dark noise) shader prototype.
+- **Pico Mode 2 improved color (requires root):** For improved color, the headset must be **rooted with root permissions granted to the BALVR app**. When enabled (default `1.35`), BALVR applies a linear-RGB saturation boost via Pico's compositor Mode 2 while active and restores your previous color mode on pause or exit.
+- **Live color correction:** Brightness (`0.026`), contrast (`0.06`), saturation (`1.0`), gamma (`1.2`), sharpening (`0.8`), and per-channel RGB gains apply live on the next frame with headroom-preserving saturation roll-off.
 
-The Adreno 650 reports a full-range picture and converts it as limited range, which crushes black, white, and saturated colors. The client samples raw YCbCr (`GL_EXT_YUV_target`) and converts full-range BT.709 in the staging shader. On the PC, SDR H.264 and HEVC frames are converted to NV12 with rounding before they reach AMF, because AMF's own conversion truncates and leaves the picture about a level dark. The staging texture stays non-sRGB, so a frame that is already gamma-encoded is sampled as stored. The saturation boost eases off as a channel runs out of headroom, so bright saturated colors keep their hue.
+## PyroWave & foveal 4:4:4 inset
 
-Color-correction sliders apply on the next frame. Turning the pass on or off rebuilds the composition pass, and SteamVR stays open. The stored grade starts on: brightness 0.026, contrast 0.06, saturation 1.0, gamma 1.2, and sharpening 0.8, with separate red, green, and blue gains.
+PyroWave (added in `22f991bac`) encodes 4:4:4 chroma on the PC and decodes on Vulkan 1.1 on the Pico 4 (Android 10, no `vkWaitSemaphores` or `VK_KHR_synchronization2`). While full-frame 4:4:4 does not hold 90 fps on Adreno 650, **Foveal 4:4:4 inset** (on by default on both Windows and Linux) does:
 
-## PyroWave and the foveal inset
+- Copies a gaze-following **512×512** square from the sharp center of each eye, encodes it as PyroWave 4:4:4 (**400 Mbps** default, following adaptive bitrate), and renders it as a **native per-eye OpenXR Quad layer** (`standalone_quad_layer: true`) with an independent Vulkan queue submit and a watertight 16-gon cutout in the main eye pass.
+- Pairs each main frame with its matching inset timestamp (retrying a late inset rather than flickering), with a configurable edge fade (default `0.3`).
 
-PyroWave is the experimental wavelet codec added in `22f991bac`. The Windows encoder can send 4:4:4, and the Pico client decodes it on Vulkan 1.1. PyroWave chroma defaults to 4:4:4. This headset is Android 10: the loader has no `vkWaitSemaphores`, and the driver has no `VK_KHR_synchronization2`. Full-frame 4:4:4 does not hold 90 fps here.
+## Spatial desktop & in-VR overlays
 
-The use that does hold frame rate is **Foveal 4:4:4 inset** under Video, on by default. A gaze-following square (400 px, 600 Mbps) is copied from the sharp center of each eye, sent as one PyroWave 4:4:4 picture, and drawn over the H.264 center. A pair is shown together with its inset. A late inset keeps the previous frame up and is retried, so the square does not flicker. The edge fades into the H.264 picture (default fade 0.5). Constant bitrate defaults to 1000 Mbps; the encoder still clamps to the codec cap above. The emulated headset and controllers default to Pico 4.
+- **Standalone Desktop mode:** Stream PC monitors and individual windows without SteamVR (Windows WGC/DXGI; Linux PipeWire, KDE per-window capture, and Hyprland `ext-image-copy-capture` with zero-copy DMA-BUF). Panels render on an **OpenXR Quad & CylinderKHR fast-path** with BSP depth partitioning, gaze prioritization, **Auto curvature** (plus per-panel curve sliders), CAS sharpening, close-up Catmull-Rom filtering, Lanczos-2 mipmaps, and OS cursor rendering.
+- **Smart desktop encoding & eye-tracked foveation:** Foveates desktop streams around your gaze, shifts bitrate toward the looked-at panel, pauses encoding for panels out of view, encodes only on frame changes, dynamically sizes each stream to what its panels actually need, and blends frames of unfocused panels.
+- **Desktop UX & media features:**
+  - **Bare-hand control:** Automatically drives desktop panels with hand tracking when no controller is held on that side.
+  - **Built-in virtual keyboard** for desktop sessions.
+  - **Drag-and-drop video playback:** Drop a local video file onto the dashboard to play it directly on a desktop panel.
+  - **Stereoscopic 3D panels** (foveated per eye) and a **per-panel CRT shader** (baked once per incoming frame).
+  - **XSOverlay-style ergonomics:** Smooth eased grabbing that keeps panels facing you with a level top edge (with an optional "Allow rotation" toggle), thumbstick resize while grabbing, panel duplication (spawns at 85% in front), per-panel color/sharpening and FPS caps, click-vs-drag stabilization, and dual-controller additive thumbstick scrolling.
+- **In-VR floating desktop panels:** Bring PC monitors and windows into any VR game via PC-side Vulkan compositing with eye-tracked foveated 4× RGSS + edge MSAA, curved cylinders, per-pixel Z-buffer, a 270 Hz drag pose stream, and independent display-rate recompositing.
+- **Quick Menu, Edit Mode & Wrist Watch HUD:** Use the Pico Capture button as a universal session control—open the panel menu on the looked-at panel without clicking through to the desktop, toggle Edit Mode (`Capture + Grip`), check live PC game FPS, PC CPU/RAM telemetry, and PICO tracker batteries on the **Glanceable Wrist Watch HUD**, and view **Windows Toast Notifications** in VR.
+- **Passthrough & Dark Room:** Desktop Dark Room environment, room-anchored passthrough rectangles (rendered inline in GMEM), an independent **left-hand passthrough flashlight** (`Capture + Left Trigger`), and short passthrough pause/resume that keeps the stream alive with instant IDR recovery and preserved bitrate.
 
-## Changes that apply on a live session
+## Linux performance & gaze-driven DFR
 
-- **Refresh rate.** Preferred FPS, including a pick in SteamVR's list, moves the running stream to the closest rate the client supports. Offered rates include 100, 144, 180, 200, and 240 Hz, narrowed to what the connected client reports. SteamVR stays open.
-- **Encoder, picture, and wired settings.** The encoder is rebuilt in place. The headset reconnects when the bitstream contract changes.
-- **USB and Wi-Fi.** Plugging or unplugging the cable moves the stream between USB and Wi-Fi on the same SteamVR session. The stream stays on Wi-Fi until a USB client can carry it, and the headset's Wi-Fi address is kept while the cable is attached.
+On Linux, BALVR provides full streaming parity plus AMD/Wayland-specific optimizations:
 
-The dashboard lists graphics adapters in DXGI order, the same order the encoder uses, so a machine with both AMD and NVIDIA can pick the card by name. CPU and GPU performance hints reach the client without restarting it.
+- **Bundled Gaze-Driven Dynamic Foveated Rendering (DFR):** Ships a custom DXVK VRS mod driven by headset eye tracking, featuring Dynamic Auto-DFR, a synchronized VRS+FFR curve, saccade suppression, gaze-only edge-directed AA (8-step chroma + CAS), zero-VRAM gaze-foveated VRS for VRChat mirror passes, and optional panel-occlusion VRS behind opaque VR overlays.
+- **Low-latency pacing & system tuning:** Sub-10 µs phase-locked vsync pacing, `TCP_QUICKACK` receive tuning, automatic AMDGPU high-performance DPM mode while SteamVR is running, `RLIMIT_NICE` VR priority boosting, and persistent `RT_PROCESS` PipeWire audio (`BALVR Headset`, 48 kHz native, 256-frame quantum).
+
+## Live session changes
+
+- **Refresh rate:** Preferred FPS (including SteamVR's list) switches the running stream to the closest client-supported rate (up to 240 Hz where supported) without restarting SteamVR.
+- **Encoder, picture, and wired settings:** The encoder rebuilds in place; the headset reconnects automatically when the bitstream contract changes.
+- **Seamless USB ↔ Wi-Fi handoff:** Plugging or unplugging USB moves the stream between USB and Wi-Fi on the same SteamVR session while preserving the headset's Wi-Fi address.
+- **Adapter selection & performance hints:** Graphics adapters are listed in DXGI/Vulkan order by name; CPU/GPU performance hints apply live.
 
 ## OpenXR runtime
 
-`balvr_xr_runtime.dll` and `balvr_xr_compositor.exe` let an OpenXR game talk to the headset without SteamVR. The same compositor can hand frames into a SteamVR headset session that stays up for the life of SteamVR. Those games get the same per-eye streams and the same eye-tracked foveation centers. Controller poses are predicted out to the head's motion-to-photon time, and `xrSyncActions` reads a fresh tracking sample. With "Eye gaze for games" on, the runtime offers `XR_EXT_eye_gaze_interaction`: `/user/eyes_ext/input/gaze_ext/pose` is the headset's combined gaze from the point between the eyes, refreshed by `xrSyncActions`, and not valid while the eyes are closed. `balvr_openxr_smoke.exe` checks it against a stand-in for the driver session. With SteamVR up and the headset streaming, `balvr_openxr_smoke.exe --live-gaze` shows a magenta view for 20 s and prints where the eyes look, in degrees right and up of straight ahead.
+`balvr_xr_runtime.dll` and `balvr_xr_compositor.exe` implement **OpenXR 1.1 with 55 extensions** (with a Win32 registry installer), letting OpenXR games talk to the headset directly without SteamVR or hand frames into an active SteamVR session. Includes `XR_KHR_D3D12_enable` with direct Vulkan fence import (bypassing the D3D11 sync bridge), `XR_EXT_eye_gaze_interaction` (`/user/eyes_ext/input/gaze_ext/pose`), per-eye streams, eye-tracked foveation, and motion-to-photon pose prediction. `balvr_openxr_smoke.exe --live-gaze` verifies live gaze against a running stream.
 
 ## Audio
 
-On Windows, BALVR includes a built-in virtual USB audio headset (`BALVR Headset`, UAC 1.0 over [`usbip-win2`](https://github.com/vadimgrn/usbip-win2)). When `usbip-win2` is installed, streaming automatically attaches `BALVR Headset` (48 kHz stereo speakers + 48 kHz wideband microphone), switches Windows default playback and recording devices (and SteamVR audio in VR mode), follows Windows volume/mute controls, and restores your previous audio devices when the stream stops. The dashboard setup wizard and **Advanced > Settings & tools > Installation** can install `usbip-win2` in one click. If `usbip-win2` is not installed, BALVR falls back to WASAPI loopback for speakers and Steam Streaming Microphone / VB-CABLE / Virtual Audio Cable for the microphone.
+- **Prioritized low-latency delivery:** Audio packets are scheduled ahead of video, using a low-latency 2-burst AAudio ring on the headset.
+- **Windows:** Built-in virtual USB audio headset (`BALVR Headset`, UAC 1.0 over [`usbip-win2`](https://github.com/vadimgrn/usbip-win2)). Automatically attaches on stream start (48 kHz stereo speakers + 48 kHz wideband mic), switches Windows/SteamVR default devices, follows Windows volume/mute, and restores previous devices on stop. One-click driver install is built into the dashboard Setup guide and **Advanced > Settings & tools > Installation**. Falls back to WASAPI loopback + Steam Streaming Microphone / VB-CABLE if `usbip-win2` is absent.
+- **Linux:** Persistent PipeWire virtual headset devices (`BALVR Headset`) at native 48 kHz with `RT_PROCESS` scheduling that survive reconnects.
 
-## Face tracking
+## Tracking, face & body
 
-The Pico 4 Enterprise exposes the legacy Pico face API. Those weights are sent as VRChat's `/tracking/face/v1` OSC blob (102 Unified Expressions). The default configuration enables VRChat OSC with full eye and face tracking. Blink reads the blink weights. The VRChat output is its own "Social presence" setting: with face tracking off it still sends eye gaze and eyelids, without the face blob.
+- **270 Hz tracking & damped controller prediction:** Uses the latest 270 Hz controller samples with lever-arm kinematics (`pose_offset`), real grip/aim poses (stripping SteamVR's `-11cm` offset), and live-tunable damped prediction. Includes a built-in **270 Hz trace recorder, offline tuner, and latency breakdown log**.
+- **Face & eye tracking:** Reads the Pico 4 Enterprise legacy face API and sends VRChat's `/tracking/face/v1` OSC blob (102 Unified Expressions) by default. **Social presence** can send eye gaze and eyelid/blink tracking independently even when full face tracking is off.
+- **Pico Motion Trackers:** Paired trackers in Pico OS need no extra setup; hip, chest, elbow, knee, and foot trackers appear in SteamVR on first tracking (including mid-stream power-on) without restarting SteamVR. Uncalibrated trackers open Pico's calibration app once per connection.
 
-## Resolution
+## Using the dashboard & lobby
 
-Individual resolution controls are under **Advanced > Settings & tools > Settings > VR > Video**. Resolution is shared between USB and Wi-Fi. The Pico 4 clamps the per-eye view to 2560; increasing it beyond that does not increase this headset's view size.
-
-## Using the dashboard
-
-**Overview** shows headset preparation, trackers and hands, desktop streamer, and VR streamer. **Ready** means the headset app has been prepared, not that a stream is running. Live tracking is checked only while streaming.
-
-1. Turn on the headset and plug it into this PC with a USB data cable. Allow USB debugging in the headset if asked. On your own PC, select **Always allow**.
-2. Leave the dashboard open. With USB enabled, it checks the Pico 4 Enterprise's app against the bundled APK, installs it if needed, grants microphone/eye/face/capture permissions, and enables Pico eye and face tracking. Automatic client launch opens the app once per attachment; closing it while idle does not repeatedly reopen it. USB and automatic-launch settings remain configurable.
-3. Choose **Start desktop** for PC windows and videos, or **Start VR** for SteamVR games. Desktop and VR run one at a time; stop the active streamer before switching. The streamer takes exclusive ownership of USB while running, so dashboard preparation cannot interrupt video.
-4. Use **View tracking details** to check individual trackers, eye, face and body tracking. Motion trackers are optional. Eye calibration, when needed, still takes place in the headset.
-
-Pico Motion Trackers paired in Pico OS need no setup. During a VR stream the headset's body tracking uses them, and SteamVR gets hip, chest, elbow, knee and foot trackers the first time each is tracked. That includes trackers turned on mid-stream, and SteamVR does not restart. Trackers that have not been calibrated open Pico's calibration app once per connection. Without trackers nothing is added. Body tracking can be turned off under **Advanced > Settings & tools > Settings > VR > Headset > Body tracking**.
-
-**Headset setup** shows USB preparation status and connection guidance. Optional Wi-Fi approval, fallback, and manual addresses are under **Advanced connection options**. The three-step **Setup guide** checks and installs the Windows headset audio driver (`usbip-win2`) and keeps firewall and reset controls under **Advanced setup options**.
-
-The expandable **Advanced** menu contains **Settings & tools**, **Performance**, and **About**. Settings & tools is the single full settings menu: VR/Desktop trees, USB/Wi-Fi values, logs, installation, debug, and launch/recovery tools. The duplicate preset settings page has been removed; saved streaming settings are unchanged.
+- **Native GPUI dashboard & tray agent:** Replaces upstream's `egui` dashboard with a zero-idle GPUI app, optional headless background tray agent, Windows auto-start, automatic cleanup of leftover upstream ALVR driver manifests, and embedded Git commit versioning.
+- **Remote launch from VR:** Put on the headset and start **VR** or **Desktop** mode directly from the frosted-glass OpenXR lobby (with animated Pico 4 controllers) without taking the headset off.
+- **USB auto-preparation:** Plug in over USB with debugging enabled; the dashboard installs/updates the matching APK, grants permissions, enables eye/face tracking, and launches the client once per attachment.
+- **Optional VR game window management:** Automatically shrink or minimize the mirrored PC game window while in VR.
 
 ## Requirements
 
-- A Pico 4 Enterprise; the matching headset app is included with the streamer.
-- Windows 10 or 11, SteamVR, and a GPU with a hardware encoder.
-- A USB data cable, developer mode, and USB debugging. The dashboard uses the bundled `adb` for automatic preparation. For optional Wi-Fi, use 5 GHz on the headset and Ethernet on the PC.
+- A **Pico 4 Enterprise** (matching headset APK is bundled with the streamer). For **improved color** (Pico Mode 2 color boost), the headset must be **rooted with root permissions granted** to the BALVR app.
+- **Windows 10/11** or **Linux** (Wayland/PipeWire), SteamVR (or OpenXR apps), and a GPU with a hardware encoder.
+- A USB data cable with developer mode and USB debugging enabled (bundled `adb` handles setup). For optional Wi-Fi, use 5 GHz on the headset and Ethernet on the PC.
 
 ## Build
 
-On Windows, `rebuild.ps1` stops the dashboard and SteamVR, builds the release streamer and the client, keeps `session.json` and `platform-tools`, and installs the APK on the connected headset. It does not relaunch the dashboard, SteamVR, or the headset app.
+Clone with submodules:
+
+```bash
+git clone --recurse-submodules https://github.com/AkaiMage/BALVR.git
+```
+
+On Windows, `rebuild.ps1` stops the dashboard and SteamVR, builds the release streamer and Android client, preserves `session.json` and `platform-tools`, and installs the APK on the connected headset:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\rebuild.ps1
 powershell -ExecutionPolicy Bypass -File .\rebuild.ps1 -Serial <adb-serial>
 ```
 
-Prerequisites on Windows: Rust (`rustup`), Visual Studio C++ build tools, LLVM/Clang, CMake, and the Android SDK + NDK (for the headset APK). `cargo xtask prepare-deps` also fetches and builds PyroWave. Clone with submodules:
-
-```bash
-git clone --recurse-submodules https://github.com/AkaiMage/BALVR.git
-```
+Prerequisites on Windows: Rust (`rustup`), Visual Studio C++ build tools, LLVM/Clang, CMake, and the Android SDK + NDK. `cargo xtask prepare-deps` fetches and builds PyroWave.
 
 ## License
 
