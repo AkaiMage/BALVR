@@ -117,6 +117,10 @@ powershell -ExecutionPolicy Bypass -File .\rebuild.ps1 -Serial <adb-serial>
 
 Prerequisites on Windows: Rust (`rustup`), Visual Studio C++ build tools, LLVM/Clang, CMake, and the Android SDK + NDK. `cargo xtask prepare-deps` fetches and builds PyroWave.
 
+## Credits
+
+- **[Anon27x9](https://github.com/Anon27x9):** Image quality R&D (64-pixel resolution preset alignment, H.264+/HEVC foveated center bitrate ROI maps, Pico Mode 2 saturation tuning, and dark-shadow toe-crush / tone-shaping research).
+
 ## License
 
 BALVR is a fork of ALVR and is licensed under the [MIT License](LICENSE).
