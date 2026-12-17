@@ -1,5 +1,3 @@
-<p align="center"> <img width="500" src="resources/BALVR-Grey.svg"/> </p>
-
 # BALVR
 
 BALVR streams VR and spatial desktop workspaces from a **Windows** or **Linux** PC to a **Pico 4 Enterprise**. It is a fork of [ALVR](https://github.com/alvr-org/ALVR) v21.0.0-dev14, diverging from upstream at `22f991bac` (`feat: add the PyroWave codec`). Everything after that retunes the pipeline end-to-end for this headset: its 2560×2560 per-eye display, Adreno 650 decoder/GPU, eye tracking, Enterprise face tracking, and Pico Motion Trackers.
